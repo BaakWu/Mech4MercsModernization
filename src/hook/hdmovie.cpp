@@ -3,8 +3,9 @@
 // The game's movies are small MPEG-1/AVI files (160x213 to 640x480), played
 // by GameOS through DirectShow into the 800x600 shell frame, which the proxy
 // scales into the window. When an upscaled copy of a playing movie exists in
-// <game>\mw4patch-hd\<name>.mp4 (made from the player's own files; never
-// shipped), the menu present shows that instead, in the movie's place:
+// <game>\mw4patch-hd\<name>.mp4 (the installer's optional Upscaled movies
+// component, or the player's own), the menu present shows that instead, in
+// the movie's place:
 // decoded with Media Foundation on a worker thread per movie, resized to the
 // movie's box on the screen, and kept in step with the game's own movie
 // clock. The game still plays the original - its sound, timing, looping and

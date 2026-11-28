@@ -327,8 +327,10 @@ MPEG-1 for the intros and campaign movies, 160x213 to 320x496 MPEG-1/AVI
 for the menus' loops, flags and static. When the game folder has an
 upscaled copy, `mw4patch-hd\<name>.mp4` (H.264, any size, same frame count
 and rate as the original), the menu present shows that copy instead, in the
-movie's place. The copies are made from the player's own files and are never
-shipped; without them nothing changes, so there is no ini setting.
+movie's place. The release installer ships the 21 copies as the optional
+*Upscaled movies* component (owner decision 2026-11-28; about 270 MB, made with
+`tools/hdmovies/`); without the folder nothing changes, so there is no ini
+setting.
 
 The game still plays the original: sound, timing, looping and click-to-skip
 are unchanged; only the picture comes from the HD file. How:

@@ -58,12 +58,7 @@ param(
     [switch]$GameOnly,
     # Development: skip phases of the game session (Pilot = new pilot,
     # campaign MechLab; Lab = Instant Action MechLab filter).
-    [ValidateSet('Pilot', 'Lab')][string[]]$Skip = @(),
-    # Folder of upscaled movies (<name>.mp4, issue #52), copied to the
-    # install's mw4patch-hd\ for the game session; MOV-1 checks that they are
-    # shown. Without it MOV-1 is skipped (the files are made by the player,
-    # never shipped).
-    [string]$HdMovies = ''
+    [ValidateSet('Pilot', 'Lab')][string[]]$Skip = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -242,7 +237,7 @@ $scenarios = [ordered]@{
     'COMP-1'  = "Full company: drive $DriveSeconds s on the start heading, stop; the 7 lancemates finish within $MissionMinutes min (#21)"
     'THR-2'   = 'Throttle Decay on: a W/S throttle eases back to 0 (both directions); presets and X hold (#13)'
     'DISP-4'  = 'Only 32-bit display modes; no 16-bit depth buffer'
-    'MOV-1'   = 'Upscaled movies (-HdMovies): the intro and the main menu''s loops are shown from mw4patch-hd (#52)'
+    'MOV-1'   = 'Upscaled movies installed by the installer: the intro and the main menu''s loops are shown from mw4patch-hd (#52)'
     'CRASH-1' = 'No crash dialog, access violation or unexpected exit (#44 watched)'
     'INST-2'  = "Re-running the installer updates in place and keeps the player's Throttle Decay / Gyro Aim choices"
     'INST-3'  = 'Uninstall restores imagehlp.dll and leaves a folder matching the full 3.1c manifest'
@@ -595,7 +590,7 @@ function Invoke-Installer([ValidateSet('install', 'uninstall')][string]$Action, 
     Assert ($now -eq $installerHash) "the installer changed during the run ($installerHash -> $now)"
     if ($Cli) {
         $exe = Join-Path $repo 'dist\mw4patch.exe'
-        $cliArgs = if ($Action -eq 'install') { @('install', $install, '--yes', '--mw5', '--full-company') } else { @('uninstall', $install, '--yes') }
+        $cliArgs = if ($Action -eq 'install') { @('install', $install, '--yes', '--mw5', '--full-company', '--hd-movies') } else { @('uninstall', $install, '--yes') }
         $out = & $exe @cliArgs 2>&1
         $code = $LASTEXITCODE
         $out | Set-Content -LiteralPath $logFile
@@ -620,6 +615,7 @@ function Invoke-Installer([ValidateSet('install', 'uninstall')][string]$Action, 
         if ($Action -eq 'install') {
             Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 105))) 'installer: MW5 controls not ticked'
             Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 106))) 'installer: full company not ticked'
+            Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 111))) 'installer: upscaled movies not ticked'
         }
         [Mw4Test.Win]::Click($button)
         # Uninstall asks first; then a result box ("Installed", "Installation
@@ -657,10 +653,7 @@ function Invoke-Installer([ValidateSet('install', 'uninstall')][string]$Action, 
 }
 
 # Test-only settings on top of what the installer wrote: the in-process
-# automation, the intro skip and the -HdMovies copies. All are removed before
-# the update/uninstall.
-$script:hdCopied = @()
-$script:hdDirCreated = $false
+# automation and the intro skip. Both are removed before the update/uninstall.
 function Enable-TestMode {
     $ini = Join-Path $install 'mw4hook.ini'
     $text = Get-Content -LiteralPath $ini -Raw
@@ -668,21 +661,6 @@ function Enable-TestMode {
         Set-Content -LiteralPath $ini -Value ($text.TrimEnd() + "`r`n`r`n[debug]`r`nautomation=1`r`n") -NoNewline
     }
     & (Join-Path $PSScriptRoot 'Set-Mw4IntroSkip.ps1') -Install $install | Out-Null
-    if ($HdMovies) {
-        $hd = Join-Path $install 'mw4patch-hd'
-        if (-not (Test-Path -LiteralPath $hd)) {
-            New-Item -ItemType Directory -Path $hd | Out-Null
-            $script:hdDirCreated = $true
-        }
-        foreach ($f in Get-ChildItem -LiteralPath $HdMovies -Filter '*.mp4' -File) {
-            $target = Join-Path $hd $f.Name
-            if (-not (Test-Path -LiteralPath $target)) {
-                Copy-Item -LiteralPath $f.FullName -Destination $target
-                $script:hdCopied += $target
-            }
-        }
-        Write-Step "HD movies: $(@(Get-ChildItem -LiteralPath $hd -Filter '*.mp4').Count) in mw4patch-hd ($($script:hdCopied.Count) copied from $HdMovies)"
-    }
     if ($GameOnly) {
         # Start from the installer's display settings, as on a fresh install.
         $opts = Join-Path $install 'options.ini'
@@ -699,15 +677,6 @@ function Disable-TestMode {
         Set-Content -LiteralPath $ini -Value ($text.TrimEnd() + "`r`n") -NoNewline
     }
     & (Join-Path $PSScriptRoot 'Set-Mw4IntroSkip.ps1') -Install $install -Restore | Out-Null
-    foreach ($copied in $script:hdCopied) {
-        if (Test-Path -LiteralPath $copied) { Remove-Item -LiteralPath $copied -Force }
-    }
-    $script:hdCopied = @()
-    $hd = Join-Path $install 'mw4patch-hd'
-    if ($script:hdDirCreated -and (Test-Path -LiteralPath $hd) -and -not (Get-ChildItem -LiteralPath $hd -Force)) {
-        Remove-Item -LiteralPath $hd -Force
-        $script:hdDirCreated = $false
-    }
     foreach ($leftover in 'mw4hook-scripts', 'mw4hook-cmd.txt', 'mw4hook-cmd.busy', 'mw4hook-shot.req') {
         $p = Join-Path $install $leftover
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
@@ -1251,7 +1220,18 @@ try {
                 $v = Get-IniValue $ini $k[0] $k[1]
                 Assert ($v -eq $k[2]) "mw4hook.ini [$($k[0])] $($k[1])=$v (expected $($k[2]))"
             }
-            "installed $(Get-IniValue $record '' 'tool_version'); imagehlp.dll set aside; mw5=1 track_pointer=1 full_company=1 decay=0"
+            # Upscaled movies (#52): every movie the record lists is in
+            # mw4patch-hd with its recorded hash.
+            Assert ((Get-IniValue $record '' 'hd_movies') -eq '1') "install record: hd_movies=$(Get-IniValue $record '' 'hd_movies') (expected 1)"
+            $movies = @(Get-Content -LiteralPath $record | Where-Object { $_ -match '^movie\.' })
+            foreach ($m in $movies) {
+                $name, $sha = ($m -replace '^movie\.', '') -split '=', 2
+                $file = Join-Path $install "mw4patch-hd\$name"
+                Assert (Test-Path -LiteralPath $file) "movie missing: mw4patch-hd\$name"
+                Assert ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -eq $sha) "movie hash differs: mw4patch-hd\$name"
+            }
+            Assert ($movies.Count -eq 21) "$($movies.Count) upscaled movies installed (expected 21)"
+            "installed $(Get-IniValue $record '' 'tool_version'); imagehlp.dll set aside; mw5=1 track_pointer=1 full_company=1 decay=0; 21 upscaled movies"
         }
         if (-not $ok) { throw 'install failed; nothing else can run' }
     }
@@ -1600,7 +1580,7 @@ try {
             } | Out-Null
         }
         Test-Scenario 'MOV-1' {
-            if (-not $HdMovies) { return 'SKIP: no -HdMovies folder given' }
+            if (-not (Test-Path -LiteralPath (Join-Path $install 'mw4patch-hd'))) { return 'SKIP: the installer has no upscaled movies (built with -NoHdMovies)' }
             Assert ($hookLog | Where-Object { $_ -match '^movie: hooks installed' }) 'movie hooks not installed'
             $bad = $ddrawLog | Where-Object { $_ -match '^hd movie: .*(failed|refused|not available)' }
             Assert (-not $bad) "HD movie error: $($bad | Select-Object -First 1)"
@@ -1647,7 +1627,7 @@ try {
             $imagehlp = Join-Path $install 'Assets\Binaries\imagehlp.dll'
             Assert (Test-Path -LiteralPath $imagehlp) 'imagehlp.dll not restored'
             Assert (-not (Test-Path -LiteralPath "$imagehlp.mw4patch-disabled")) 'imagehlp.dll.mw4patch-disabled left behind'
-            $left = @('dinput.dll', 'ddraw.dll', 'mw4hook.ini', 'mw4patch-install.ini', 'mw4hook-pilots.ini', 'MechWarrior 4 Mercenaries (Windowed).lnk') |
+            $left = @('dinput.dll', 'ddraw.dll', 'mw4hook.ini', 'mw4patch-install.ini', 'mw4hook-pilots.ini', 'MechWarrior 4 Mercenaries (Windowed).lnk', 'mw4patch-hd') |
                 Where-Object { Test-Path -LiteralPath (Join-Path $install $_) }
             $logs = @(Get-ChildItem -LiteralPath $install -Filter 'mw4hook*' -ErrorAction SilentlyContinue)
             Assert (-not $left -and -not $logs) "left behind: $(@($left) + @($logs | ForEach-Object Name) -join ', ')"

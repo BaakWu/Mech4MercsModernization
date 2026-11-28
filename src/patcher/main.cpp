@@ -31,7 +31,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"2.0.0";
+constexpr const wchar_t* kToolVersion = L"2.1.0";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -56,6 +56,9 @@ constexpr const wchar_t* kExistingShortcutName =
     L"Shortcut to MW4Mercs.exe.lnk";
 constexpr const wchar_t* kExistingShortcutBackup =
     L"Shortcut to MW4Mercs.exe.lnk.mw4patch-backup";
+// Upscaled movies (issue #52), played by the ddraw proxy from this folder.
+// Optional component; the release embeds them (owner decision 2026-11-28).
+constexpr const wchar_t* kHdDirName = L"mw4patch-hd";
 
 // ---------------------------------------------------------------------------
 // Console and string helpers
@@ -265,6 +268,47 @@ bool LoadResourceBytes(int id, std::vector<BYTE>& out) {
     out.assign(static_cast<const BYTE*>(data),
                static_cast<const BYTE*>(data) + size);
     return true;
+}
+
+// A resource in place (the movies are too large to copy around).
+bool ResourceView(int id, const BYTE** data, DWORD* size) {
+    HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
+    HGLOBAL handle = resource ? LoadResource(nullptr, resource) : nullptr;
+    *data = handle ? static_cast<const BYTE*>(LockResource(handle)) : nullptr;
+    *size = resource ? SizeofResource(nullptr, resource) : 0;
+    return *data && *size;
+}
+
+// The embedded upscaled movies: IDR_HD_LIST holds "<id> <name> <sha256>"
+// lines; a build without movies has no list.
+struct HdMovie {
+    int id = 0;
+    std::string name;
+    std::string sha256;
+};
+
+std::vector<HdMovie> EmbeddedHdMovies() {
+    std::vector<HdMovie> movies;
+    std::vector<BYTE> list;
+    if (!LoadResourceBytes(IDR_HD_LIST, list)) {
+        return movies;
+    }
+    std::string text(list.begin(), list.end());
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        eol = eol == std::string::npos ? text.size() : eol;
+        std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        char name[MAX_PATH] = {};
+        char sha[80] = {};
+        int id = 0;
+        if (sscanf_s(line.c_str(), "%d %259s %79s", &id, name, static_cast<unsigned>(sizeof(name)),
+                     sha, static_cast<unsigned>(sizeof(sha))) == 3) {
+            movies.push_back({id, name, sha});
+        }
+    }
+    return movies;
 }
 
 // ---------------------------------------------------------------------------
@@ -748,6 +792,8 @@ struct RollbackState {
     bool iniBackup = false;
     bool existingShortcutBackup = false;
     bool imagehlpSetAside = false;
+    std::vector<std::wstring> moviesWritten;
+    bool hdDirCreated = false;
 };
 
 // Sets the game's imagehlp.dll aside (see kImagehlpName). Returns true when
@@ -789,6 +835,12 @@ bool RestoreImagehlp(const std::wstring& install) {
 
 void Rollback(const std::wstring& install, const RollbackState& state) {
     Print(L"Rolling back...\n");
+    for (const std::wstring& movie : state.moviesWritten) {
+        DeleteFileW(movie.c_str());
+    }
+    if (state.hdDirCreated) {
+        RemoveDirectoryW(Join(install, kHdDirName).c_str());  // only when empty
+    }
     if (state.imagehlpSetAside) {
         RestoreImagehlp(install);
     }
@@ -873,6 +925,44 @@ int InstalledFullCompany(const std::wstring& install) {
     return InstalledIniInt(install, L"campaign", L"full_company");
 }
 
+// The upscaled movies component (issue #52): 1 / 0 from the install record,
+// -1 when the patch is not installed or the record predates the option.
+int InstalledHdMovies(const std::wstring& install) {
+    std::map<std::string, std::string> record;
+    if (!ReadKeyValueFile(Join(install, kRecordName), record)) {
+        return -1;
+    }
+    auto it = record.find("hd_movies");
+    return it == record.end() ? -1 : (it->second == "1" ? 1 : 0);
+}
+
+// Removes the movies a record lists as the patch's (when they still match),
+// and the folder when the patch created it and it is empty now. The player's
+// own files in mw4patch-hd are never touched.
+void RemoveRecordedMovies(const std::wstring& install,
+                          const std::map<std::string, std::string>& record) {
+    const std::wstring dir = Join(install, kHdDirName);
+    int removed = 0;
+    for (const auto& pair : record) {
+        if (pair.first.rfind("movie.", 0) != 0) {
+            continue;
+        }
+        const std::wstring path = Join(dir, Utf8ToWide(pair.first.substr(6)));
+        std::string actual;
+        if (FileExists(path) && Sha256File(path, actual) && actual == pair.second &&
+            DeleteFileW(path.c_str())) {
+            ++removed;
+        }
+    }
+    auto created = record.find("hd_dir_created");
+    if (created != record.end() && created->second == "1") {
+        RemoveDirectoryW(dir.c_str());  // only when empty
+    }
+    if (removed) {
+        Print(L"Removed %d upscaled movie(s)\n", removed);
+    }
+}
+
 // Sets "key=value" inside "[section]" of an ini held as text (CRLF lines).
 // Adds the key, or the section, when missing.
 void SetIniValue(std::string& text, const std::string& section, const std::string& key,
@@ -910,7 +1000,10 @@ void SetIniValue(std::string& text, const std::string& section, const std::strin
 // (off on a first install). company: the same for the full company of 7
 // lancemates in campaign missions. The Throttle Decay choice made in the game
 // (Options > Game, saved in mw4hook.ini) is kept across re-installs.
-int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1) {
+// movies: the upscaled movies (issue #52); -1 = keep the installed choice
+// (on for a first install). Ignored by a build without movies.
+int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
+                   int movies = -1) {
     Print(L"mw4patch %ls - install\n", kToolVersion);
     Print(L"Install: %ls\n\n", install.c_str());
 
@@ -1059,6 +1152,25 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     // An update keeps the player's display settings (resolution, Windowed);
     // only a first install sets the known-good 1024x768 / 32-bit keys.
     const bool updating = FileExists(recordPath);
+    std::map<std::string, std::string> oldRecord;
+    if (updating) {
+        ReadKeyValueFile(recordPath, oldRecord);
+    }
+
+    const std::vector<HdMovie> hdMovies = EmbeddedHdMovies();
+    const int installedMovies = InstalledHdMovies(install);
+    const bool useMovies = !hdMovies.empty() &&
+                           (movies >= 0 ? movies != 0 : installedMovies != 0);
+    unsigned long long moviesBytes = 0;
+    for (const HdMovie& m : hdMovies) {
+        HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(m.id), RT_RCDATA);
+        moviesBytes += resource ? SizeofResource(nullptr, resource) : 0;
+    }
+    if (hdMovies.empty()) {
+        Print(L"Upscaled movies: not included in this build\n");
+    } else {
+        Print(L"Upscaled movies: %ls\n", useMovies ? L"on" : L"off");
+    }
     Print(L"\nPlan:\n");
     if (updating) {
         Print(L"  - keep the display settings in options.ini; repair invalid ones (update)\n");
@@ -1074,6 +1186,12 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
               kImagehlpName);
     }
     Print(L"  - create %ls\n", kShortcutName);
+    if (useMovies) {
+        Print(L"  - install %zu upscaled movies in %ls\\ (%llu MB)\n", hdMovies.size(), kHdDirName,
+              moviesBytes >> 20);
+    } else if (oldRecord.count("hd_movies") && oldRecord["hd_movies"] == "1") {
+        Print(L"  - remove the upscaled movies from %ls\\\n", kHdDirName);
+    }
     if (backupOptions || backupDinput || backupDdraw || backupIni) {
         Print(L"  - backups:");
         if (backupOptions) {
@@ -1163,6 +1281,74 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     }
     state.iniWritten = true;
 
+    // Upscaled movies (issue #52). A file of the same name that the patch did
+    // not install is the player's own and is kept.
+    std::map<std::string, std::string> movieRecord;
+    bool hdDirCreated = oldRecord.count("hd_dir_created") && oldRecord["hd_dir_created"] == "1";
+    if (useMovies) {
+        const std::wstring hdDir = Join(install, kHdDirName);
+        if (!DirectoryExists(hdDir)) {
+            if (!CreateDirectoryW(hdDir.c_str(), nullptr)) {
+                PrintError(L"error: could not create %ls\n", kHdDirName);
+                Rollback(install, state);
+                return 1;
+            }
+            hdDirCreated = true;
+            state.hdDirCreated = true;
+        }
+        int written = 0;
+        int kept = 0;
+        for (const HdMovie& m : hdMovies) {
+            const std::wstring path = Join(hdDir, Utf8ToWide(m.name));
+            const bool ours = oldRecord.count("movie." + m.name) != 0;
+            if (FileExists(path)) {
+                std::string actual;
+                if (Sha256File(path, actual) && actual == m.sha256) {
+                    movieRecord["movie." + m.name] = m.sha256;
+                    ++kept;
+                    continue;
+                }
+                if (!ours) {
+                    Print(L"Keeping your own %ls\\%hs\n", kHdDirName, m.name.c_str());
+                    continue;
+                }
+            }
+            const BYTE* data = nullptr;
+            DWORD size = 0;
+            const std::wstring temp = path + L".mw4patch-new";
+            if (!ResourceView(m.id, &data, &size) || !WriteFileAll(temp, data, size) ||
+                !MoveFileExW(temp.c_str(), path.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW(temp.c_str());
+                PrintError(L"error: could not install %ls\\%hs\n", kHdDirName, m.name.c_str());
+                Rollback(install, state);
+                return 1;
+            }
+            state.moviesWritten.push_back(path);
+            movieRecord["movie." + m.name] = m.sha256;
+            ++written;
+        }
+        // Movies an earlier version installed that this one does not ship.
+        std::map<std::string, std::string> stale;
+        for (const auto& pair : oldRecord) {
+            if (pair.first.rfind("movie.", 0) == 0 && !movieRecord.count(pair.first)) {
+                stale.insert(pair);
+            }
+        }
+        RemoveRecordedMovies(install, stale);
+        Print(L"Upscaled movies: %d installed, %d already up to date\n", written, kept);
+    } else if (updating && !hdMovies.empty()) {
+        RemoveRecordedMovies(install, oldRecord);
+        hdDirCreated = hdDirCreated && DirectoryExists(Join(install, kHdDirName));
+    } else if (updating) {
+        // A build without movies leaves an earlier install's movies as they are.
+        for (const auto& pair : oldRecord) {
+            if (pair.first.rfind("movie.", 0) == 0) {
+                movieRecord.insert(pair);
+            }
+        }
+    }
+
     if (!CreateWindowedShortcut(install, kShortcutName, error)) {
         PrintError(L"warning: %ls\n", error.c_str());
     } else {
@@ -1219,6 +1405,15 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     record["file.dinput.dll"] = dinputHash;
     record["file.ddraw.dll"] = ddrawHash;
     record["file.mw4hook.ini"] = iniHash;
+    if (!hdMovies.empty()) {
+        record["hd_movies"] = useMovies ? "1" : "0";
+    } else if (oldRecord.count("hd_movies")) {
+        record["hd_movies"] = oldRecord["hd_movies"];
+    }
+    if (hdDirCreated) {
+        record["hd_dir_created"] = "1";
+    }
+    record.insert(movieRecord.begin(), movieRecord.end());
     if (state.shortcutWritten) {
         record["file.shortcut"] = WideToUtf8(kShortcutName);
     }
@@ -1365,6 +1560,9 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     Print(L"  - remove %ls (if it matches our hook)\n", kDdrawName);
     Print(L"  - remove %ls\n", kIniName);
     Print(L"  - remove %ls\n", kShortcutName);
+    if (record.count("hd_movies") && record["hd_movies"] == "1") {
+        Print(L"  - remove the upscaled movies the patch installed in %ls\\\n", kHdDirName);
+    }
     Print(L"  - restore backups\n\n");
     if (!assumeYes && !PromptYesNo(L"Remove the patch?")) {
         Print(L"Aborted.\n");
@@ -1384,6 +1582,10 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     DeleteFileW(Join(install, L"mw4hook-pilots.ini").c_str());
     // Input devices the game closed on (issue #34).
     DeleteFileW(Join(install, L"mw4hook-input.ini").c_str());
+    // Upscaled movies the patch installed (#52); the player's own are kept.
+    if (haveRecord) {
+        RemoveRecordedMovies(install, record);
+    }
     // The game's imagehlp.dll, set aside on install (#35).
     if (RestoreImagehlp(install)) {
         Print(L"Restored %ls\n", kImagehlpName);
@@ -1562,7 +1764,8 @@ void PrintUsage() {
     Print(L"mw4patch %ls\n", kToolVersion);
     Print(L"Usage:\n");
     Print(L"  mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]\n"
-          L"                         [--full-company | --no-full-company]\n");
+          L"                         [--full-company | --no-full-company]\n"
+          L"                         [--hd-movies | --no-hd-movies]\n");
     Print(L"  mw4patch.exe uninstall [install-dir] [--yes]\n");
     Print(L"  mw4patch.exe verify    [install-dir]\n");
     Print(L"  mw4patch.exe info      [install-dir]\n");
@@ -1725,6 +1928,8 @@ enum : int {
     kIdInstall,
     kIdUninstall,
     kIdClose,
+    kIdMovies,  // after the others: the regression test uses the IDs above
+    kIdPlay,
 };
 constexpr UINT kMsgLog = WM_APP + 1;   // lParam: heap string (free())
 constexpr UINT kMsgDone = WM_APP + 2;  // wParam: result, lParam: 1 install, 2 uninstall
@@ -1735,6 +1940,9 @@ HWND g_folder = nullptr;
 HWND g_status = nullptr;
 HWND g_mw5 = nullptr;
 HWND g_company = nullptr;
+HWND g_movies = nullptr;
+HWND g_play = nullptr;
+bool g_has_movies = false;  // this build embeds the upscaled movies
 // The folder the optional checkboxes were last set for: a different folder
 // gets its installed choices, or the defaults (unticked) when the patch is
 // not installed there, never the previous folder's.
@@ -1810,9 +2018,12 @@ void UpdateState() {
         SendMessageW(g_mw5, BM_SETCHECK, InstalledMw5(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK,
                      InstalledFullCompany(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_movies, BM_SETCHECK,
+                     g_has_movies && InstalledHdMovies(dir) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
     } else if (new_folder) {
         SendMessageW(g_mw5, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(g_movies, BM_SETCHECK, g_has_movies ? BST_CHECKED : BST_UNCHECKED, 0);
     }
     g_choices_dir = dir;
     SetWindowTextW(g_install, g_installed ? L"Update" : L"Install");
@@ -1822,6 +2033,37 @@ void UpdateState() {
     EnableWindow(g_folder, !g_busy);
     EnableWindow(g_mw5, !g_busy);
     EnableWindow(g_company, !g_busy);
+    EnableWindow(g_movies, g_has_movies && !g_busy);
+    EnableWindow(g_play, g_installed && !g_busy);
+}
+
+// Starts the game the way the patch's shortcut does (-window, game folder as
+// the working directory), then closes the installer.
+void LaunchGame() {
+    const std::wstring dir = FolderText();
+    if (IsGameRunning()) {
+        MessageBoxW(g_wnd, L"MechWarrior 4 is already running.", L"Play",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const std::wstring shortcut = Join(dir, kShortcutName);
+    const std::wstring exe = Join(dir, kGameExe);
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.lpVerb = L"open";
+    if (FileExists(shortcut)) {
+        info.lpFile = shortcut.c_str();
+    } else {
+        info.lpFile = exe.c_str();
+        info.lpParameters = L"-window";
+    }
+    info.lpDirectory = dir.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&info)) {
+        MessageBoxW(g_wnd, L"The game could not be started.", L"Play", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    DestroyWindow(g_wnd);
 }
 
 void Browse() {
@@ -1871,6 +2113,8 @@ bool RestartAsAdmin(const std::wstring& dir) {
     if (SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         params += L" --full-company";
     }
+    params += SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-movies"
+                                                                       : L" --no-hd-movies";
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof(info);
     info.lpVerb = L"runas";
@@ -1901,12 +2145,14 @@ void Run(int action) {
     }
     const bool mw5 = SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool company = SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool movies = SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_busy = true;
     UpdateState();
     SetWindowTextW(g_log, L"");
-    std::thread([dir, mw5, company, action]() {
+    std::thread([dir, mw5, company, movies, action]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        const int result = action == 1 ? CommandInstall(dir, true, mw5 ? 1 : 0, company ? 1 : 0)
+        const int result = action == 1 ? CommandInstall(dir, true, mw5 ? 1 : 0, company ? 1 : 0,
+                                                        movies ? 1 : 0)
                                        : CommandUninstall(dir, true);
         CoUninitialize();
         PostMessageW(g_wnd, kMsgDone, static_cast<WPARAM>(result), action);
@@ -1933,7 +2179,7 @@ void Finished(int result, int action) {
         return;
     }
     std::wstring text =
-        L"The patch is installed. Start the game as usual.\n\n"
+        L"The patch is installed.\n\n"
         L"\x2022 Windowed / borderless: Options > Video > Windowed (Alt+Enter switches)\n"
         L"\x2022 Throttle Decay: Options > Game (off until you turn it on)";
     if (SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED) {
@@ -1944,6 +2190,11 @@ void Finished(int result, int action) {
         text += L"\n\x2022 Full company: campaign missions with lancemates take up to 7; "
                 L"the Secondary Lance needs a lance commander";
     }
+    if (g_has_movies && SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
+                L"in high resolution";
+    }
+    text += L"\n\nPress Play to start the game.";
     MessageBoxW(g_wnd, text.c_str(), L"Installed", MB_OK | MB_ICONINFORMATION);
 }
 
@@ -1956,7 +2207,8 @@ HWND Child(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, i
     return hwnd;
 }
 
-void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool initial_company) {
+void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool initial_company,
+                    bool initial_movies) {
     // The initial choices belong to the initial folder (passed on an
     // administrator restart, or read from its install).
     g_choices_dir = initial_dir;
@@ -1975,7 +2227,7 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                      kIdBrowse);
     g_status = Child(L"STATIC", L"", 0, 16, 126, 580, 20, kIdStatus);
 
-    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 252, 0);
+    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 318, 0);
     HWND windowed = Child(L"BUTTON", L"Windowed mode and display fixes (required)",
                           BS_AUTOCHECKBOX, 30, 176, 550, 20, kIdWindowed);
     SendMessageW(windowed, BM_SETCHECK, BST_CHECKED, 0);
@@ -2006,15 +2258,35 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
           L"Campaign missions that allow lancemates allow 7 (the Secondary Lance too), so you "
           L"field 8 'Mechs. Missions are not rebalanced for it.",
           0, 50, 371, 530, 32, 0);
+    std::wstring movies_label = L"Upscaled movies (optional)";
+    if (g_has_movies) {
+        unsigned long long bytes = 0;
+        for (const HdMovie& m : EmbeddedHdMovies()) {
+            HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(m.id), RT_RCDATA);
+            bytes += resource ? SizeofResource(nullptr, resource) : 0;
+        }
+        movies_label = L"Upscaled movies (optional, " + std::to_wstring(bytes >> 20) + L" MB)";
+    } else {
+        movies_label = L"Upscaled movies (not included in this build)";
+    }
+    g_movies = Child(L"BUTTON", movies_label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, 30, 412, 550,
+                     20, kIdMovies);
+    SendMessageW(g_movies, BM_SETCHECK,
+                 g_has_movies && initial_movies ? BST_CHECKED : BST_UNCHECKED, 0);
+    Child(L"STATIC",
+          L"The intros, campaign movies and menu loops in high resolution (AI-upscaled from "
+          L"the originals). The game's own movies stay as they are.",
+          0, 50, 433, 530, 32, 0);
 
     g_log = Child(L"EDIT", L"",
-                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 418,
+                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 484,
                   580, 114, kIdLog, g_mono);
-    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 544, 96, 30,
+    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 610, 96, 30, kIdPlay);
+    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 610, 96, 30,
                       kIdInstall);
     g_uninstall =
-        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 544, 96, 30, kIdUninstall);
-    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 544, 96, 30, kIdClose);
+        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 610, 96, 30, kIdUninstall);
+    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 610, 96, 30, kIdClose);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -2029,6 +2301,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                     return 0;
                 case kIdUninstall:
                     Run(2);
+                    return 0;
+                case kIdPlay:
+                    if (!g_busy) {
+                        LaunchGame();
+                    }
                     return 0;
                 case kIdClose:
                     if (!g_busy) {
@@ -2090,6 +2367,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     std::wstring dir;
     bool mw5 = false;
     bool company = false;
+    int movies = -1;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; argv && i < argc; ++i) {
@@ -2099,6 +2377,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             mw5 = true;
         } else if (_wcsicmp(argv[i], L"--full-company") == 0) {
             company = true;
+        } else if (_wcsicmp(argv[i], L"--hd-movies") == 0) {
+            movies = 1;
+        } else if (_wcsicmp(argv[i], L"--no-hd-movies") == 0) {
+            movies = 0;
         }
     }
     if (argv) {
@@ -2111,6 +2393,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             company = InstalledFullCompany(dir) == 1;
         }
     }
+    // Movies: on unless the install there has them switched off.
+    if (movies < 0) {
+        movies = dir.empty() || InstalledHdMovies(dir) != 0 ? 1 : 0;
+    }
+    gui::g_has_movies = !EmbeddedHdMovies().empty();
 
     HDC screen = GetDC(nullptr);
     gui::g_dpi = GetDeviceCaps(screen, LOGPIXELSY);
@@ -2137,7 +2424,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"MW4ModernizationPatchSetup";
     RegisterClassExW(&wc);
 
-    RECT rect = {0, 0, gui::S(612), gui::S(590)};
+    RECT rect = {0, 0, gui::S(612), gui::S(656)};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&rect, style, FALSE);
     const int width = rect.right - rect.left;
@@ -2147,7 +2434,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                  (GetSystemMetrics(SM_CYSCREEN) - height) / 2, width, height,
                                  nullptr, nullptr, instance, nullptr);
     g_output_sink = gui::Sink;
-    gui::CreateControls(dir, mw5, company);
+    gui::CreateControls(dir, mw5, company, movies != 0);
     gui::UpdateState();
     ShowWindow(gui::g_wnd, show);
     UpdateWindow(gui::g_wnd);
@@ -2185,6 +2472,7 @@ int wmain(int argc, wchar_t** argv) {
     bool assumeYes = false;
     int mw5 = -1;
     int company = -1;
+    int movies = -1;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -2198,6 +2486,10 @@ int wmain(int argc, wchar_t** argv) {
             company = 1;
         } else if (arg == L"--no-full-company") {
             company = 0;
+        } else if (arg == L"--hd-movies") {
+            movies = 1;
+        } else if (arg == L"--no-hd-movies") {
+            movies = 0;
         } else if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
             PrintUsage();
             CoUninitialize();
@@ -2221,7 +2513,7 @@ int wmain(int argc, wchar_t** argv) {
     install = NormalizePath(install);
 
     if (command == L"install") {
-        int result = CommandInstall(install, assumeYes, mw5, company);
+        int result = CommandInstall(install, assumeYes, mw5, company, movies);
         CoUninitialize();
         return result;
     }

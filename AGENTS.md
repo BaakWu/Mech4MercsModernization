@@ -20,6 +20,11 @@ Rebirth. The product is a runtime patch that:
   the game's old `Assets\Binaries\imagehlp.dll` aside (renamed to
   `imagehlp.dll.mw4patch-disabled`) because it breaks NVIDIA's DirectDraw
   hardware path, and uninstall renames it back.
+  Second owner decision (2026-11-28, issue #52): the installer ships
+  AI-upscaled copies of the game's 21 movies as an optional component
+  (`mw4patch-hd\`, about 270 MB; the originals are untouched and still
+  played for sound and timing). The copies are built locally
+  (`tools/hdmovies/`, into the gitignored `hd-movies\`) and never committed.
 - only acts on the supported build (every patch site is found by a unique
   byte pattern; anything else leaves the game untouched)
 
@@ -36,6 +41,9 @@ or asks for the game folder, verifies 3.1c, and installs:
 - optionally the full company in campaign missions (`[campaign]
   full_company`, issue #21, experimental): 7 lancemates where a mission
   allows any.
+- optionally (ticked by default) the upscaled movies (issue #52).
+
+Its **Play** button starts the game through the patch's windowed shortcut.
 
 It backs up what it changes, writes an install record, updates an existing
 install in place (keeping the player's Throttle Decay choice), and
