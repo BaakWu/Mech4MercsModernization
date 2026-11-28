@@ -70,8 +70,9 @@ memory after the PECompact stub has unpacked the image.
     to the 2400 set for the duration of the call, then restores the real
     height. The list omits 1440/2160 if that hook could not be installed.
   - The HUD atlas sharpener (`[hud] sharp`) copies the 256x256 atlases by a
-    power-of-two factor, 2x up to 1200 and 4x above that, so the atlases
-    stay power-of-two textures at 1440p/4K.
+    power-of-two factor, 2x below 960 px tall and 4x from there (issue #43;
+    4x only above 1200 before), so the atlases stay power-of-two textures
+    at 1440p/4K.
 
   After the game fills the list (ShellGetSupportedResolutions, shell
   callback 124, `0x0051CD50`), the hook rewrites it in place with its 28
@@ -179,9 +180,8 @@ next to the pilot names, which are TrueType text (Arial Rounded MT Bold)
 drawn at the screen resolution.
 
 When the game fetches one of those images from its archive, the member fetch
-hook (`0x00419150`) replaces it with a larger copy. The factor is the HUD
-scale (screen height / 600) rounded up, 2..4 (2 at 1080p, 3 at 1440p, 4 at
-2160p), so the atlas is drawn close to 1:1 on screen.
+hook (`0x00419150`) replaces it with a larger copy: 4x from 960 px tall,
+2x below (issue #43), so the game filters the atlas down to the screen.
 
 - **'Mech names in the roster are redrawn from the game's font.** HUDComm
   (the lance roster) registers one name image per chassis index *c*
@@ -206,11 +206,19 @@ scale (screen height / 600) rounded up, 2..4 (2 at 1080p, 3 at 1440p, 4 at
   a texel's whole 7x7 neighbourhood is white or fully transparent, the alpha
   is upscaled with Lanczos-3 and its edges are firmed (contrast 3 around 35%
   coverage, so thin diagonals keep their weight).
-- **Everything else** (translucent panels, coloured lines, the damage-label
-  boxes, the weapon-group digits) is copied texel for texel, so it looks
-  exactly as before and nothing bleeds between tightly packed drawings. An
+- **Everything else** (the radar's rings, rim and scale numbers, the
+  damage labels, the paper doll, the weapon-group digits) is doubled with a
+  pixel-art upscaler (2xBR without blending, once per doubling; issue #43):
+  a corner of each new 2x2 block takes a neighbour's colour where an edge
+  runs diagonally past it, so the radar's rings and rim come out round
+  instead of stair-stepped. Only the original texels' colours are used, so
+  nothing blurs or bleeds between tightly packed drawings. Two rules keep
+  small features: the inside corner of a 1-texel stroke is not rounded (the
+  HD/LT/CT labels keep their letters), and a step is only smoothed where the
+  stroke continues past it (a tick mark's 1-texel arm is left alone). An
   earlier version that filtered every texel doubled the radar rings and
-  pulled the white dividers into the label boxes.
+  pulled the white dividers into the label boxes. About 47 ms per atlas at
+  mission load (0.8 s in all).
 
 Direct3D texture coordinates are 0..1, so the larger atlas draws in the same
 places. The new image is allocated with the game's own allocator (the call
@@ -225,6 +233,92 @@ in `hud6a`; the roster's 'Mech names (BEHEMOTH II, BLACK HAWK, BLOOD ASP, ...)
 are crisp, right-aligned in their places; radar, damage labels, weapon groups
 and the rest of the HUD are unchanged. `[hud] names=0` keeps the upscaled
 original name images; `[hud] sharp=0` restores the stock images.
+
+### HUD panels keep their 4:3 shape (`[hud] aspect=1`, `[hud] smooth=1`; issue #43)
+
+The mission HUD is laid out in an 800x600 space. Its helpers turn that into
+pixels with two factors the HUD sets each frame (`0x00561CCB`, globals read
+from the pattern): width / 800 and height / 600. On a wider screen the
+panels were pulled sideways: 1.2x at 1920x1200, 1.78x at 2560x1080.
+
+- **Which panels.** Every HUD component draws through vtable slot 0 (the
+  HUD loop at `0x00636C63`). The hook finds the components' vtables through
+  the game's RTTI (`.?AVHUDDamage@MechWarrior4@@` -> complete object locator
+  -> the one vtable that points to it; 25 classes, about 50 ms) and wraps
+  slot 0. Anchors: left = target panel (HUDTargetDamage) and its target
+  camera; right = weapons (HUDWeapon) and damage (HUDDamage); centre =
+  compass (HUDNav), torso bar, heat, coolant, jump, speed. Left alone:
+  reticle, target arrows, chat, objectives, score, and the radar
+  (`GUIRadarManager`), which already sizes itself for the screen shape.
+- **How.** While a panel draws, the width factor is set to the height
+  factor, so everything the game computes for it (positions, sizes, its
+  font scale) comes out in 4:3 proportions as if the screen were 800 * sy
+  wide. Its vertices are then moved sideways by a whole number of pixels,
+  `a * (W - 800 * sy)` with a = 0 / 1/2 / 1, so it stays against its side.
+  A pure translation keeps text and images pixel for pixel. The vertices are
+  caught in GameOS' draw functions (lines `0x00713E50`, triangles
+  `0x00713E80`, quads `0x00713EC0`, fans `0x00713F70`, text glyph quad
+  `0x00744500`; 5- or 6-byte detours).
+- **Queued images.** The HUD's textured images are not drawn by the
+  components: they queue them (`0x00562260`, 7-byte detour) into a vector
+  that is sorted and drawn after the loop (`0x00561E00`). The queue hook
+  records which panel queued each item; the flush loop's call of the
+  per-item draw (`0x00561F53`, call target replaced) draws it with that
+  panel's settings.
+- **Target camera.** Every 3D camera sets its viewport as fractions of the
+  screen (`0x00488DA0`, 6-byte detour). A viewport that does not span the
+  screen (the target camera in the target panel, the zoom window) keeps its
+  4:3 width against its side, decided by where it sits, rounded to pixels.
+- **Smooth lines** (`[hud] smooth`). Direct3D 7 draws a line as a hard
+  1-pixel staircase. In the HUD, a slanted line is drawn instead as a thin
+  quad with a solid core (0.1 px half-width) and soft edges falling to alpha
+  0 at 0.9 px, with GameOS' alpha blending on for the draw
+  (gos_SetRenderState `0x00714070`, state 0xD = 3; the previous value is read
+  from GameOS' state array and restored). Horizontal and vertical lines are
+  drawn as before.
+- 4:3 and narrower screens are unchanged (the factors are equal).
+  `[hud] aspect=0` restores the stretched layout; `[hud] smooth=0` the
+  stock lines.
+- Test aids: `[debug] hud_trace=1` logs one frame's HUD draws (bounding box
+  per component, and per call chain outside them) for each
+  `mw4hook-hudtrace.req` file; `[debug] hud_anchor_<Class>=left|center|
+  right|none` overrides an anchor; `[debug] hud_dump=1` writes the original
+  HUD images to `mw4hook-hud\`; `[debug] hud_factor=2|4` forces the image
+  factor.
+
+- **Radar rings** (part of `[hud] sharp`). The radar picture in `hud4.tga`
+  (texels 104..235 x 128..255) has two 1-texel range rings and a rim (a
+  dark brown ring with a grey outline). Magnified, they are staircases that
+  the pixel-art upscaler can only round off near 45 degrees, so in the
+  upscaled atlas they are drawn again as anti-aliased circles of the same
+  colour, width, centre and radius (fitted to the texture: centre 168.0,
+  191.5 texels; radii 26.13, 42.37; rim 55.13, outline 56.13). Only output
+  pixels whose source texel is a ring, disk or panel colour are touched, so
+  the scale numbers, ticks and markers stay as they are. The texture is
+  checked first (97% of its ring and rim texels must lie on those circles),
+  otherwise nothing changes.
+- **Small white texts** (group digits, labels) are filtered at the factor
+  they had before (2x up to 1200 px tall, 4x above) and copied texel for
+  texel into the 4x atlas: filtered at 4x and shrunk by the game they came
+  out blobby.
+- **Target panel weapon names** (part of `[hud] names`). With the reticle on
+  a 'Mech, the target panel lists its weapons as 28 x 4-texel images in a
+  3 x 4 pixel font (HUDTargetDamage registers them in two loops: 3.1c
+  `0x0065205D`, `hud4`, ids 100..157, x 60..88, y 24 + 4i; `0x006520B7`,
+  `hud4x`, 9 rows). The game has no text for them, so each row is decoded
+  from its pixels (a table of the font's 27 glyphs; the one shape the font
+  uses for both M and N is read as N in NARC and LNG TOM) and drawn again
+  in MicroStyle Bold Extended at the same height and place, left-aligned.
+  All 67 decode (AC10 ... C ULTR4, LG X PLS ... CLUSTER; the list is in the
+  log); a row with an unknown glyph would be left as it is.
+
+Verified (2026-11-27) in Eaton - Merc Alley (Atlas) at 1920x1200 windowed,
+2560x1080 borderless and 1600x1200 (4:3 reference): weapons, damage
+(bars and paper doll), target panel with its 3D target view, compass and
+heat/speed keep their 4:3 shape against their edges; the radar is
+unchanged in shape; text stays at its native size. In Coliseum (owner
+holding the reticle on a Raven): the opponent's paper doll keeps its shape
+and its weapon names (NARC, SM PLS, SM LAS, LRM15) read in the HUD font.
 
 ### Audio while the window is in the background (`[sound] background=1`; issue #26)
 
@@ -1273,6 +1367,10 @@ game's handler sees it.
 | fullscreen 16-bit (renderer path) | `0x0070FECC` | `0x10` -> `0x20` |
 | fullscreen 16-bit (last resort) | `0x007100F0`, `0x007100FA` | `0x10` -> `0x20` |
 | `HUDNumberText::GetIndex` | `0x00563A70` | 7-byte detour (1440/2160 use the 1600/2400 text sets) |
+| HUD component draws | vtable slot 0 of 25 HUD classes (found by RTTI) | wrapped: 4:3 panel layout (#43) |
+| GameOS draw functions | `0x00713E50`, `0x00713E80`, `0x00713EC0`, `0x00713F70`, `0x00744500` | 5/6-byte detours: panel shift, smooth HUD lines (#43) |
+| HUD image queue / flush | `0x00562260`; call at `0x00561F53` | 7-byte detour; call target replaced (#43) |
+| 3D viewport | `0x00488DA0` | 6-byte detour: HUD 3D views keep their 4:3 width (#43) |
 | Direct3D 7 2048 check | `d3dim700.dll`, both `B8 00 08 00 00 39` sites | immediate `0x800` -> `-1` in memory (no system file change) |
 | `IDirect3DDevice7::Clear` | ddraw.dll vtable slot 10 | retry failed Clear without stencil / depth |
 | `IDirectDraw7::CreateSurface` | ddraw.dll vtable slot 6 | retry failed 32-bit depth request as D24S8/D24X8 |
@@ -1323,8 +1421,10 @@ default_camo=None ; a new pilot's camouflage (code char, or None; empty = Pink)
 [campaign]
 full_company=0 ; 7 lancemates in campaign missions that allow 1-6 (opt-in)
 [hud]
-sharp=1       ; sharper HUD text images (2x up to 1200, 4x above)
+sharp=1       ; sharper HUD images (2x below 960 px tall, 4x from there)
 names=1       ; roster 'Mech names redrawn from the MicroStyle font
+aspect=1      ; HUD panels keep their 4:3 shape on wider screens (#43)
+smooth=1      ; HUD slanted lines drawn anti-aliased (#43)
 [sound]
 background=1  ; keep the audio playing when the window is not focused
 recover=1     ; (default, not in the shipped ini) survive a lost DirectSound device:

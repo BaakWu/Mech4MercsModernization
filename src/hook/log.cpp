@@ -72,6 +72,13 @@ void LoadConfig() {
     g_config.mechlab_filter = GetPrivateProfileIntW(L"mechlab", L"class_filter", 1, path) != 0;
     g_config.menu_badge = GetPrivateProfileIntW(L"frontend", L"badge", 1, path) != 0;
     g_config.hud_names = GetPrivateProfileIntW(L"hud", L"names", 1, path) != 0;
+    g_config.hud_aspect = GetPrivateProfileIntW(L"hud", L"aspect", 1, path) != 0;
+    g_config.hud_smooth = GetPrivateProfileIntW(L"hud", L"smooth", 1, path) != 0;
+    g_config.debug_hud_trace =
+        GetPrivateProfileIntW(L"debug", L"hud_trace", 0, path) != 0;
+    g_config.debug_hud_dump = GetPrivateProfileIntW(L"debug", L"hud_dump", 0, path) != 0;
+    g_config.debug_hud_factor =
+        static_cast<int>(GetPrivateProfileIntW(L"debug", L"hud_factor", 0, path));
     g_config.sound_background = GetPrivateProfileIntW(L"sound", L"background", 1, path) != 0;
     g_config.sound_recover = GetPrivateProfileIntW(L"sound", L"recover", 1, path) != 0;
     g_config.gameos_heap_fallback =

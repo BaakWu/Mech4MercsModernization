@@ -87,6 +87,18 @@ void DumpImage() {
     mw4hook::Log("debug: dumped %lu bytes of image to mw4hook-image\n", size);
 }
 
+// The HUD layout hooks (issue #43) search the image's RTTI, which takes a
+// moment; on their own thread so the window hooks are not held up.
+DWORD WINAPI HudThread(LPVOID) {
+    for (int i = 0; i < 300; ++i) {
+        if (mw4hook::InstallHudLayoutHooks()) {
+            break;
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+
 DWORD WINAPI HookThread(LPVOID) {
     const mw4hook::Config& config = mw4hook::GetConfig();
     bool display_done = !config.hooks_enabled || !config.display_enabled;
@@ -100,6 +112,10 @@ DWORD WINAPI HookThread(LPVOID) {
     // Before GameOS loads dsound.dll and creates its buffers.
     if (config.hooks_enabled) {
         mw4hook::InstallSoundHooks();
+        HANDLE hud = CreateThread(nullptr, 0, HudThread, nullptr, 0, nullptr);
+        if (hud) {
+            CloseHandle(hud);
+        }
     }
     // The packed image is unpacked by the time imports are resolved, but
     // retry briefly in case a pattern is not readable yet.

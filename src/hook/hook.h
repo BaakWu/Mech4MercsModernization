@@ -82,6 +82,11 @@ struct Config {
     bool mechlab_filter = true;     // [mechlab] class_filter: weight-class filter (#28)
     bool menu_badge = true;         // [frontend] badge: Main Menu patch badge (#24)
     bool hud_names = true;          // [hud] names: roster names from the MicroStyle font
+    bool hud_aspect = true;         // [hud] aspect: HUD panels keep their 4:3 shape (#43)
+    bool hud_smooth = true;         // [hud] smooth: HUD lines drawn anti-aliased (#43)
+    bool debug_hud_trace = false;   // [debug] hud_trace: log the HUD's draws per request
+    bool debug_hud_dump = false;    // [debug] hud_dump: write the original HUD images
+    int debug_hud_factor = 0;       // [debug] hud_factor: force the HUD image factor (2/4)
     bool sound_background = true;  // [sound] background: keep playing when unfocused (#26)
     bool sound_recover = true;  // [sound] recover: survive a lost DirectSound device (#46)
     bool gameos_heap_fallback = true;  // [gameos] heap_fallback: null current heap (#47)
@@ -151,6 +156,9 @@ bool InstallCampaignHooks();
 // each fetched entry; textures\hud\*.tga are replaced by a 4x copy.
 void SetGameAllocator(void* alloc, void* free_fn);
 void SharpenHudImage(unsigned char* entry, void* archive);
+
+// HUD panels keep their 4:3 shape on wide screens (hudlayout.cpp, issue #43).
+bool InstallHudLayoutHooks();
 
 // Audio keeps playing while the window is unfocused (sound.cpp, issue #26).
 bool InstallSoundHooks();
