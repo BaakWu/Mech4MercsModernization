@@ -320,6 +320,65 @@ unchanged in shape; text stays at its native size. In Coliseum (owner
 holding the reticle on a Raven): the opponent's paper doll keeps its shape
 and its weapon names (NARC, SM PLS, SM LAS, LRM15) read in the HUD font.
 
+### Upscaled movies (`mw4patch-hd\`; issue #52)
+
+The game's 21 movies (`Content\Movies`) are small: 480x360 and 640x480
+MPEG-1 for the intros and campaign movies, 160x213 to 320x496 MPEG-1/AVI
+for the menus' loops, flags and static. When the game folder has an
+upscaled copy, `mw4patch-hd\<name>.mp4` (H.264, any size, same frame count
+and rate as the original), the menu present shows that copy instead, in the
+movie's place. The copies are made from the player's own files and are never
+shipped; without them nothing changes, so there is no ini setting.
+
+The game still plays the original: sound, timing, looping and click-to-skip
+are unchanged; only the picture comes from the HD file. How:
+
+- **Events** (dinput proxy, `movies.cpp`). GameOS' DirectShow wrappers are
+  detoured: `OpenFile` (`0x007508B0`, the file name), `SetState`
+  (`0x00750700`, run/stop) and `GetSampleTimes` (`0x00750B40`, the movie
+  clock of each stream, found through the sample's media stream). The movie
+  object's constructor (`0x00731FC0`, thiscall `(name, mode)`) and destructor
+  (`0x007324B0`) give each stream its object: mode 0 is a movie GameOS draws
+  itself, mode 1 one the shell draws as a texture (handle at `+0xE8`); the
+  movie size is at `+0xB8`/`+0xBC`.
+- **Where each movie is drawn.** Mode 0 (the intros, the campaign movies and
+  the main menu's three loops) is drawn by one call, `Blt(back buffer, dest
+  rect, movie surface (+0x28), source rect, DDBLT_WAIT)` at `0x00731DFB`;
+  that call is redirected. Mode 1 (the four sponsor flags on Roster > New)
+  is drawn by the shell through the text glyph quad (`0x00744500`) with the
+  movie's texture in render state 1; the GameOS draw detours of #43 report
+  it, and its texture coordinates are turned into fractions of the movie (it
+  sits in the top left of a power-of-two texture, 268x176 in 512x256). Each
+  draw is sent to the ddraw proxy (`Mw4MovieRect`) with the back buffer.
+- **Decode** (ddraw proxy, `hdmovie.cpp`). One Media Foundation source reader
+  per open movie (up to 8) on its own thread, RGB32 at the size the movie
+  is drawn in the view (Media Foundation's video processor resizes), four
+  frames ahead, kept on the game's clock for that stream; a clock that jumps
+  back (a loop) seeks the HD file. Media Foundation is delay-loaded, so a
+  Windows N edition without it just keeps the original movies.
+- **Present.** A movie is shown only in the frames GameOS drew it. One drawn
+  over the whole picture (intros, campaign) replaces the scale. In a box, the
+  menu usually draws over the movie (buttons, frames, the dark glass over the
+  main menu's centre loop, the sponsor pictures over the static), so right
+  after GameOS' draw the proxy snapshots the movie's rectangle of the back
+  buffer, and the HD frame replaces only the pixels where the finished frame
+  still shows exactly that snapshot. Whatever was drawn over the movie stays.
+  A movie under a see-through layer (the main menu's centre loop) therefore
+  keeps the original picture.
+
+The copies in `#52` were made with Real-ESRGAN (`realesrgan-x4plus`, then
+Lanczos to 2880x2160 for the 4:3 full-screen movies, 4x for the others;
+plain 4x pixel copies for the TV-static clips, which the AI smears), with
+`Gameopen`'s news-broadcast segment (frames 433-713: static, scanlines and
+the ComStar graphic) taken from the original, enlarged, because the AI
+ruins it.
+
+Verified (2026-11-28) at 1920x1200 windowed: the six intros and `Gameopen`
+(full view, 1.9-2.1 ms per decoded frame), the main menu's loops with the
+menu on top, and the Kell Hounds flag (536x352) on Roster > New. Not yet
+seen in the game: `Davion`/`Rogue`/`Steiner`, `DropShip`, `MMLoop`,
+`no_reinforcements`, `mektek` (they use the same two draw paths).
+
 ### Audio while the window is in the background (`[sound] background=1`; issue #26)
 
 DirectSound mutes every secondary buffer created without
@@ -1368,9 +1427,12 @@ game's handler sees it.
 | fullscreen 16-bit (last resort) | `0x007100F0`, `0x007100FA` | `0x10` -> `0x20` |
 | `HUDNumberText::GetIndex` | `0x00563A70` | 7-byte detour (1440/2160 use the 1600/2400 text sets) |
 | HUD component draws | vtable slot 0 of 25 HUD classes (found by RTTI) | wrapped: 4:3 panel layout (#43) |
-| GameOS draw functions | `0x00713E50`, `0x00713E80`, `0x00713EC0`, `0x00713F70`, `0x00744500` | 5/6-byte detours: panel shift, smooth HUD lines (#43) |
+| GameOS draw functions | `0x00713E50`, `0x00713E80`, `0x00713EC0`, `0x00713F70`, `0x00744500` | 5/6-byte detours: panel shift, smooth HUD lines (#43); where a movie texture is drawn (#52) |
 | HUD image queue / flush | `0x00562260`; call at `0x00561F53` | 7-byte detour; call target replaced (#43) |
 | 3D viewport | `0x00488DA0` | 6-byte detour: HUD 3D views keep their 4:3 width (#43) |
+| movie `OpenFile` / `SetState` / `GetSampleTimes` | `0x007508B0`, `0x00750700`, `0x00750B40` | 6/7/6-byte detours: movie events (#52) |
+| movie object constructor / destructor | `0x00731FC0`, `0x007324B0` | 9-byte detours: a movie's stream, texture and surface (#52) |
+| movie draw | call at `0x00731DFB` | call target replaced: where a mode-0 movie is drawn (#52) |
 | Direct3D 7 2048 check | `d3dim700.dll`, both `B8 00 08 00 00 39` sites | immediate `0x800` -> `-1` in memory (no system file change) |
 | `IDirect3DDevice7::Clear` | ddraw.dll vtable slot 10 | retry failed Clear without stencil / depth |
 | `IDirectDraw7::CreateSurface` | ddraw.dll vtable slot 6 | retry failed 32-bit depth request as D24S8/D24X8 |

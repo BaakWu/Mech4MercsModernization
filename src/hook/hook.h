@@ -160,6 +160,12 @@ void SharpenHudImage(unsigned char* entry, void* archive);
 // HUD panels keep their 4:3 shape on wide screens (hudlayout.cpp, issue #43).
 bool InstallHudLayoutHooks();
 
+// GameOS movie events for the high-resolution intro movies (movies.cpp, #52).
+bool InstallMovieHooks();
+// GameOS draw detours report each draw's vertices (gos_VERTEX) and the
+// render states (GameOS' array; null before it is known).
+void MovieDraw(const void* vertices, int count, const DWORD* states);
+
 // Audio keeps playing while the window is unfocused (sound.cpp, issue #26).
 bool InstallSoundHooks();
 

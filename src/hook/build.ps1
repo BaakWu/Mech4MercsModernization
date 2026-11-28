@@ -35,6 +35,7 @@ $sources = @(
     'campaign.cpp',
     'hudtex.cpp',
     'hudlayout.cpp',
+    'movies.cpp',
     'cursor.cpp',
     'detour.cpp',
     'dinput_proxy.cpp',
@@ -86,7 +87,7 @@ if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
 }
 
 # ddraw proxy (frontend stretch)
-$ddrawSources = @('ddraw_proxy.cpp', 'menu_scaler.cpp') | ForEach-Object { Join-Path $src $_ }
+$ddrawSources = @('ddraw_proxy.cpp', 'menu_scaler.cpp', 'hdmovie.cpp') | ForEach-Object { Join-Path $src $_ }
 $ddrawDef = Join-Path $src 'ddraw.def'
 $ddrawObjDir = Join-Path $OutDir 'obj-ddraw'
 New-Item -ItemType Directory -Path $ddrawObjDir -Force | Out-Null
@@ -99,7 +100,8 @@ $ddrawCompile = @(
     "/Fe:`"$OutDir\ddraw.dll`""
     '/link /MACHINE:X86'
     "/DEF:`"$ddrawDef`""
-    'user32.lib gdi32.lib /SUBSYSTEM:WINDOWS /RELEASE'
+    'user32.lib gdi32.lib ole32.lib mfplat.lib mfreadwrite.lib mfuuid.lib delayimp.lib'
+    '/DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll /DELAYLOAD:ole32.dll /SUBSYSTEM:WINDOWS /RELEASE'
 ) -join ' '
 $ddrawCommand = "call `"$vcvars`" x86 >nul && $ddrawCompile"
 $ddrawOut = cmd /c $ddrawCommand 2>&1

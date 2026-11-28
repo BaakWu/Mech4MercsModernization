@@ -38,6 +38,10 @@ namespace mw4scale {
 bool ScaleLanczos(const unsigned char* src, int src_pitch, int sw, int sh, unsigned char* dst,
                   int dst_pitch, int dw, int dh);
 }  // namespace mw4scale
+namespace mw4movie {
+bool Present(unsigned char* dst, int w, int h, const RECT& content, const unsigned char* frame,
+             int frame_pitch, bool full);  // hdmovie.cpp
+}
 #include <cstring>
 
 namespace {
@@ -606,6 +610,8 @@ void WriteShot(const wchar_t* path, HDC src_dc, int width, int height,
     DeleteDC(mem);
 }
 
+bool LastLanczosFrame(HDC* dc, int* w, int* h);
+
 void MaybeCaptureFrame(IDirectDrawSurface7* self, IDirectDrawSurface7* src,
                        LPRECT src_rect, LPRECT dest_rect,
                        const RECT* stretched_from) {
@@ -667,7 +673,15 @@ void MaybeCaptureFrame(IDirectDrawSurface7* self, IDirectDrawSurface7* src,
     }
     Log("shot: client %dx%d, present %ld,%ld-%ld,%ld\n", width, height, dest.left,
         dest.top, dest.right, dest.bottom);
-    WriteShot(path, dc, width, height, from, dest);
+    // The Lanczos menu present drew its own image (and the HD movie frames,
+    // issue #52): capture that, as shown.
+    HDC shown = nullptr;
+    int shown_w = 0, shown_h = 0;
+    if (stretched_from && LastLanczosFrame(&shown, &shown_w, &shown_h)) {
+        WriteShot(path, shown, width, height, RECT{0, 0, shown_w, shown_h}, dest);
+    } else {
+        WriteShot(path, dc, width, height, from, dest);
+    }
     src->ReleaseDC(dc);
 }
 
@@ -790,6 +804,17 @@ struct LanczosTarget {
     int height = 0;
 } g_lanczos;
 std::vector<unsigned char> g_lanczos_src;
+bool g_lanczos_shown = false;  // the last menu present was drawn by PresentLanczos
+
+bool LastLanczosFrame(HDC* dc, int* w, int* h) {
+    if (!g_lanczos_shown || !g_lanczos.dc) {
+        return false;
+    }
+    *dc = g_lanczos.dc;
+    *w = g_lanczos.width;
+    *h = g_lanczos.height;
+    return true;
+}
 
 bool PresentLanczos(HWND hwnd, IDirectDrawSurface7* src, const RECT& content, const RECT& view,
                     const RECT (&bars)[2]) {
@@ -858,11 +883,17 @@ bool PresentLanczos(HWND hwnd, IDirectDrawSurface7* src, const RECT& content, co
         g_lanczos.height = dh;
         Log("present scale: Lanczos %dx%d -> %dx%d\n", sw, sh, dw, dh);
     }
-    // 3. Scale and draw.
-    if (!mw4scale::ScaleLanczos(g_lanczos_src.data(), sw * 4, sw, sh, g_lanczos.bits, dw * 4, dw,
-                                dh)) {
+    // 3. Scale and draw - or, while a full-screen movie with an upscaled
+    // copy is playing, that copy's frame; movies drawn in boxes (the menus'
+    // loops) get their upscaled copies painted over the scaled picture
+    // (hdmovie.cpp, issue #52).
+    const bool hd_frame =
+        mw4movie::Present(g_lanczos.bits, dw, dh, content, g_lanczos_src.data(), sw * 4, true);
+    if (!hd_frame && !mw4scale::ScaleLanczos(g_lanczos_src.data(), sw * 4, sw, sh, g_lanczos.bits,
+                                             dw * 4, dw, dh)) {
         return false;
     }
+    mw4movie::Present(g_lanczos.bits, dw, dh, content, g_lanczos_src.data(), sw * 4, false);
     GdiFlush();
     HDC dest_dc = GetDC(hwnd);
     if (!dest_dc) {
@@ -875,6 +906,7 @@ bool PresentLanczos(HWND hwnd, IDirectDrawSurface7* src, const RECT& content, co
     }
     const BOOL drawn = BitBlt(dest_dc, view.left, view.top, dw, dh, g_lanczos.dc, 0, 0, SRCCOPY);
     ReleaseDC(hwnd, dest_dc);
+    g_lanczos_shown = drawn != FALSE;
     if (g_capture_enabled) {
         // Test aid: the cost of the whole menu present, every 5 s.
         static double total = 0.0;
@@ -954,6 +986,7 @@ HRESULT WINAPI Hook_BltInner(IDirectDrawSurface7* self, LPRECT dest_rect,
         }
     }
     const bool same_size = content_w == client_w && content_h == client_h;
+    g_lanczos_shown = false;  // set again if PresentLanczos draws this frame
     if (same_size && on_primary) {
         return g_original_blt(self, dest_rect, src, src_rect, flags, fx);
     }
@@ -2271,4 +2304,19 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         g_pfn_SetAppCompatData = reinterpret_cast<void*>(Resolve("SetAppCompatData"));
     }
     return TRUE;
+}
+// The proxy's log, for hdmovie.cpp.
+void DdrawLog(const char* fmt, ...) {
+    if (g_log == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    char buffer[1024];
+    va_list args;
+    va_start(args, fmt);
+    int n = _vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, fmt, args);
+    va_end(args);
+    if (n > 0) {
+        DWORD written = 0;
+        WriteFile(g_log, buffer, static_cast<DWORD>(n), &written, nullptr);
+    }
 }

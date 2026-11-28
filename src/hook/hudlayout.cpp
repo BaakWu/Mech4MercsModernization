@@ -384,17 +384,27 @@ void __stdcall Hook_DrawLines(const GosVertex* v, int n) {
     }
     g_draw_lines(use, n);
 }
+const DWORD* States() { return g_render_states; }
+
 void __stdcall Hook_DrawTriangles(const GosVertex* v, int n) {
     g_stack_hint = reinterpret_cast<DWORD>(_AddressOfReturnAddress());
-    g_draw_triangles(Active() ? Remap(v, n) : v, n);
+    const GosVertex* use = Active() ? Remap(v, n) : v;
+    g_draw_triangles(use, n);
+    MovieDraw(use, n, States());  // after the draw: the proxy snapshots it
 }
 void __stdcall Hook_DrawQuads(const GosVertex* v, int n) {
     g_stack_hint = reinterpret_cast<DWORD>(_AddressOfReturnAddress());
-    g_draw_quads(!g_in_glyph && Active() ? Remap(v, n) : v, n);
+    const GosVertex* use = !g_in_glyph && Active() ? Remap(v, n) : v;
+    g_draw_quads(use, n);
+    if (!g_in_glyph) {
+        MovieDraw(use, n, States());
+    }
 }
 void __stdcall Hook_DrawFans(const GosVertex* v, int n) {
     g_stack_hint = reinterpret_cast<DWORD>(_AddressOfReturnAddress());
-    g_draw_fans(Active() ? Remap(v, n) : v, n);
+    const GosVertex* use = Active() ? Remap(v, n) : v;
+    g_draw_fans(use, n);
+    MovieDraw(use, n, States());
 }
 // 3D viewports (0x488DA0, cdecl): every camera sets its viewport as
 // fractions of the screen; the horizontal edges are the second and fourth
@@ -449,9 +459,12 @@ void __stdcall Hook_DrawGlyph(const GosVertex* v) {
             use = copy;
         }
     }
+    GosVertex drawn[4];  // the glyph function adjusts its vertices in place
+    memcpy(drawn, use, sizeof(drawn));
     g_in_glyph = true;
     g_draw_glyph(use);
     g_in_glyph = false;
+    MovieDraw(drawn, 4, States());
 }
 
 // ---------------------------------------------------------------------------
@@ -688,9 +701,9 @@ bool InstallHudLayoutHooks() {
     const Config& config = GetConfig();
     g_trace_enabled = config.debug_hud_trace;
     g_aspect = config.hud_aspect;
-    if (!g_aspect && !config.hud_smooth && !g_trace_enabled) {
-        return true;
-    }
+    // With the HUD features off the draw detours still report the movies'
+    // boxes (movies.cpp, issue #52).
+    const bool hud = g_aspect || config.hud_smooth || g_trace_enabled;
     // HUD frame setup: fild [screenWidth]; ...; fmul [1/800]; ...; fstp [sx];
     // fild [screenHeight]; fmul [1/600]; fstp [sy].
     unsigned char* setup = FindUnique(
@@ -742,6 +755,20 @@ bool InstallHudLayoutHooks() {
         return true;
     }
 
+    if (!hud) {
+        if (!triangles || !quads || !fans || !render_state) {
+            return true;
+        }
+        g_render_states = reinterpret_cast<DWORD*>(addr(render_state + 0x2B));
+        const bool ok = InstallDetour(triangles, 5, reinterpret_cast<void*>(&Hook_DrawTriangles),
+                                      reinterpret_cast<void**>(&g_draw_triangles)) &&
+                        InstallDetour(quads, 5, reinterpret_cast<void*>(&Hook_DrawQuads),
+                                      reinterpret_cast<void**>(&g_draw_quads)) &&
+                        InstallDetour(fans, 5, reinterpret_cast<void*>(&Hook_DrawFans),
+                                      reinterpret_cast<void**>(&g_draw_fans));
+        Log("hudlayout: HUD features off; draw reports %s\n", ok ? "installed" : "failed");
+        return true;
+    }
     FindImageRanges();
     const DWORD search_start = GetTickCount();
     FindVtables();
