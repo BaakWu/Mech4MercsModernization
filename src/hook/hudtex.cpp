@@ -22,7 +22,9 @@
 // [hud] sharp=0 turns it off.
 #include "hook.h"
 
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -94,17 +96,132 @@ inline bool MaskTexel(const unsigned char* p) {
     return p[3] == 0 || (p[0] == 255 && p[1] == 255 && p[2] == 255);
 }
 
+// Pixel-art doubling for the coloured HUD art (the radar's rings, rim and
+// scale numbers, the damage labels, the paper doll; issue #43): 2xBR without
+// blending. Each source texel becomes 2x2; a corner takes the colour of a
+// neighbour where the 5x5 neighbourhood shows an edge running diagonally past
+// it, so curves and slopes come out smooth instead of stair-stepped. Only
+// colours of the original texels are used (nothing is blurred, and nothing
+// new bleeds between tightly packed drawings), and straight edges and
+// rectangle corners stay as they are.
+struct Yuva {
+    float y, u, v, a;
+};
+
+inline Yuva ToYuva(const unsigned char* p) {
+    if (p[3] == 0) {
+        return {0.0f, 0.0f, 0.0f, 0.0f};  // fully transparent: colour irrelevant
+    }
+    const float b = p[0], g = p[1], r = p[2];
+    return {0.299f * r + 0.587f * g + 0.114f * b, -0.169f * r - 0.331f * g + 0.5f * b,
+            0.5f * r - 0.419f * g - 0.081f * b, static_cast<float>(p[3])};
+}
+
+inline float Dist(const Yuva& p, const Yuva& q) {
+    return 48.0f * std::fabs(p.y - q.y) + 7.0f * std::fabs(p.u - q.u) +
+           6.0f * std::fabs(p.v - q.v) + 40.0f * std::fabs(p.a - q.a);
+}
+
+void XbrDouble(const unsigned char* src, int w, int h, unsigned char* dst) {
+    const int W = w * 2;
+    std::vector<Yuva> c(static_cast<size_t>(w) * h);
+    for (int i = 0; i < w * h; ++i) {
+        c[i] = ToYuva(src + static_cast<size_t>(i) * 4);
+    }
+    auto at = [&](int x, int y) -> const Yuva& {
+        x = x < 0 ? 0 : (x >= w ? w - 1 : x);
+        y = y < 0 ? 0 : (y >= h ? h - 1 : y);
+        return c[static_cast<size_t>(y) * w + x];
+    };
+    auto texel = [&](int x, int y) {
+        x = x < 0 ? 0 : (x >= w ? w - 1 : x);
+        y = y < 0 ? 0 : (y >= h ? h - 1 : y);
+        return src + (static_cast<size_t>(y) * w + x) * 4;
+    };
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const unsigned char* e = texel(x, y);
+            for (int corner = 0; corner < 4; ++corner) {
+                // (dx, dy): the corner's direction; the rotated neighbourhood is
+                // read through (u, v) -> (x + u*dx - ..., ...).
+                const int dx = (corner & 1) ? 1 : -1;
+                const int dy = (corner & 2) ? 1 : -1;
+                // Neighbour at (along-x a, along-y b) in the corner's frame.
+                auto n = [&](int a, int b) -> const Yuva& { return at(x + a * dx, y + b * dy); };
+                const Yuva& E = n(0, 0);
+                const Yuva& F = n(1, 0);
+                const Yuva& H = n(0, 1);
+                const Yuva& I = n(1, 1);
+                const Yuva& C = n(1, -1);
+                const Yuva& G = n(-1, 1);
+                const Yuva& D = n(-1, 0);
+                const Yuva& B = n(0, -1);
+                const Yuva& F4 = n(2, 0);
+                const Yuva& H5 = n(0, 2);
+                const Yuva& I4 = n(2, 1);
+                const Yuva& I5 = n(1, 2);
+                const Yuva& C4 = n(2, -1);
+                const Yuva& G5 = n(-1, 2);
+                auto same = [](const Yuva& p, const Yuva& q) { return Dist(p, q) < 1.0f; };
+                // Not the inside corner of a 1-texel stroke (keeps the small
+                // letters' corners: HD, LT, CT, ...), and only where the
+                // stroke continues past the step (a curve or a slope, not
+                // the 1-texel arm of a tick mark).
+                const bool corner_ok = (!same(F, B) && !same(H, D)) ||
+                                       (same(E, I) && !same(F, I4) && !same(H, I5)) ||
+                                       same(E, G) || same(E, C);
+                const bool continues = same(F, C4) || same(H, G5);
+                const unsigned char* out = e;
+                if (!same(E, F) && !same(E, H) && corner_ok && continues) {
+                    const float wd1 = Dist(E, C) + Dist(E, G) + Dist(I, F4) + Dist(I, H5) +
+                                      4.0f * Dist(H, F);
+                    const float wd2 = Dist(H, D) + Dist(H, I5) + Dist(F, I4) + Dist(F, B) +
+                                      4.0f * Dist(E, I);
+                    if (wd1 < wd2) {
+                        out = Dist(E, F) <= Dist(E, H) ? texel(x + dx, y) : texel(x, y + dy);
+                    }
+                }
+                const int ox = 2 * x + (dx > 0 ? 1 : 0);
+                const int oy = 2 * y + (dy > 0 ? 1 : 0);
+                memcpy(dst + (static_cast<size_t>(oy) * W + ox) * 4, out, 4);
+            }
+        }
+    }
+}
+
+// The coloured art at |factor| (2 or 4) by repeated doubling.
+std::vector<unsigned char> XbrUpscale(const unsigned char* src, int w, int h, int factor) {
+    std::vector<unsigned char> cur(src, src + static_cast<size_t>(w) * h * 4);
+    for (int f = 1; f < factor; f *= 2) {
+        std::vector<unsigned char> next(cur.size() * 4);
+        XbrDouble(cur.data(), w * f, h * f, next.data());
+        cur.swap(next);
+    }
+    return cur;
+}
+
 // BGRA bytes (w x h) -> BGRA bytes (w*4 x h*4). Where the filter's whole 7x7
 // source neighbourhood is mask texels, the alpha is upscaled with Lanczos-3
 // and its edges firmed (colour stays white): smooth, crisp text. Everywhere
-// else the source texel is copied (nearest), so the other HUD graphics -
-// translucent panels, coloured lines, tightly packed boxes - look exactly as
-// before, with nothing bleeding between neighbouring drawings.
-void Upscale(const unsigned char* src, int w, int h, int kFactor, unsigned char* dst) {
+// else - translucent panels, coloured lines and digits, tightly packed boxes -
+// the pixel-art doubling above is used, which only ever reuses the original
+// texels' colours, so nothing bleeds between neighbouring drawings. (An
+// earlier version that filtered every texel doubled the radar rings.)
+//
+// The white texts are filtered at |mask_factor| (at most kFactor) and copied
+// up to kFactor texel for texel: the small pixel-font digits and labels look
+// best filtered close to the scale they are drawn at; filtering them at 4x
+// and letting the game shrink the result made them blobby (issue #43).
+void Upscale(const unsigned char* src, int w, int h, int kFactor, int mask_factor,
+             unsigned char* dst) {
+    const std::vector<unsigned char> art = XbrUpscale(src, w, h, kFactor);
+    const int fm = mask_factor < kFactor ? mask_factor : kFactor;
+    const int step = kFactor / fm;  // output texels per mask texel
     Phase phases[kMaxFactor];
-    BuildPhases(phases, kFactor);
+    BuildPhases(phases, fm);
     const int W = w * kFactor;
     const int H = h * kFactor;
+    const int Wm = w * fm;
     // ok[y][x]: every texel within 3 of (x, y) is a mask texel.
     std::vector<int> bad(static_cast<size_t>(w + 1) * (h + 1), 0);  // summed area
     for (int y = 0; y < h; ++y) {
@@ -121,40 +238,41 @@ void Upscale(const unsigned char* src, int w, int h, int kFactor, unsigned char*
                    bad[y0 * (w + 1) + x0] ==
                0;
     };
-    // Alpha, horizontal: w x h -> W x h.
-    std::vector<float> mid(static_cast<size_t>(W) * h);
+    // Alpha, horizontal: w x h -> Wm x h.
+    std::vector<float> mid(static_cast<size_t>(Wm) * h);
     for (int y = 0; y < h; ++y) {
         const unsigned char* row = &src[static_cast<size_t>(y) * w * 4];
-        for (int x = 0; x < W; ++x) {
-            const Phase& ph = phases[x % kFactor];
-            const int base = x / kFactor + ph.offset;
+        for (int x = 0; x < Wm; ++x) {
+            const Phase& ph = phases[x % fm];
+            const int base = x / fm + ph.offset;
             float acc = 0.0f;
             for (int k = 0; k < kTaps; ++k) {
                 int sx = base + k;
                 sx = sx < 0 ? 0 : (sx >= w ? w - 1 : sx);
                 acc += row[sx * 4 + 3] * ph.w[k];
             }
-            mid[static_cast<size_t>(y) * W + x] = acc;
+            mid[static_cast<size_t>(y) * Wm + x] = acc;
         }
     }
     // Vertical, then compose.
     for (int y = 0; y < H; ++y) {
-        const Phase& ph = phases[y % kFactor];
+        const int my = y / step;  // row in the mask-factor image
+        const Phase& ph = phases[my % fm];
         const int sy0 = y / kFactor;
-        const int base = sy0 + ph.offset;
+        const int base = my / fm + ph.offset;
         for (int x = 0; x < W; ++x) {
             const int sx0 = x / kFactor;
-            const unsigned char* s = &src[(static_cast<size_t>(sy0) * w + sx0) * 4];
+            const int mx = x / step;
             unsigned char* o = &dst[(static_cast<size_t>(y) * W + x) * 4];
             if (!ok(sx0, sy0)) {
-                o[0] = s[0]; o[1] = s[1]; o[2] = s[2]; o[3] = s[3];
+                memcpy(o, &art[(static_cast<size_t>(y) * W + x) * 4], 4);
                 continue;
             }
             float acc = 0.0f;
             for (int k = 0; k < kTaps; ++k) {
                 int sy = base + k;
                 sy = sy < 0 ? 0 : (sy >= h ? h - 1 : sy);
-                acc += mid[static_cast<size_t>(sy) * W + x] * ph.w[k];
+                acc += mid[static_cast<size_t>(sy) * Wm + mx] * ph.w[k];
             }
             float a = acc / 255.0f;
             a = (a - kPivot) * (1.0f + kFirm) + 0.5f;
@@ -399,7 +517,7 @@ float SampleGlyph(const unsigned char* tex, int gx, int gy, int gw, int gh, floa
 // capitals span [top, top + cap) and it runs from `left` to `right`.
 template <typename RowFn>
 void DrawName(const std::string& text, const D3fFont& font, float left, float right, float top,
-              float cap, int W, int H, RowFn row) {
+              float cap, int W, int H, RowFn row, bool spread = true) {
     const unsigned char* gx = D3fTable(font, 0);
     const unsigned char* gy = D3fTable(font, 1);
     const unsigned char* gw = D3fTable(font, 2);
@@ -419,7 +537,7 @@ void DrawName(const std::string& text, const D3fFont& font, float left, float ri
     float sx = 1.0f, gap = 0.0f;
     if (natural > avail) {
         sx = avail / natural;
-    } else if (n > 1) {
+    } else if (n > 1 && spread) {
         gap = (avail - natural) / (n - 1);
         if (gap > cap * 0.35f) {
             gap = cap * 0.35f;  // keep short names left-aligned, like the originals
@@ -496,18 +614,294 @@ void RedrawNames(bool hud6a, unsigned char* pixels, int W, int H, int factor, bo
         hud6a ? "hud6a" : "hud5m", font->cap_bottom - font->cap_top, cap);
 }
 
-// Texels per original texel: the HUD scale (screen height / 600) rounded up
-// to a power of two (2x up to 1200, 4x above), so the atlas is drawn close to
-// 1:1 on screen and every copy stays a power-of-two texture, which Direct3D 7
-// handles everywhere. Issue #38.
+// Texels per original texel, a power of two so every copy stays a
+// power-of-two texture, which Direct3D 7 handles everywhere (issue #38).
+// 4x from 960 px tall (the HUD scale, height / 600, is then 1.6 or more):
+// the game filters the atlas down to the screen, and with 4x4 texels per
+// original texel the smoothed curves of the radar and the other coloured art
+// come out clean without skipping detail (issue #43). 2x below.
+// ---------------------------------------------------------------------------
+// The radar's rings, redrawn as circles (issue #43).
+//
+// The radar picture in hud4.tga (texels 104..235 x 128..255) is pixel art: a
+// translucent disk, two 1-texel brown range rings and a rim of a dark brown
+// ring with a grey outline, on the light panel above and the dark panel
+// below. Magnified, the rings are staircases that the pixel-art upscaler can
+// only round off where they run near 45 degrees. In the upscaled atlas the
+// rings are therefore drawn again as anti-aliased circles of the same colour,
+// width, centre and radius (fitted to the texture: centre 168.0, 191.5 in
+// texel units, radii 26.13 and 42.37, rim 55.13 and outline 56.13). Only
+// output pixels whose source texel is one of the ring, disk or panel colours
+// are touched, so the scale numbers, ticks and markers stay exactly as they
+// are. The texture is checked first: the ring and rim texels must lie on
+// those circles, or nothing is changed.
+// ---------------------------------------------------------------------------
+// The target panel's weapon names, drawn from the game's font (issue #43).
+//
+// When the reticle is on a 'Mech, the target panel lists its weapons as small
+// images: one per weapon type, 28 x 4 texels, in a 3 x 4 pixel font on a
+// 4-texel grid. HUDTargetDamage registers them in two loops (3.1c 0x0065205D:
+// hud4, ids 100.., x 60..88, y 24 + 4i, 58 rows; 0x006520B7: hud4x, 9 rows).
+// Four texels tall, they are hard to read at any size. Each row is decoded
+// from its pixels (the table below; the game has no text for them) and drawn
+// again in MicroStyle Bold Extended, the HUD's typeface, at the atlas's new
+// resolution: same text, place and height, left-aligned like the original.
+// A row with a glyph not in the table is left as it is.
+namespace weapons {
+
+// 3 x 4 glyph, rows top to bottom, bit 2 = left column.
+struct Glyph {
+    unsigned short bits;
+    char ch;
+};
+constexpr unsigned short G(int r0, int r1, int r2, int r3) {
+    return static_cast<unsigned short>((r0 << 9) | (r1 << 6) | (r2 << 3) | r3);
+}
+// The font draws M two ways; one of them (0b111 in row 3) is also its N,
+// which only "LNG TOM" uses (fixed up below).
+const Glyph kGlyphs[] = {
+    {G(4, 4, 4, 7), 'L'}, {G(7, 7, 6, 5), 'R'}, {G(3, 4, 4, 3), 'C'}, {G(5, 7, 5, 5), 'M'},
+    {G(5, 7, 7, 5), 'M'}, {G(7, 4, 2, 7), 'S'}, {G(2, 5, 7, 5), 'A'}, {G(7, 5, 5, 7), 'O'},
+    {G(7, 2, 2, 2), 'T'}, {G(7, 7, 4, 4), 'P'}, {G(3, 4, 5, 3), 'G'}, {G(5, 5, 5, 7), 'U'},
+    {G(7, 1, 7, 7), '2'}, {G(6, 2, 2, 7), '1'}, {G(7, 4, 6, 7), 'E'}, {G(5, 7, 2, 5), 'X'},
+    {G(6, 5, 7, 7), 'B'}, {G(7, 6, 3, 7), '5'}, {G(6, 5, 5, 7), 'D'}, {G(3, 5, 7, 1), '4'},
+    {G(7, 4, 6, 4), 'F'}, {G(5, 5, 7, 5), 'H'}, {G(5, 5, 6, 5), 'K'}, {G(4, 4, 7, 7), '6'},
+    {G(7, 2, 2, 7), 'I'}, {G(7, 1, 3, 7), '3'}, {G(6, 5, 5, 6), 'D'},
+};
+constexpr int kX0 = 60, kX1 = 88, kY0 = 24;
+
+// The text of row i (y = kY0 + 4i), or "" if a glyph is unknown.
+std::string Decode(const unsigned char* src, int w, bool top_down, int y) {
+    auto on = [&](int x, int yy) {
+        const unsigned char* p = src + (static_cast<size_t>(top_down ? yy : w - 1 - yy) * w + x) * 4;
+        return p[3] > 127 && p[2] > 127;
+    };
+    std::string text;
+    int x = kX0, prev_end = -1;
+    while (x < kX1) {
+        bool col = false;
+        for (int r = 0; r < 4; ++r) {
+            col = col || on(x, y + r);
+        }
+        if (!col) {
+            ++x;
+            continue;
+        }
+        const int start = x;
+        while (x < kX1) {
+            bool c = false;
+            for (int r = 0; r < 4; ++r) {
+                c = c || on(x, y + r);
+            }
+            if (!c) {
+                break;
+            }
+            ++x;
+        }
+        if (x - start != 3) {
+            return "";
+        }
+        unsigned short bits = 0;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                bits = static_cast<unsigned short>(bits | (on(start + c, y + r) ? 1 << ((3 - r) * 3 + 2 - c) : 0));
+            }
+        }
+        char ch = 0;
+        for (const Glyph& g : kGlyphs) {
+            ch = g.bits == bits ? g.ch : ch;
+        }
+        if (!ch) {
+            return "";
+        }
+        if (prev_end >= 0 && start - prev_end >= 2) {
+            text += ' ';
+        }
+        text += ch;
+        prev_end = x;
+    }
+    for (size_t i = 0; i < text.size(); ++i) {  // O next to a digit is a zero
+        const bool digit_near = (i > 0 && isdigit(static_cast<unsigned char>(text[i - 1]))) ||
+                                (i + 1 < text.size() && isdigit(static_cast<unsigned char>(text[i + 1])));
+        if (text[i] == 'O' && digit_near) {
+            text[i] = '0';
+        }
+    }
+    // The ambiguous M/N glyph: N in NARC and LNG TOM (also "C NARC").
+    for (const char* word : {"MARC", "LMG"}) {
+        const size_t at = text.find(word);
+        if (at != std::string::npos && (at == 0 || text[at - 1] == ' ')) {
+            text[at + (word[0] == 'M' ? 0 : 1)] = 'N';
+        }
+    }
+    return text;
+}
+
+void Redraw(const unsigned char* src, int w, bool top_down, unsigned char* out, int W, int H,
+            int factor, int rows, const char* atlas) {
+    const float cap = 4.0f * factor;
+    const D3fFont* font = PickFont(cap);
+    if (!font) {
+        Log("hud: %s weapon names not redrawn (no font yet)\n", atlas);
+        return;
+    }
+    auto row = [&](int y) { return out + static_cast<size_t>(top_down ? y : H - 1 - y) * W * 4; };
+    int drawn = 0, skipped = 0;
+    std::string list;
+    for (int i = 0; i < rows; ++i) {
+        const int y = kY0 + 4 * i;
+        const std::string text = Decode(src, w, top_down, y);
+        if (text.empty()) {
+            ++skipped;
+            continue;
+        }
+        for (int yy = y * factor; yy < (y + 4) * factor && yy < H; ++yy) {
+            unsigned char* line = row(yy);
+            for (int x = kX0 * factor; x < kX1 * factor && x < W; ++x) {
+                unsigned char* o = line + x * 4;
+                o[0] = o[1] = o[2] = 255;
+                o[3] = 0;
+            }
+        }
+        DrawName(text, *font, (kX0 + 1.0f) * factor, static_cast<float>(kX1 * factor),
+                 static_cast<float>(y * factor), cap, W, H, row, false);
+        list += (drawn ? ", " : "") + text;
+        ++drawn;
+    }
+    Log("hud: %d weapon names redrawn in %s (%d left as they were): %s\n", drawn, atlas, skipped,
+        list.c_str());
+}
+
+}  // namespace weapons
+
+namespace radar {
+
+struct Bgra {
+    unsigned char b, g, r, a;
+};
+constexpr Bgra kInside = {248, 251, 248, 77};
+constexpr Bgra kRing = {42, 97, 146, 251};
+constexpr Bgra kRim = {12, 48, 69, 251};
+constexpr Bgra kOutline = {86, 86, 86, 251};
+constexpr Bgra kLight = {236, 243, 236, 109};
+constexpr Bgra kDark = {64, 64, 74, 251};
+constexpr float kCx = 168.0f, kCy = 191.5f;  // texel units, continuous
+constexpr float kRings[2] = {26.13f, 42.37f};
+constexpr float kRimR = 55.13f, kOutlineR = 56.13f;
+constexpr int kX0 = 104, kY0 = 128, kX1 = 236, kY1 = 256;
+constexpr float kAa = 0.3f;  // edge softness, texels
+
+inline bool Is(const unsigned char* p, const Bgra& c) {
+    return p[0] == c.b && p[1] == c.g && p[2] == c.r && p[3] == c.a;
+}
+
+// Ring and rim texels must lie on the fitted circles.
+bool Matches(const unsigned char* src, int w, bool top_down) {
+    auto texel = [&](int x, int y) {
+        return src + (static_cast<size_t>(top_down ? y : w - 1 - y) * w + x) * 4;
+    };
+    int ring = 0, ring_on = 0, rim = 0, rim_on = 0;
+    for (int y = kY0; y < kY1; ++y) {
+        for (int x = kX0; x < kX1; ++x) {
+            const unsigned char* p = texel(x, y);
+            const float d = std::hypot(x + 0.5f - kCx, y + 0.5f - kCy);
+            if (Is(p, kRing)) {
+                ++ring;
+                ring_on += std::fabs(d - kRings[0]) < 1.2f || std::fabs(d - kRings[1]) < 1.2f;
+            } else if (Is(p, kRim)) {
+                ++rim;
+                rim_on += std::fabs(d - kRimR) < 1.5f;
+            }
+        }
+    }
+    return ring > 300 && rim > 250 && ring_on * 100 >= ring * 97 && rim_on * 100 >= rim * 97;
+}
+
+void Over(float* c, const Bgra& k, float a) {
+    c[0] = c[0] * (1 - a) + k.b * a;
+    c[1] = c[1] * (1 - a) + k.g * a;
+    c[2] = c[2] * (1 - a) + k.r * a;
+    c[3] = c[3] * (1 - a) + k.a * a;
+}
+
+float Stroke(float d, float r) {  // coverage of a 1-texel stroke at radius r
+    const float c = (0.5f - std::fabs(d - r)) / kAa + 0.5f;
+    return c < 0.0f ? 0.0f : (c > 1.0f ? 1.0f : c);
+}
+
+// src: the original 256x256 BGRA texels; out: the upscaled W x H BGRA image.
+void Redraw(const unsigned char* src, int w, unsigned char* out, int W, int factor, bool top_down) {
+    auto texel = [&](int x, int y) {
+        x = x < 0 ? 0 : (x >= w ? w - 1 : x);
+        y = y < 0 ? 0 : (y >= w ? w - 1 : y);
+        return src + (static_cast<size_t>(top_down ? y : w - 1 - y) * w + x) * 4;
+    };
+    const Bgra* known[] = {&kInside, &kRing, &kRim, &kOutline, &kLight, &kDark};
+    int changed = 0;
+    for (int Y = kY0 * factor; Y < kY1 * factor; ++Y) {
+        unsigned char* row = out + static_cast<size_t>(top_down ? Y : W - 1 - Y) * W * 4;
+        for (int X = kX0 * factor; X < kX1 * factor; ++X) {
+            const float px = (X + 0.5f) / factor, py = (Y + 0.5f) / factor;
+            const float d = std::hypot(px - kCx, py - kCy);
+            if (d >= kOutlineR + 1.0f) {
+                continue;
+            }
+            const unsigned char* t = texel(X / factor, Y / factor);
+            bool is_known = false;
+            for (const Bgra* k : known) {
+                is_known = is_known || Is(t, *k);
+            }
+            if (!is_known) {
+                continue;  // a tick, number or marker: keep it
+            }
+            // The panel just outside the rim along this ray.
+            const float ux = d > 1e-4f ? (px - kCx) / d : 1.0f;
+            const float uy = d > 1e-4f ? (py - kCy) / d : 0.0f;
+            const Bgra* outside = nullptr;
+            for (float step = 1.6f; step < 6.0f && !outside; step += 1.0f) {
+                const unsigned char* o = texel(static_cast<int>(kCx + ux * (kOutlineR + step)),
+                                               static_cast<int>(kCy + uy * (kOutlineR + step)));
+                outside = Is(o, kLight) ? &kLight : (Is(o, kDark) ? &kDark : nullptr);
+            }
+            if (!outside && d >= kOutlineR - 0.5f) {
+                continue;
+            }
+            const Bgra& base = outside ? *outside : kInside;
+            float c[4] = {static_cast<float>(base.b), static_cast<float>(base.g),
+                          static_cast<float>(base.r), static_cast<float>(base.a)};
+            float inside = (kOutlineR + 0.5f - d) / kAa + 0.5f;
+            inside = inside < 0.0f ? 0.0f : (inside > 1.0f ? 1.0f : inside);
+            Over(c, kInside, inside);
+            Over(c, kRing, Stroke(d, kRings[0]));
+            Over(c, kRing, Stroke(d, kRings[1]));
+            Over(c, kRim, Stroke(d, kRimR));
+            Over(c, kOutline, Stroke(d, kOutlineR));
+            unsigned char* o = row + static_cast<size_t>(X) * 4;
+            for (int i = 0; i < 4; ++i) {
+                o[i] = static_cast<unsigned char>(c[i] + 0.5f);
+            }
+            ++changed;
+        }
+    }
+    Log("hud: radar rings redrawn as circles (%d pixels)\n", changed);
+}
+
+}  // namespace radar
+
+// The white texts' filter factor: 2x up to 1200 px tall, 4x above (as before
+// issue #43), so they are filtered close to the scale they are drawn at.
+int MaskFactor() {
+    int w = 0, h = 0;
+    SelectedSize(&w, &h);
+    return h > 1200 ? 4 : 2;
+}
+
 int HudFactor() {
     int w = 0, h = 0;
     SelectedSize(&w, &h);
-    int f = 2;
-    while (f < kMaxFactor && f * 600 < h) {
-        f *= 2;
-    }
-    return f;
+    const int f = h >= 960 ? 4 : 2;
+    const int forced = GetConfig().debug_hud_factor;  // test aid
+    return forced == 2 || forced == 4 ? forced : f;
 }
 
 }  // namespace
@@ -534,6 +928,30 @@ void SharpenHudImage(unsigned char* entry, void* archive) {
     }
     if (!IsHudImage(name, len)) {
         return;
+    }
+    if (GetConfig().debug_hud_dump) {
+        // Test aid: the original image as mw4hook-hud\<name>.tga.
+        const unsigned char* d = *reinterpret_cast<unsigned char**>(entry + kEntryData);
+        const DWORD n = *reinterpret_cast<DWORD*>(entry + kEntrySize);
+        wchar_t path[MAX_PATH];
+        DWORD plen = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        wchar_t* slash = plen ? wcsrchr(path, L'\\') : nullptr;
+        const char* base = name + len;
+        while (base > name && base[-1] != '\\') {
+            --base;
+        }
+        if (d && slash) {
+            wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook-hud");
+            CreateDirectoryW(path, nullptr);
+            swprintf_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook-hud\\%.*hs",
+                       static_cast<int>(name + len - base), base);
+            HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                WriteFile(f, d, n, &written, nullptr);
+                CloseHandle(f);
+            }
+        }
     }
     const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
     const DWORD size = *reinterpret_cast<DWORD*>(entry + kEntrySize);
@@ -572,8 +990,26 @@ void SharpenHudImage(unsigned char* entry, void* archive) {
     out[15] = static_cast<unsigned char>(H >> 8);
     out[16] = 32;
     out[17] = data[17];  // alpha bits and row order unchanged
-    Upscale(data + 18 + id_len, w, h, factor, out + 18);
+    const DWORD upscale_start = GetTickCount();
+    Upscale(data + 18 + id_len, w, h, factor, MaskFactor(), out + 18);
+    const DWORD upscale_ms = GetTickCount() - upscale_start;
+    if (w == 256 && h == 256 && len >= 8 && _strnicmp(name + len - 8, "hud4.tga", 8) == 0 &&
+        (len == 8 || name[len - 9] == '\\')) {
+        const bool top_down = (data[17] & 0x20) != 0;
+        if (radar::Matches(data + 18 + id_len, w, top_down)) {
+            radar::Redraw(data + 18 + id_len, w, out + 18, W, factor, top_down);
+        } else {
+            Log("hud: hud4 radar not as expected; rings left as they are\n");
+        }
+    }
     if (GetConfig().hud_names && w == 256 && h == 256) {
+        const bool hud4 = len >= 8 && _strnicmp(name + len - 8, "hud4.tga", 8) == 0 &&
+                          (len == 8 || name[len - 9] == '\\');
+        const bool hud4x = len >= 9 && _strnicmp(name + len - 9, "hud4x.tga", 9) == 0;
+        if (hud4 || hud4x) {
+            weapons::Redraw(data + 18 + id_len, w, (data[17] & 0x20) != 0, out + 18, W, H, factor,
+                            hud4 ? 58 : 9, hud4 ? "hud4" : "hud4x");
+        }
         const bool hud5m = len >= 9 && _strnicmp(name + len - 9, "hud5m.tga", 9) == 0;
         const bool hud6a = len >= 9 && _strnicmp(name + len - 9, "hud6a.tga", 9) == 0;
         if (hud5m || hud6a) {
@@ -584,7 +1020,7 @@ void SharpenHudImage(unsigned char* entry, void* archive) {
     *reinterpret_cast<unsigned char**>(entry + kEntryData) = out;
     *reinterpret_cast<DWORD*>(entry + kEntrySize) = out_size;
     if (g_replaced++ < 40) {
-        Log("hud: %.*s %dx%d -> %dx%d\n", len, name, w, h, W, H);
+        Log("hud: %.*s %dx%d -> %dx%d (%lu ms)\n", len, name, w, h, W, H, upscale_ms);
     }
 }
 
