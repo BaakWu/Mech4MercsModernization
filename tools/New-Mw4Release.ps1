@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     # Skip rebuilding (use what is in artifacts\).
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    # Build without the upscaled movies (issue #52). A release needs them.
+    [switch]$NoHdMovies
 )
 
 # Builds the release: the GUI installer with the hook embedded.
@@ -16,10 +18,23 @@ $main = Get-Content (Join-Path $repo 'src\patcher\main.cpp') -Raw
 if ($main -notmatch 'kToolVersion\s*=\s*L"([^"]+)"') { throw 'kToolVersion not found in src\patcher\main.cpp' }
 $version = $Matches[1]
 
+# The upscaled movies (issue #52): one <name>.mp4 for each of the game's 21
+# movies, in hd-movies\ (gitignored; made with tools\hdmovies, docs\HOOK.md).
+$hdMovies = Join-Path $repo 'hd-movies'
+$movieNames = 'CEmpty', 'clan_pack', 'cybrlogo', 'Davion', 'DropShip', 'fasalogo', 'Gameopen', 'gflag',
+    'IS_pack', 'kflag', 'mektek', 'mektek_mekpak31_logo', 'mgslogo', 'MMLoop', 'MP3Loop', 'nflag',
+    'no_reinforcements', 'Rogue', 'Steiner', 'wflag', 'wklogo'
+if ($NoHdMovies) {
+    $hdMovies = 'none'  # no such folder: built without movies
+} else {
+    $missing = $movieNames | Where-Object { -not (Test-Path -LiteralPath (Join-Path $hdMovies "$_.mp4")) }
+    if ($missing) { throw "hd-movies\ is missing: $($missing -join ', ') (or pass -NoHdMovies)" }
+}
+
 if (-not $NoBuild) {
     pwsh (Join-Path $repo 'src\hook\build.ps1')
     if ($LASTEXITCODE) { throw 'Hook build failed.' }
-    pwsh (Join-Path $repo 'src\patcher\build.ps1')
+    pwsh (Join-Path $repo 'src\patcher\build.ps1') -HdMovies $hdMovies
     if ($LASTEXITCODE) { throw 'Installer build failed.' }
 }
 

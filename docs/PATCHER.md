@@ -28,13 +28,21 @@ One window:
   - *Full company in campaign missions* (optional, experimental; writes
     `[campaign] full_company=1`): campaign missions that allow lancemates
     allow 7, including the Secondary Lance (issue #21).
+  - *Upscaled movies* (optional, ticked by default; issue #52): the 21
+    AI-upscaled movies (`tools/hdmovies/`, about 270 MB) into `mw4patch-hd\`,
+    which the ddraw proxy shows in place of the game's movies
+    (`docs/HOOK.md`). A build without `hd-movies\` has no movies and the
+    checkbox is disabled.
+- **Play** (enabled when the patch is installed) starts the game through the
+  patch's windowed shortcut, or `MW4Mercs.exe -window` when the shortcut is
+  missing, and closes the installer.
 - **Install** (shows **Update** when already installed), **Uninstall**,
   **Close**, and a log of the install output.
 
 Install/uninstall run on a worker thread; the result is shown in a message
 box. If the folder is not writable (Program Files), the installer offers to
-restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5` and
-`--full-company`).
+restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
+`--full-company` and `--hd-movies` / `--no-hd-movies`).
 
 **Update** re-runs install over an existing install:
 
@@ -85,8 +93,21 @@ On install it:
    `imagehlp.dll.mw4patch-disabled` (issue #35: Windows finds it on the
    game's DLL search path and it stops NVIDIA's DirectDraw hardware path,
    giving the "Hardware Error"); a failure here is only a warning,
-9. writes `mw4patch-install.ini` with installed hashes, backup names and
-   `aside.imagehlp.dll`.
+9. with *Upscaled movies*: creates `mw4patch-hd\` if needed and writes each
+   movie (skipped when the file there already has the same hash; a file of
+   the same name the patch did not install is the player's own and is kept);
+   unticked on an update, removes the movies it installed,
+10. writes `mw4patch-install.ini` with installed hashes, backup names,
+   `aside.imagehlp.dll`, `hd_movies=1|0`, `movie.<name>=<sha256>` per
+   installed movie and `hd_dir_created=1` when it made the folder.
+
+Uninstall also deletes the movies the record lists (only when their hash
+still matches) and `mw4patch-hd\` when the patch created it and it is empty.
+
+The movies are embedded as RCDATA from `IDR_HD_MOVIE_BASE` (1000) with a
+`<id> <name> <sha256>` list (`IDR_HD_LIST`); `src/patcher/build.ps1 -HdMovies
+<folder>` (default `hd-movies\`) embeds them, `tools/New-Mw4Release.ps1`
+requires all 21 (`-NoHdMovies` builds without).
 
 Uninstall renames `imagehlp.dll.mw4patch-disabled` back to `imagehlp.dll`
 (the 3.1c original, SHA-256 `8b437274...`), so the folder matches the full

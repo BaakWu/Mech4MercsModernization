@@ -10,8 +10,7 @@ pwsh ./tools/Test-Mw4Regression.ps1      # ~25-45 min, mostly the full-company m
 The release may be published only when the summary says **0 failed**.
 Skipped is allowed only for the controller scenario when no controller is
 plugged in (and say so in the release notes of a controller change), and
-for MOV-1 when the run had no `-HdMovies` folder (run it with one for a
-change to the movie code or the menu present).
+for MOV-1 when the installer was built with `-NoHdMovies`.
 
 ## What it does
 
@@ -53,9 +52,7 @@ Options: `-Installer <exe>` (default: `dist\` setup of the current
 `-Force` (close a running game), `-GameOnly` (development: skip
 reset/install/update/uninstall and drive the game in the current patched
 install), `-MissionMinutes`, `-MissionAttempts`, `-DriveSeconds`,
-`-Resolution`, `-HdMovies <folder>` (upscaled movies, `<name>.mp4`, copied
-into `mw4patch-hd\` for the game session and removed before the update;
-issue #52).
+`-Resolution`.
 
 ## Scenarios
 
@@ -88,7 +85,7 @@ The hook writes the test traces only with `[debug] automation=1`
 | COMP-1 | full company (#21) | fresh mission: the start heading is recorded, Numpad 0 (pressed again until the throttle shows full) for 40 s, X (a drive that was not full or straight is noted in the detail, not failed); the 7 lancemates must win (result screen `shell: 88` with result > 0) within 15 min; a timeout or a lost mission is retried (3 attempts); the full-company hook must log `lancemates 3 -> 7` |
 | THR-2 | decay on (#13) | after the drive: S and W tapped -> each eases back to 0; Numpad 5 = 0.5 holds; X holds 0 |
 | DISP-4 | 32-bit | every `gos_SetScreenMode` is 32-bit; no 16-bit depth buffer in the ddraw log |
-| MOV-1 | upscaled movies (#52) | with `-HdMovies`: `movie: hooks installed`; the ddraw log shows the first intro (`mektek_mekpak31_logo`, played as the 1-second placeholder of the intro skip) and the main menu's loop (`MP3Loop`) opened from their HD copies at the size they are drawn, and no HD movie error; **skipped** without `-HdMovies` |
+| MOV-1 | upscaled movies (#52) | installed by the installer (INST-1 checks all 21 against the record's hashes; INST-3 that `mw4patch-hd\` is gone after uninstall): `movie: hooks installed`; the ddraw log shows the first intro (`mektek_mekpak31_logo`, played as the 1-second placeholder of the intro skip) and the main menu's loop (`MP3Loop`) opened from their HD copies at the size they are drawn, and no HD movie error; **skipped** for an installer built with `-NoHdMovies` |
 | CRASH-1 | crashes (#44) | no dialog in the game process, no Windows Error Reporting window, no unexpected exit, no `00667FA4` / `DSERR_BUFFERLOST` / `SoundPause` / exception in the logs; any of these stops the session. The hook's own `sound:` lines are left out: a lost DirectSound buffer it recovered from (#46) is counted in the result, not failed |
 | INST-2 | update | installer again: `decay` and `gyro` keep the player's values, `mw5`/`track_pointer` stay 1 |
 | INST-3 | uninstall | `imagehlp.dll` back, no patch file or log left, full manifest matches |
