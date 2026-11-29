@@ -15,7 +15,16 @@ Rebirth. The product is a runtime patch that:
 - fixes modern-Windows display and input defects
 - keeps MekTek AntiHack intact
 - is reversible: removing its files restores the stock game
-- changes no game file on disk and does not redistribute game files
+- changes no game file on disk and does not redistribute game files.
+  One owner-approved exception (2026-11-19, issue #35): the installer sets
+  the game's old `Assets\Binaries\imagehlp.dll` aside (renamed to
+  `imagehlp.dll.mw4patch-disabled`) because it breaks NVIDIA's DirectDraw
+  hardware path, and uninstall renames it back.
+  Second owner decision (2026-11-28, issue #52): the installer ships
+  AI-upscaled copies of the game's 21 movies as an optional component
+  (`mw4patch-hd\`, about 270 MB; the originals are untouched and still
+  played for sound and timing). The copies are built locally
+  (`tools/hdmovies/`, into the gitignored `hd-movies\`) and never committed.
 - only acts on the supported build (every patch site is found by a unique
   byte pattern; anything else leaves the game untouched)
 
@@ -32,6 +41,9 @@ or asks for the game folder, verifies 3.1c, and installs:
 - optionally the full company in campaign missions (`[campaign]
   full_company`, issue #21, experimental): 7 lancemates where a mission
   allows any.
+- optionally (ticked by default) the upscaled movies (issue #52).
+
+Its **Play** button starts the game through the patch's windowed shortcut.
 
 It backs up what it changes, writes an install record, updates an existing
 install in place (keeping the player's Throttle Decay choice), and
@@ -165,7 +177,9 @@ presentation and original assets.
 13. **MechWarrior 5-style controls** — implemented (2026-11-16) as an opt-in
     option, `[controls] mw5=1` (`docs/HOOK.md`). Design agreed with the
     owner: W/S throttle (twice MW4's rate), S runs through zero into reverse,
-    reverse-only decay with an ease-out curve (forward throttle holds), A/D
+    Throttle Decay (a W/S throttle eases back to 0 in both directions after
+    release, ease-out curve; presets and X hold; owner confirmed 2026-11-25
+    that this, not reverse-only decay, is the intended behavior), A/D
     turn, and an MW5-style key layout applied by the Controls DEFAULT button
     (X full stop, P power, numpad presets, ...; Flush Coolant stays on F,
     Center Legs To Torso keeps Shift+Space). MW4 already had W/S/A/D with a
@@ -230,7 +244,17 @@ Relevant oracle functions:
 - `FUN_0061A510` loads the `Resolution` option for the options UI.
 
 The first release should make this existing menu work correctly on modern
-Windows first. Extending the list beyond 1600x1200 is a later change.
+Windows first.
+
+3.1c's list has 29 sizes (up to 2560x1600, 3840x2400 and three spanning
+sizes). Updated 2026-11-21 (issue #38): the hook now lists 28 general sizes
+up to 3840x2160, including 1440p, 1600p and 3440x1440 (29 since 2026-11-25:
+2560x1080 added, issue #45). Two in-memory fixes
+make them playable: `d3dim700.dll` has two 2048 px render-target checks
+(the ddraw proxy patches both), and `HUDNumberText::GetIndex` has no 1440 or
+2160 text sets (detoured to the 1600/2400 sets). 2048x1536 still stops on
+the loading screen and stays out. Large monitors use Windowed off, which
+scales the picture (`docs/HOOK.md`).
 
 ### 4.4 The decompilation is a different binary
 
@@ -312,11 +336,13 @@ dinput.dll / ddraw.dll          native runtime hook
 | `docs/HOOK.md` | Development `dinput.dll` hook: windowed mode, Windowed checkbox, frontend scaling |
 | `docs/KNOWN-ISSUES.md` | Open problems from play testing (rendering, audio, fullscreen) |
 | `docs/PATCHER.md` | Development `mw4patch.exe`: verification, install, backups, uninstall |
+| `docs/REGRESSION.md` | Release regression test (`tools/Test-Mw4Regression.ps1`): scenarios, output, failures |
 | `manifests/` | Core and full hash manifests |
 | `templates/options.ini` | Known-good configuration template |
 | `src/hook/` | Native dinput proxy and window/resolution hooks |
 | `src/patcher/` | Installer: GUI release build and command-line `mw4patch.exe` |
 | `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`) |
+| `tools/Test-Mw4Regression.ps1` | Release regression test: fresh extraction, installer, every feature in the real game, uninstall (issue #45) |
 | `tools/Get-Mw4InstallInfo.ps1` | Identify a build and validate options.ini |
 | `tools/Test-Mw4Manifest.ps1` | Verify files against a manifest |
 | `tools/Repair-Mw4Config.ps1` | Write a safe options.ini with backup |
@@ -386,6 +412,10 @@ High-value files:
 11. **Treat `MekTek.rar` as immutable.** The only allowed operation is
     extraction to create a fresh test install. Never modify, repack, rename,
     delete, or commit it.
+12. **Releases require the owner's explicit approval.** Build, install and
+    test the installer, but do not create a tag, publish a GitHub release, or
+    upload/replace release assets until the owner says so. Report the
+    version, artifact path and test results, then wait.
 
 ## 8. Agent workflow
 
@@ -419,8 +449,13 @@ High-value files:
    - AntiHack still loads
    - no new crash in the menu or in a mission
 8. Update docs and commit only source, docs, manifests, and small patch data.
-9. Never leave the game or a test process running.
-10. Before handing off, record whether the test started from a fresh
+9. Build the release installer and run the regression test on it
+   (`pwsh ./tools/Test-Mw4Regression.ps1`, `docs/REGRESSION.md`); it must
+   report 0 failed. Then **stop and ask the owner** before tagging or
+   publishing, with the summary (`artifacts\regression\<time>\summary.md`).
+   Do not create the tag or GitHub release without an explicit go-ahead (rule 12).
+10. Never leave the game or a test process running.
+11. Before handing off, record whether the test started from a fresh
     `MekTek.rar` extraction or from an already-patched install.
 
 ## 9. Current status and open questions
@@ -498,6 +533,13 @@ High-value files:
   capture from the ddraw proxy. It never touches the real cursor, focus or
   desktop. AntiHack denies external memory reads, so `[debug] dump_image=1`
   writes the unpacked image for static analysis.
+- Joystick option no longer greyed out by an unrelated HID device (issue
+  #40): the game lists the keyboard, mouse and controllers one type at a
+  time instead of walking every HID device, and the startup probe does the
+  same (falling back to per-type listings with `[input] other_devices=1`).
+  Verified with a Logitech Extreme 3D: the probe opens it, the game offers
+  it, and Options > Controls shows it with the joystick column enabled.
+  docs/HOOK.md ("Input devices at startup", issues #34/#40).
 - The process window/display path is documented in `docs/HOOK.md`.
 - A single-executable development patcher (`mw4patch.exe`) now:
   - verifies `MW4Mercs.exe` and the 32-file core manifest,
@@ -510,6 +552,13 @@ High-value files:
   - writes `mw4patch-install.ini` with installed hashes and backup names,
   - supports `uninstall`/rollback and `verify`/`info` commands.
   See `docs/PATCHER.md`.
+- Issue #38 (2026-11-21): the resolution list goes up to 4K. The ddraw proxy
+  removes both `d3dim700.dll` 2048 px checks in memory
+  (`Mw4D3DLimitRemoved`), the display hook maps the unsupported 1440/2160 HUD
+  heights to the 1600/2400 text sets, and the HUD atlas sharpener uses
+  power-of-two copies. 2560x1440, 2560x1600, 3440x1440 and 3840x2160 missions
+  load and render on the 2560x1440 test monitor (4K is scaled by the
+  borderless window). `docs/HOOK.md`.
 
 ### Open
 
@@ -528,14 +577,19 @@ High-value files:
 - Identify the menu first-click delay and second-click loss.
 - Identify the main-monitor/black-screen behavior.
 - Identify the second-video-card mipmap bug.
-- Identify the `imagehlp.dll` crash path.
+- `imagehlp.dll`: the game's own `Assets\Binaries\imagehlp.dll` stops NVIDIA's
+  DirectDraw hardware path ("Hardware Error" on RTX 3090/5080, #35). Fixed in
+  1.7.6, confirmed by an NVIDIA player: the installer sets the file aside
+  (uninstall restores it) and the hook refuses GameOS' full-path load
+  (`docs/HOOK.md`, `docs/PATCHER.md`). Whether it is also behind the crashes
+  in item 9 is still open.
 - Identify the menu message-dispatch crash.
 - Test the software renderer (renderer 3) now that its 16-bit fallback is
   raised to 32-bit.
 - Investigate the Resolution dropdown selecting index 0 after scrolling (it
   reproduces with the display hooks disabled).
-- Decide whether the in-game resolution list should be extended beyond
-  1600x1200.
+- Find why a 2048x1536 mission stops on its loading screen (Direct3D accepts
+  that size; it is off the list since issue #38).
 
 ## 10. Definition of done for the first release
 

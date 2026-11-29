@@ -1,5 +1,23 @@
 # MechWarrior 4 Mercenaries Modernization Patch
 
+> I DON'T GIVE A F\*\*\* ABOUT THE F\*\*\*ING CODE! I just want to download this
+> stupid patch and stomp around in my Atlas. WHY IS THERE CODE??? MAKE A
+> F\*\*\*ING .EXE FILE AND GIVE IT TO ME. These techs think every pilot is a
+> developer and understands code. Well I am not, I'm a MechWarrior. I only know
+> how to download, install and alpha strike. SO WHY IS THERE CODE? Make an EXE
+> file and give it to me. STUPID SMELLY TECHS.
+>
+> — a MechWarrior, probably
+
+**Here's your .exe:** 
+
+1. Open the [latest release](https://github.com/BaakWu/Mech4MercsModernization/releases/latest).
+2. Download `MW4Mercs-ModernizationPatch-Setup-<version>.exe` under **Assets**.
+3. Run it, check that it found your game folder, and click **Install**. Then
+   start the game as usual.
+
+---
+
 An independent patch for **MechWarrior 4: Mercenaries 3.1c**
 (`51.03.01.0030`).
 
@@ -26,6 +44,9 @@ hardware incompatibility but are often configuration or compatibility bugs.
 - the **in-game Options > Resolution controls** keep working
 - always **32-bit color**, never a 16-bit fallback
 - correct mouse and display behavior with Windows display scaling above 100%
+- **joysticks, gamepads and wheels keep working**: controllers are listed on
+  their own, so a headset or receiver that crashes Windows' DirectInput while
+  it walks every HID device can no longer hide the joystick (issues #34, #40)
 - **sharper menus**: the 800x600 menus, MechLab and text are scaled up with a
   Lanczos filter, readable on 1080p and larger screens (issue #20)
 - a **weight-class filter in the MechLab**: a Class droplist (All / Light /
@@ -56,6 +77,12 @@ Gameplay settings, each an On/Off switch on Options > Game (off by default):
 a Camouflage list (default None). MekTek's template profile gave every new
 unit "7-Ops - Pink". Roster > Update changes a pilot's camouflage for the
 'Mechs it gets from then on (as does Options > Multiplayer > Skin).
+
+**Vanilla campaign** (issue #48): Join Regiment also has a **Vanilla
+Campaign** checkbox (off by default). A pilot created with it ticked plays a
+campaign whose Free Market sells only the 'Mechs and weapons of the original
+2002 game and its 'Mech Paks; MekTek's additions (Dasher, Light PPC, ATM, ...)
+are not offered. Instant Action and other pilots keep the full list.
 
 ### Optional: MechWarrior 5-style controls
 
@@ -117,7 +144,10 @@ restart itself as administrator.
 The fix layer is loaded at runtime rather than rewriting `MW4Mercs.exe`. That
 avoids editing the code regions used by the multiplayer integrity check;
 whether the patch works with AntiHack and multiplayer has not been tested
-yet. No game file is changed. Uninstalling does not undo what the game saved
+yet. No game file is changed, except that the game's old
+`Assets\Binaries\imagehlp.dll` is set aside (renamed), because it stops NVIDIA
+graphics cards from working with the game; uninstalling puts it back.
+Uninstalling does not undo what the game saved
 while the patch was installed: pilots, campaign progress, key bindings and
 camouflage stay as they are, and `options.ini` goes back to
 the copy taken at install, so settings changed since then are lost.
@@ -194,8 +224,8 @@ proxy. Together they:
 - relaunch a raw `MW4Mercs.exe` launch with `-window` before the game starts
 - fix the per-frame display rebuild (frame rate, audio), the unbound depth
   buffer (see-through terrain) and the frozen window on a second monitor
-- add the gameplay options, the mouse aim point, the camouflage choice and
-  background audio described above
+- add the gameplay options, the mouse aim point, the camouflage choice, the
+  vanilla campaign option and background audio described above
 - do not modify `MW4Mercs.exe` or any game file on disk
 
 Build, test and technical details are in `docs/HOOK.md`; open problems are in

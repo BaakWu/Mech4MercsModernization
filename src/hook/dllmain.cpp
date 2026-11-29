@@ -87,6 +87,18 @@ void DumpImage() {
     mw4hook::Log("debug: dumped %lu bytes of image to mw4hook-image\n", size);
 }
 
+// The HUD layout hooks (issue #43) search the image's RTTI, which takes a
+// moment; on their own thread so the window hooks are not held up.
+DWORD WINAPI HudThread(LPVOID) {
+    for (int i = 0; i < 300; ++i) {
+        if (mw4hook::InstallHudLayoutHooks()) {
+            break;
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+
 DWORD WINAPI HookThread(LPVOID) {
     const mw4hook::Config& config = mw4hook::GetConfig();
     bool display_done = !config.hooks_enabled || !config.display_enabled;
@@ -96,9 +108,16 @@ DWORD WINAPI HookThread(LPVOID) {
     bool camo_done = !config.hooks_enabled;
     bool campaign_done = !config.hooks_enabled;
     bool coop_done = !config.hooks_enabled;
+    bool gameos_done = !config.hooks_enabled;
+    bool abl_done = !config.hooks_enabled;
+    bool movies_done = !config.hooks_enabled;
     // Before GameOS loads dsound.dll and creates its buffers.
     if (config.hooks_enabled) {
         mw4hook::InstallSoundHooks();
+        HANDLE hud = CreateThread(nullptr, 0, HudThread, nullptr, 0, nullptr);
+        if (hud) {
+            CloseHandle(hud);
+        }
     }
     // The packed image is unpacked by the time imports are resolved, but
     // retry briefly in case a pattern is not readable yet.
@@ -123,6 +142,15 @@ DWORD WINAPI HookThread(LPVOID) {
         }
         if (!coop_done) {
             coop_done = mw4hook::InstallCoopHooks();
+        }
+        if (!gameos_done) {
+            gameos_done = mw4hook::InstallGameOsHooks();
+        }
+        if (!abl_done) {
+            abl_done = mw4hook::InstallAblCrashReport();
+        }
+        if (!movies_done) {
+            movies_done = mw4hook::InstallMovieHooks();
         }
         mw4hook::InstallHooks();
         Sleep(10);
@@ -160,8 +188,18 @@ void ResolveDinputExports();
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
+        // The input probe (input_probe.cpp) runs this DLL in rundll32: only
+        // the real DirectInput is needed there; no hooks, log or relaunch.
+        wchar_t host[MAX_PATH];
+        const DWORD len = GetModuleFileNameW(nullptr, host, MAX_PATH);
+        const wchar_t* name = len ? wcsrchr(host, L'\\') : nullptr;
+        if (name && _wcsicmp(name + 1, L"rundll32.exe") == 0) {
+            mw4hook::ResolveDinputExports();
+            return TRUE;
+        }
         mw4hook::LogInit(instance);
         mw4hook::Log("dllmain: process attach\n");
+        mw4hook::InstallImagehlpRedirect();
         EnableDpiAwareness();
         mw4hook::ResolveDinputExports();
         mw4hook::DisplayInit();

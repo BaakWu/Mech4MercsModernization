@@ -25,6 +25,13 @@ constexpr int kMwoNewPilotCamo = 204;
 constexpr int kMwoPilotCamo = 205;
 // MechLab weight-class filter (0 all, 1 light .. 4 assault, 5 elemental), per session.
 constexpr int kMwoMechClass = 206;
+// 207/208: MechLab class filter test trace (display.cpp).
+// Join Regiment > Vanilla Campaign (set only; checkbox state, 2 = ticked; issue #48).
+constexpr int kMwoNewPilotVanilla = 209;
+// The selected pilot is a vanilla-campaign pilot (get only; FreeMarket.script).
+constexpr int kMwoPilotVanilla = 210;
+// Free market vanilla filter report: items before, items after (set only).
+constexpr int kMwoVanillaTrace = 211;
 
 // Logging
 void LogInit(HINSTANCE self);
@@ -80,17 +87,63 @@ struct Config {
     float aim_sensitivity = 1.0f;    // [aim] sensitivity: multiplier on the game's slider
     bool aim_marker = true;          // [aim] marker: show where the torso is turning to
     bool aim_gyro = false;           // [aim] gyro: initial Gyro Aim setting (Options > Game)
+    bool aim_gyro_carry = true;      // [aim] gyro_carry: legs' turn carries the torso to the aim (#57)
     bool aim_auto_center = false;    // [aim] auto_center: keep auto-centering in aim mode (#31)
     bool full_company = false;  // [campaign] full_company: 7 lancemates where 1-6 (#21)
+    bool vanilla_campaign = true;  // [campaign] vanilla: Join Regiment's Vanilla Campaign box (#48)
     bool hud_sharp = true;          // [hud] sharp: 4x HUD images (#27)
     bool mechlab_filter = true;     // [mechlab] class_filter: weight-class filter (#28)
     bool menu_badge = true;         // [frontend] badge: Main Menu patch badge (#24)
     bool hud_names = true;          // [hud] names: roster names from the MicroStyle font
+    bool hud_aspect = true;         // [hud] aspect: HUD panels keep their 4:3 shape (#43)
+    bool hud_smooth = true;         // [hud] smooth: HUD lines drawn anti-aliased (#43)
+    bool debug_hud_trace = false;   // [debug] hud_trace: log the HUD's draws per request
+    bool debug_hud_dump = false;    // [debug] hud_dump: write the original HUD images
+    int debug_hud_factor = 0;       // [debug] hud_factor: force the HUD image factor (2/4)
     bool sound_background = true;  // [sound] background: keep playing when unfocused (#26)
+    bool sound_recover = true;  // [sound] recover: survive a lost DirectSound device (#46)
+    bool gameos_heap_fallback = true;  // [gameos] heap_fallback: null current heap (#47)
+    // [debug] sound_lost=N: from the Nth secondary buffer request on, GameOS'
+    // IDirectSound reports DSERR_BUFFERLOST (#46 test aid; 0 = off).
+    // [debug] sound_lost_all=1: its replacement fails too.
+    int debug_sound_lost = 0;
+    bool debug_sound_lost_all = false;
+    int debug_sound_lost_play = 0;  // [debug] sound_lost_play: buffers lost after S s, -1 with abl_crash (#44)
+    int debug_abl_crash = 0;        // [debug] abl_crash: test the ABL crash report (#44)
+    bool input_controllers = true;    // [input] controllers: open game controllers (#34)
+    bool input_other_devices = false;  // [input] other_devices: also non-controller HID devices (#34)
+    bool input_gamepad_layout = true;  // [input] gamepad_layout: MW5-style gamepad axes (#42)
+    bool input_joystick_none = false;  // [input] joystick_none: Joystick list = None
     // [mechlab] default_camo: a new pilot's default camouflage code (the first
     // character of MekTek's camouflage name; '_' = None; empty = template's).
     char default_camo = '_';
 };
+
+// Input device safety (input_probe.cpp, issue #34): the probe process, the
+// crash memory (mw4hook-input.ini) and the devices they keep from the game.
+void InputSafetyInit();
+bool InputEnumerationUnsafe();  // listing every device at once failed (#40)
+bool InputTypeSafe(BYTE type);  // listing this DIDEVTYPE on its own is safe (#40)
+const char* InputDeviceBlocked(const GUID& instance);  // reason, or null
+void InputOpenBegin(const GUID& instance, const char* name);
+void InputOpenEnd(const GUID& instance);
+
+// Gamepad axis layout (dinput_proxy.cpp, issue #42): an Xbox-style pad gives
+// the game left stick X = turn, right stick Y = pitch, right stick X = torso,
+// and its left stick Y is the throttle (read by the drive hook).
+void SetGamepadThrottle(int value);  // -1000..1000
+int GamepadThrottle();
+void SetGamepadAxes(int right_x, int right_y);  // -1000..1000
+int GamepadRightX();
+int GamepadRightY();
+
+// Options > Controls > Joystick > None: no joystick input until a device is
+// picked again. Saved as [input] joystick_none.
+bool JoystickDisabled();
+void SetJoystickDisabled(bool disabled);
+
+// Refuse the game's own Assets\Binaries\imagehlp.dll (imagehlp.cpp, #35).
+void InstallImagehlpRedirect();
 
 // MW5-style keyboard driving (controls.cpp).
 bool InstallControlsHooks();
@@ -119,8 +172,22 @@ bool InstallCoopHooks();
 void SetGameAllocator(void* alloc, void* free_fn);
 void SharpenHudImage(unsigned char* entry, void* archive);
 
+// HUD panels keep their 4:3 shape on wide screens (hudlayout.cpp, issue #43).
+bool InstallHudLayoutHooks();
+
+// GameOS movie events for the high-resolution intro movies (movies.cpp, #52).
+bool InstallMovieHooks();
+// GameOS draw detours report each draw's vertices (gos_VERTEX) and the
+// render states (GameOS' array; null before it is known).
+void MovieDraw(const void* vertices, int count, const DWORD* states);
+
 // Audio keeps playing while the window is unfocused (sound.cpp, issue #26).
 bool InstallSoundHooks();
+
+// GameOS error handler: null current heap fix and error text log (gameos.cpp, #47).
+bool InstallGameOsHooks();
+bool InstallAblCrashReport();
+void LoseSoundBuffersForTest();  // [debug] sound_lost_play=-1 with abl_crash
 
 // A new pilot's default camouflage (camo.cpp, issue #19).
 // Per-pilot records in mw4hook-pilots.ini (survive restarts): a new pilot's
@@ -133,6 +200,9 @@ void RenamePilotRecords(const char* from, const char* to);
 bool TakeNewPilotControls(const char* name);     // true once: apply the layout now
 void SetCurrentPilot(const char* name);          // ShellSelectPilot
 int CurrentPilotCamoIndex();
+// Vanilla campaign pilots (issue #48): [vanilla] in mw4hook-pilots.ini.
+void ChoosePilotVanilla(bool vanilla);           // the dialog's Vanilla Campaign box
+bool CurrentPilotVanilla();                      // the selected pilot has it
 constexpr int kCamoCount = 52;       // MekTek's MechLab camouflage list
 constexpr int kCamoNone = 51;        // "None" (code '_')
 extern const char* const kCamoNames[kCamoCount];

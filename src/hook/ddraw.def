@@ -23,3 +23,6 @@ EXPORTS
     ReleaseDDThreadLock=Proxy_ReleaseDDThreadLock
     SetAppCompatData=Proxy_SetAppCompatData
     Mw4FrontendViewport=Mw4FrontendViewport
+    Mw4D3DLimitRemoved=Mw4D3DLimitRemoved
+    Mw4MovieEvent=Mw4MovieEvent
+    Mw4MovieRect=Mw4MovieRect

@@ -38,6 +38,10 @@ namespace mw4scale {
 bool ScaleLanczos(const unsigned char* src, int src_pitch, int sw, int sh, unsigned char* dst,
                   int dst_pitch, int dw, int dh);
 }  // namespace mw4scale
+namespace mw4movie {
+bool Present(unsigned char* dst, int w, int h, const RECT& content, const unsigned char* frame,
+             int frame_pitch, bool full);  // hdmovie.cpp
+}
 #include <cstring>
 
 namespace {
@@ -50,6 +54,8 @@ bool g_capture_enabled = false;
 bool g_clear_fix = true;
 bool g_zbuffer_fix = true;
 bool g_depth_fix = true;
+bool g_resolution_hack = true;
+bool g_d3d_limit_removed = false;
 bool g_d3d_trace = false;
 // Trace counters: DP, DIP, DPVB, DIPVB, skipped, devices created.
 volatile LONG g_draw_counts[6] = {};
@@ -76,6 +82,65 @@ void Log(const char* fmt, ...) {
     WriteFile(g_log, buffer, static_cast<DWORD>(n), &written, nullptr);
 }
 
+// Legacy Direct3D 7 refuses a render target wider or taller than 2048
+// (d3dim700.dll: "mov eax,800h; cmp; ja"). It is an artificial runtime
+// check, not a hardware limit. Patch the immediate to -1 in memory; no
+// system file is changed. The display list only offers >2048 sizes when this
+// succeeded (Mw4D3DLimitRemoved, used by display.cpp). Issue #38.
+void PatchD3DimLimit() {
+    if (!g_resolution_hack) {
+        Log("d3dim: resolution hack off\n");
+        return;
+    }
+    wchar_t path[MAX_PATH];
+    UINT n = GetSystemDirectoryW(path, MAX_PATH);
+    if (n == 0 || n + 20 >= MAX_PATH) {
+        Log("d3dim: system path unavailable\n");
+        return;
+    }
+    wcscat_s(path, L"\\d3dim700.dll");
+    HMODULE d3dim = LoadLibraryW(path);
+    if (!d3dim) {
+        Log("d3dim: load failed (%lu)\n", GetLastError());
+        return;
+    }
+    auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(d3dim);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        Log("d3dim: bad header\n");
+        return;
+    }
+    auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(
+        reinterpret_cast<unsigned char*>(d3dim) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        Log("d3dim: bad NT header\n");
+        return;
+    }
+    const unsigned char* base =
+        reinterpret_cast<const unsigned char*>(d3dim) + nt->OptionalHeader.BaseOfCode;
+    const size_t size = nt->OptionalHeader.SizeOfCode;
+    const unsigned char wanted[] = {0xB8, 0x00, 0x08, 0x00, 0x00, 0x39};
+    int patched = 0;
+    for (size_t i = 0; i + sizeof(wanted) <= size; ++i) {
+        if (memcmp(base + i, wanted, sizeof(wanted)) == 0) {
+            DWORD old = 0;
+            void* immediate = const_cast<unsigned char*>(base + i + 1);
+            if (VirtualProtect(immediate, 4, PAGE_EXECUTE_READWRITE, &old)) {
+                *static_cast<DWORD*>(immediate) = 0xFFFFFFFFu;
+                VirtualProtect(immediate, 4, old, &old);
+                ++patched;
+                Log("d3dim: 2048 check removed at %p\n", immediate);
+            }
+            i += sizeof(wanted) - 1;
+        }
+    }
+    g_d3d_limit_removed = patched > 0;
+    if (!patched) {
+        Log("d3dim: 2048 check not found\n");
+    } else {
+        Log("d3dim: %d check(s) removed\n", patched);
+    }
+}
+
 void LoadConfig() {
     wchar_t path[MAX_PATH];
     DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -98,6 +163,7 @@ void LoadConfig() {
     g_clear_fix = GetPrivateProfileIntW(L"display", L"clear_fix", 1, path) != 0;
     g_zbuffer_fix = GetPrivateProfileIntW(L"display", L"zbuffer_fix", 1, path) != 0;
     g_depth_fix = GetPrivateProfileIntW(L"display", L"depth_fix", 1, path) != 0;
+    g_resolution_hack = GetPrivateProfileIntW(L"display", L"resolution_hack", 1, path) != 0;
     g_d3d_trace = GetPrivateProfileIntW(L"debug", L"d3d_trace", 0, path) != 0;
     if (GetPrivateProfileIntW(L"log", L"enabled", 1, path) == 0) {
         return;
@@ -546,6 +612,8 @@ void WriteShot(const wchar_t* path, HDC src_dc, int width, int height,
     DeleteDC(mem);
 }
 
+bool LastLanczosFrame(HDC* dc, int* w, int* h);
+
 void MaybeCaptureFrame(IDirectDrawSurface7* self, IDirectDrawSurface7* src,
                        LPRECT src_rect, LPRECT dest_rect,
                        const RECT* stretched_from) {
@@ -607,7 +675,15 @@ void MaybeCaptureFrame(IDirectDrawSurface7* self, IDirectDrawSurface7* src,
     }
     Log("shot: client %dx%d, present %ld,%ld-%ld,%ld\n", width, height, dest.left,
         dest.top, dest.right, dest.bottom);
-    WriteShot(path, dc, width, height, from, dest);
+    // The Lanczos menu present drew its own image (and the HD movie frames,
+    // issue #52): capture that, as shown.
+    HDC shown = nullptr;
+    int shown_w = 0, shown_h = 0;
+    if (stretched_from && LastLanczosFrame(&shown, &shown_w, &shown_h)) {
+        WriteShot(path, shown, width, height, RECT{0, 0, shown_w, shown_h}, dest);
+    } else {
+        WriteShot(path, dc, width, height, from, dest);
+    }
     src->ReleaseDC(dc);
 }
 
@@ -730,6 +806,17 @@ struct LanczosTarget {
     int height = 0;
 } g_lanczos;
 std::vector<unsigned char> g_lanczos_src;
+bool g_lanczos_shown = false;  // the last menu present was drawn by PresentLanczos
+
+bool LastLanczosFrame(HDC* dc, int* w, int* h) {
+    if (!g_lanczos_shown || !g_lanczos.dc) {
+        return false;
+    }
+    *dc = g_lanczos.dc;
+    *w = g_lanczos.width;
+    *h = g_lanczos.height;
+    return true;
+}
 
 bool PresentLanczos(HWND hwnd, IDirectDrawSurface7* src, const RECT& content, const RECT& view,
                     const RECT (&bars)[2]) {
@@ -798,11 +885,17 @@ bool PresentLanczos(HWND hwnd, IDirectDrawSurface7* src, const RECT& content, co
         g_lanczos.height = dh;
         Log("present scale: Lanczos %dx%d -> %dx%d\n", sw, sh, dw, dh);
     }
-    // 3. Scale and draw.
-    if (!mw4scale::ScaleLanczos(g_lanczos_src.data(), sw * 4, sw, sh, g_lanczos.bits, dw * 4, dw,
-                                dh)) {
+    // 3. Scale and draw - or, while a full-screen movie with an upscaled
+    // copy is playing, that copy's frame; movies drawn in boxes (the menus'
+    // loops) get their upscaled copies painted over the scaled picture
+    // (hdmovie.cpp, issue #52).
+    const bool hd_frame =
+        mw4movie::Present(g_lanczos.bits, dw, dh, content, g_lanczos_src.data(), sw * 4, true);
+    if (!hd_frame && !mw4scale::ScaleLanczos(g_lanczos_src.data(), sw * 4, sw, sh, g_lanczos.bits,
+                                             dw * 4, dw, dh)) {
         return false;
     }
+    mw4movie::Present(g_lanczos.bits, dw, dh, content, g_lanczos_src.data(), sw * 4, false);
     GdiFlush();
     HDC dest_dc = GetDC(hwnd);
     if (!dest_dc) {
@@ -815,6 +908,7 @@ bool PresentLanczos(HWND hwnd, IDirectDrawSurface7* src, const RECT& content, co
     }
     const BOOL drawn = BitBlt(dest_dc, view.left, view.top, dw, dh, g_lanczos.dc, 0, 0, SRCCOPY);
     ReleaseDC(hwnd, dest_dc);
+    g_lanczos_shown = drawn != FALSE;
     if (g_capture_enabled) {
         // Test aid: the cost of the whole menu present, every 5 s.
         static double total = 0.0;
@@ -894,6 +988,7 @@ HRESULT WINAPI Hook_BltInner(IDirectDrawSurface7* self, LPRECT dest_rect,
         }
     }
     const bool same_size = content_w == client_w && content_h == client_h;
+    g_lanczos_shown = false;  // set again if PresentLanczos draws this frame
     if (same_size && on_primary) {
         return g_original_blt(self, dest_rect, src, src_rect, flags, fx);
     }
@@ -1848,9 +1943,66 @@ void PatchTrace(void** vtable, int index, void* hook, void** original) {
 }
 
 
+// IDirect3D7::EnumDevices (slot 3): GameOS counts a display device as usable
+// for 3D only if one of its Direct3D devices has hardware rasterization
+// (D3DDEVCAPS_HWRASTERIZATION, 0x80000); without one it uses its software
+// renderer and the game shows "Hardware Error". Each device is logged once.
+using D3DEnumCallback_t = HRESULT(CALLBACK*)(char* description, char* name, void* desc,
+                                             void* context);
+using D3DEnumDevices_t = HRESULT(WINAPI*)(void*, D3DEnumCallback_t, void*);
+D3DEnumDevices_t g_original_d3d_enum = nullptr;
+
+struct D3DEnumContext {
+    D3DEnumCallback_t callback;
+    void* context;
+};
+
+HRESULT CALLBACK D3DEnumLogger(char* description, char* name, void* desc, void* context) {
+    static char seen[8][64] = {};
+    bool logged = false;
+    for (auto& s : seen) {
+        if (name && strncmp(s, name, sizeof(s) - 1) == 0) {
+            logged = true;
+            break;
+        }
+    }
+    if (!logged && name) {
+        for (auto& s : seen) {
+            if (!s[0]) {
+                strncpy_s(s, name, _TRUNCATE);
+                break;
+            }
+        }
+        const DWORD caps = desc ? *static_cast<const DWORD*>(desc) : 0;
+        Log("d3d device \"%s\" (%s): devcaps 0x%08lX%s\n", name,
+            description ? description : "", caps,
+            (caps & 0x80000) ? " hardware rasterization" : "");
+    }
+    const D3DEnumContext* c = static_cast<const D3DEnumContext*>(context);
+    return c->callback(description, name, desc, c->context);
+}
+
+HRESULT WINAPI Hook_D3DEnumDevices(void* d3d, D3DEnumCallback_t callback, void* context) {
+    if (!callback) {
+        return g_original_d3d_enum(d3d, callback, context);
+    }
+    D3DEnumContext c = {callback, context};
+    const HRESULT result = g_original_d3d_enum(d3d, &D3DEnumLogger, &c);
+    if (FAILED(result)) {
+        Log("d3d EnumDevices failed 0x%08lX\n", static_cast<unsigned long>(result));
+    }
+    return result;
+}
+
 HRESULT WINAPI Hook_D3DCreateDevice(void* d3d, REFCLSID clsid, IDirectDrawSurface7* target,
                                     void** device) {
     HRESULT result = g_original_create_device(d3d, clsid, target, device);
+    if (FAILED(result)) {
+        // IID_IDirect3DHALDevice 84E63DE0, IID_IDirect3DTnLHalDevice F5049E78,
+        // IID_IDirect3DRGBDevice A4665C60 (software).
+        Log("d3d CreateDevice %08lX failed 0x%08lX\n", clsid.Data1,
+            static_cast<unsigned long>(result));
+    }
     if (SUCCEEDED(result) && device && *device) {
         void** vtable = *reinterpret_cast<void***>(*device);
         if (vtable[10] != reinterpret_cast<void*>(&Hook_D3DClear)) {
@@ -1921,16 +2073,45 @@ HRESULT WINAPI Hook_DDQueryInterface(void* self, REFIID iid, void** out) {
             }
             PatchSlot(vtable, 4, reinterpret_cast<void*>(&Hook_D3DCreateDevice));
         }
+        if (vtable[3] != reinterpret_cast<void*>(&Hook_D3DEnumDevices)) {
+            if (!g_original_d3d_enum) {
+                g_original_d3d_enum = reinterpret_cast<D3DEnumDevices_t>(vtable[3]);
+            }
+            PatchSlot(vtable, 3, reinterpret_cast<void*>(&Hook_D3DEnumDevices));
+        }
     }
     return result;
 }
 
+// The IDirectDraw7 vtable is shared by every DirectDraw object, but the hooks
+// written into it do not stay there: by the time GameOS creates its next
+// DirectDraw object (display rebuild, resolution change, mission start) the
+// slots hold the original functions again. Every DirectDraw object is
+// therefore checked, and the hooks re-applied when they are gone; otherwise
+// the mission device never gets the Clear and depth-buffer fixes (per-frame
+// display rebuild and see-through terrain come back).
 void PatchDirectDrawVtable(IDirectDraw7* ddraw) {
-    if (!ddraw || g_original_dd_vtable[6]) {
+    if (!ddraw) {
         return;
     }
     auto* vtable = *reinterpret_cast<void***>(ddraw);
     if (!vtable) {
+        return;
+    }
+    if (g_original_dd_vtable[6]) {
+        if (vtable[0] == reinterpret_cast<void*>(&Hook_DDQueryInterface)) {
+            return;
+        }
+        const bool ok = PatchSlot(vtable, 0, reinterpret_cast<void*>(&Hook_DDQueryInterface)) &&
+                        PatchSlot(vtable, 6, reinterpret_cast<void*>(&Hook_CreateSurface)) &&
+                        PatchSlot(vtable, 14, reinterpret_cast<void*>(&Hook_GetGDISurface)) &&
+                        PatchSlot(vtable, 23, reinterpret_cast<void*>(&Hook_GetAvailableVidMem));
+        static unsigned repatched = 0;
+        const unsigned n = ++repatched;
+        if ((n & (n - 1)) == 0) {
+            Log("DirectDraw vtable %p had lost its hooks; re-applied %s (time %u)\n", vtable,
+                ok ? "ok" : "FAILED", n);
+        }
         return;
     }
     memcpy(g_original_dd_vtable, vtable, sizeof(g_original_dd_vtable));
@@ -2091,12 +2272,17 @@ extern "C" HRESULT WINAPI Proxy_DirectDrawCreateEx(GUID* guid, void** out,
     return result;
 }
 
+extern "C" __declspec(dllexport) int Mw4D3DLimitRemoved() {
+    return g_d3d_limit_removed ? 1 : 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
         InitializeCriticalSection(&g_view_lock);
         LoadConfig();
         Log("ddraw proxy attached\n");
+        PatchD3DimLimit();
         Resolve("DirectDrawCreate");
         g_pfn_AcquireDDThreadLock = reinterpret_cast<void*>(Resolve("AcquireDDThreadLock"));
         g_pfn_CompleteCreateSysmemSurface = reinterpret_cast<void*>(Resolve("CompleteCreateSysmemSurface"));
@@ -2120,4 +2306,19 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         g_pfn_SetAppCompatData = reinterpret_cast<void*>(Resolve("SetAppCompatData"));
     }
     return TRUE;
+}
+// The proxy's log, for hdmovie.cpp.
+void DdrawLog(const char* fmt, ...) {
+    if (g_log == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    char buffer[1024];
+    va_list args;
+    va_start(args, fmt);
+    int n = _vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, fmt, args);
+    va_end(args);
+    if (n > 0) {
+        DWORD written = 0;
+        WriteFile(g_log, buffer, static_cast<DWORD>(n), &written, nullptr);
+    }
 }

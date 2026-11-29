@@ -29,11 +29,13 @@ using MemberFetch_t = void(__fastcall*)(unsigned char* entry, void* edx, void* a
 MemberFetch_t g_member_fetch = nullptr;
 
 constexpr char kTargetName[] = "mercsshellscripts\\OM_Video.script";
+constexpr char kControlsTarget[] = "mercsshellscripts\\OM_Controls.script";
 constexpr char kGameTarget[] = "mercsshellscripts\\OM_Game.script";
 constexpr char kJoinTarget[] = "mercsshellscripts\\JoinRegimentModal.script";
 constexpr char kMainMenuTarget[] = "mercsshellscripts\\MainMenu.script";
 constexpr char kListBoxSuffix[] = "\\cm_listboxes.script";
 constexpr char kChassisSuffix[] = "\\chassis.script";
+constexpr char kMarketTarget[] = "mercsshellscripts\\mechbay\\FreeMarket.script";
 constexpr char kMarker[] = "MW4HOOK_WINDOWED";
 
 // Entry layout (3.1c, matches the retail oracle's FUN_00413480/00413830).
@@ -143,8 +145,10 @@ bool InsertBeforeLine(std::string* text, const char* anchor, size_t from,
 // Drop full-line // comments, trim each line, collapse runs of spaces/tabs
 // outside string literals. One statement per line, CRLF line endings (the
 // original file's), and no newline after the last line (the original ends
-// with "}" too).
-std::string Compact(const std::string& text) {
+// with "}" too). `tight` also drops the spaces next to '=' and ',' and after
+// '(' / before ')' outside strings ("a = f(b, c)" -> "a=f(b,c)"), for a
+// script that has no other room (JoinRegimentModal.script).
+std::string Compact(const std::string& text, bool tight = false) {
     std::string out;
     out.reserve(text.size());
     size_t start = 0;
@@ -178,7 +182,11 @@ std::string Compact(const std::string& text) {
                 continue;
             }
             if (space) {
-                out.push_back(' ');
+                const char before = out.empty() ? '\n' : out.back();
+                const bool drop = tight && (strchr("=,(", before) || strchr("=,)", c));
+                if (!drop) {
+                    out.push_back(' ');
+                }
                 space = false;
             }
             out.push_back(c);
@@ -190,14 +198,18 @@ std::string Compact(const std::string& text) {
 // Writes |text| back into the game's buffer at the same length: a marker
 // comment padded with spaces, then the compacted script. Leaves the buffer
 // untouched if it does not fit.
-void WriteBack(char* data, size_t size, const std::string& text, const char* name,
-               const char* what) {
-    const std::string body = Compact(text);
+bool FitsBack(size_t size, const std::string& text, bool tight = false) {
+    return sizeof(kMarker) + 1 + 2 + Compact(text, tight).size() <= size;
+}
+
+bool WriteBack(char* data, size_t size, const std::string& text, const char* name,
+               const char* what, bool tight = false) {
+    const std::string body = Compact(text, tight);
     std::string out = std::string("//") + kMarker;
     if (out.size() + 2 + body.size() > size) {
         Log("script: %s rewrite needs %zu bytes, have %zu; skipped\n", name,
             out.size() + 2 + body.size(), size);
-        return;
+        return false;
     }
     out.append(size - out.size() - 2 - body.size(), ' ');
     out += "\r\n";
@@ -205,6 +217,7 @@ void WriteBack(char* data, size_t size, const std::string& text, const char* nam
     memcpy(data, out.data(), size);
     Log("script: %s added to %s (%zu bytes, %zu spare)\n", what, name, size,
         size - 2 - body.size() - sizeof(kMarker) - 1);
+    return true;
 }
 
 void InjectWindowedCheckbox(char* data, size_t size) {
@@ -318,6 +331,14 @@ void InjectGameSwitches(char* data, size_t size) {
 // Update (rename) dialog the list starts at the pilot's last choice
 // (kMwoPilotCamo) and a change becomes its default for new 'Mechs. OK and
 // Cancel move down 25 pixels to make room (still inside the frame).
+//
+// New pilot only: a "Vanilla Campaign" checkbox right of the Camouflage list
+// (issue #48; the stock s_checkbox, which toggles itself and draws its
+// label). OK passes its state (option kMwoNewPilotVanilla) just before the
+// pilot is created; camo.cpp records it per pilot and the free market shows
+// such a pilot only the original game's 'Mechs and weapons (see
+// InjectVanillaMarket). The Update dialog hides it: the choice is made once.
+// The script has little room, so this rewrite uses tight compaction.
 void InjectCamoChoice(char* data, size_t size) {
     std::string text(data, size);
     if (text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0) {
@@ -349,24 +370,43 @@ void InjectCamoChoice(char* data, size_t size) {
         create += line;
     }
     create += "oCm.nSelected=nCm\r\ninitialize(oCm)\r\n";
+    const bool vanilla = GetConfig().vanilla_campaign;
+    if (vanilla) {
+        create +=
+            "object oVc=s_checkbox\r\n"
+            "oVc.location=490,398,10\r\n"
+            "oVc.file=WPATH \"checkbox_15x15_4state.tga\"\r\n"
+            "oVc.total_states=4\r\n"
+            "oVc.id=-1\r\n"
+            "oVc.text=\"Vanilla Campaign\"\r\n"
+            "initialize(oVc)\r\n";
+    }
     // Update (rename) dialog: start at the selected pilot's camouflage.
     char update_init[200];
     sprintf_s(update_init,
               "if (useUpdateTitleString)\r\n{\r\n"
               "callback($$Shell_CallbackHandler$$,50,%d,nCm)\r\n"
-              "oCm.nSelected=nCm\r\n}\r\n"
+              "oCm.nSelected=nCm\r\n%s}\r\n"
               "initialize(oCm)\r\n",
-              kMwoPilotCamo);
-    char set_new[120];
+              kMwoPilotCamo, vanilla ? "deactivate(oVc)\r\n" : "");
+    char set_new[240];
     sprintf_s(set_new, "nCm=oCm.nselected\r\ncallback($$Shell_CallbackHandler$$,49,%d,nCm)\r\n",
               kMwoNewPilotCamo);
+    if (vanilla) {
+        char set_vanilla[120];
+        sprintf_s(set_vanilla, "nCm=oVc.state\r\ncallback($$Shell_CallbackHandler$$,49,%d,nCm)\r\n",
+                  kMwoNewPilotVanilla);
+        strcat_s(set_new, set_vanilla);
+    }
     char set_update[120];
     sprintf_s(set_update, "nCm=oCm.nselected\r\ncallback($$Shell_CallbackHandler$$,49,%d,nCm)\r\n",
               kMwoPilotCamo);
 
     bool ok = InsertAfterLine(&text, "initialize(DifficultyListBox)", create);
     ok = ok && InsertAfterLine(&text, "initialize( DifficultyListBox )", update_init);
-    ok = ok && InsertAfterLine(&text, "deactivate( DifficultyListBox )", "deactivate(oCm)\r\n");
+    ok = ok && InsertAfterLine(&text, "deactivate( DifficultyListBox )",
+                               vanilla ? "deactivate(oCm)\r\ndeactivate(oVc)\r\n"
+                                       : "deactivate(oCm)\r\n");
     ok = ok && InsertBeforeLine(&text, "int create_flag = callback(", 0, set_new);
     ok = ok && InsertBeforeLine(&text, "int rename_flag = callback(", 0, set_update);
     // OK / Cancel: 395 -> 420 (the frame ends at 450).
@@ -381,7 +421,8 @@ void InjectCamoChoice(char* data, size_t size) {
         Log("script: JoinRegimentModal.script anchors not found; camouflage list not added\n");
         return;
     }
-    WriteBack(data, size, text, "JoinRegimentModal.script", "Camouflage list");
+    WriteBack(data, size, text, "JoinRegimentModal.script",
+              vanilla ? "Camouflage list and Vanilla Campaign box" : "Camouflage list", true);
 }
 
 // Development only ([debug] automation=1): save every shell script the game
@@ -411,6 +452,11 @@ void DumpScript(const unsigned char* entry) {
         if (name[i] == '\\' || name[i] == '/') {
             base = name + i + 1;
         }
+    }
+    if (script) {
+        // Test aid: which screen scripts load, in order (the regression test
+        // waits for these as screen checkpoints).
+        Log("script: load %.*s\n", static_cast<int>(name + len - base), base);
     }
     char file[MAX_PATH];
     sprintf_s(file, "%s\\%.*s", path, static_cast<int>(name + len - base), base);
@@ -556,6 +602,34 @@ int ReplaceAll(std::string* text, const std::string& from, const std::string& to
     return n;
 }
 
+// Options > Controls > Joystick > None: add a "None" item after the device
+// names (the device indices stay the same; None is the count). The remap
+// poller must not poll an out-of-range index for None; its two guards are
+// narrowed to the real devices.
+void InjectJoystickNone(char* data, size_t size) {
+    std::string text(data, size);
+    if (text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0) {
+        return;
+    }
+    const char* anchor =
+        "callback($$Shell_CallbackHandler$$,GetJoyStickNames,nJoysticks,szJoyNames[])";
+    const std::string block =
+        "if(nJoysticks > 0 && nJoysticks < 10)\r\n"
+        "{\r\n"
+        "szJoyNames[nJoysticks] = \"None\"\r\n"
+        "nJoysticks = nJoysticks + 1\r\n"
+        "}\r\n";
+    if (!InsertAfterLine(&text, anchor, block)) {
+        Log("script: OM_Controls.script anchor not found; None option not added\n");
+        return;
+    }
+    ReplaceAll(&text, "if (parent.nJoysticks != 0)",
+              "if (parent.nJoysticks > 1 && parent.nJoySelected < parent.nJoysticks - 1)");
+    ReplaceAll(&text, "if(parent.nJoysticks != 0)",
+              "if(parent.nJoysticks > 1 && parent.nJoySelected < parent.nJoysticks - 1)");
+    WriteBack(data, size, text, "OM_Controls.script", "Joystick None option");
+}
+
 // Script lines that set mwt to `var` without spaces, '_' and '-'.
 #define MW_SQUEEZE(var)                                                          \
     "mwt = \"\"\r\n"                                                             \
@@ -565,6 +639,16 @@ int ReplaceAll(std::string* text, const std::string& from, const std::string& to
     "if (equal$(mwc, \"_\") != true)\r\n{\r\n"                                   \
     "if (equal$(mwc, \"-\") != true)\r\n{\r\n"                                   \
     "mwt = mwt mwc\r\n}\r\n}\r\n}\r\n}\r\n"
+
+// Appended to the filter's GUI_INIT block (see InjectListFilter).
+#define MW_LIST_TRACE                                                             \
+    "if (mwdbg == 1)\r\n{\r\n"                                                    \
+    "callback($$Shell_CallbackHandler$$, 49, 208, filter_class, vis_count)\r\n"    \
+    "for (mwi = 0; mwi < vis_count; mwi++)\r\n{\r\n"                               \
+    "callback($$Shell_CallbackHandler$$, 49, 207, list_item[vis[mwi]], "           \
+    "row_class[vis[mwi]])\r\n}\r\n}\r\n"
+const char kListTraceMarker[] = "if (mwdbg == 1)";
+const std::string kListTrace = MW_LIST_TRACE;
 
 void InjectListFilter(char* data, size_t size) {
     std::string text(data, size);
@@ -597,7 +681,7 @@ void InjectListFilter(char* data, size_t size) {
                                "string mwn\r\nstring mws\r\nstring mwt\r\nstring mwc\r\n"
                                "int mwj\r\nint mwready = 0\r\nstring mwnames[128]\r\n"
                                "int count_classes = 0\r\nint mwrc\r\n"
-                               "int row_class[max_items]\r\nint class_present[5]\r\n"
+                               "int row_class[max_items]\r\nint class_present[5]\r\nint mwdbg = 1\r\n"
                                "for (mwi = 0; mwi < max_items; mwi++)\r\n{\r\nvis[mwi] = mwi\r\n}\r\n");
     ok = ok && InsertInsideBlock(&text, "GUI_INIT",
                                  "if (filter_class < 0 && count_classes == 0)\r\n{\r\n"
@@ -632,7 +716,7 @@ void InjectListFilter(char* data, size_t size) {
                                  // Unknown rows (e.g. a renamed 'Mech) stay in every class.
                                  "if (filter_class < 0 || mwrc < 0 || mwrc == filter_class)\r\n"
                                  "{\r\nvis[vis_count] = mwi\r\nvis_count++\r\n}\r\n"
-                                 "}\r\n}\r\n");
+                                 "}\r\n}\r\n" MW_LIST_TRACE);
     // Keep the scroll position inside the (possibly shorter) list.
     ok = ok && InsertAfterLine(&text, "o_thumbregionbot.location = location.x+itemWidth,",
                                "if (top_of_list > vis_count - num_displayed)\r\n{\r\n"
@@ -653,6 +737,15 @@ void InjectListFilter(char* data, size_t size) {
             "MechLab class filter not added\n",
             sizes, status, sel, items, pick);
         return;
+    }
+    // Test aid ([debug] automation=1): the list reports its visible rows to the
+    // hook (option 208: filter and count, 207: each row and its class), which
+    // logs them for tools/Test-Mw4Regression.ps1. Left out when automation is
+    // off, or when it would not fit the member's buffer.
+    const size_t trace = text.find(kListTraceMarker);
+    if (trace != std::string::npos &&
+        (!GetConfig().debug_automation || !FitsBack(size, text))) {
+        text.erase(trace, kListTrace.size());
     }
     WriteBack(data, size, text, "cm_listboxes.script", "MechLab class filter (list)");
 }
@@ -740,6 +833,77 @@ void InjectClassChoice(char* data, size_t size) {
     WriteBack(data, size, text, "chassis.script", "MechLab class filter (droplist)");
 }
 
+// ---------------------------------------------------------------------------
+// Vanilla campaign free market (issue #48).
+//
+// The campaign's Free Market (mechbay\FreeMarket.script) fills each list
+// page with one FM callback into ids[] and five parallel arrays, then builds
+// the rows from them; a purchase takes the item id from the row. For the
+// market list (not the player's own inventory) of a vanilla-campaign pilot
+// (option kMwoPilotVanilla), the arrays are compacted right after that
+// callback so they hold only items of the original 2002 game (Microsoft's
+// retail list, MechLabHeaders_MERCS.h):
+//   weapons    0-16 (lasers, PPC, ER PPC), 26-27 (Flamer, Clan Flamer),
+//              51-78 (LRM .. Artillery Beacon), 100-123 (AC/5 .. Long Tom):
+//              the 71 weapons. MekTek's are 17-25, 28-50, 79-99 and 125.
+//   equipment  131-149 (jump jets, AMS, heat sinks, ...): all original.
+//   'Mechs     chit 150 + id 0-43: the 44 original 'Mechs (with the two
+//              'Mech Paks); MekTek's are ids 44-127.
+//   personnel  450 and up: unchanged.
+// Instant Action has no market; other pilots, and the player's inventory
+// (what the pilot already owns), are untouched. The page then reports the
+// counts to the hook (option kMwoVanillaTrace) for the log.
+void InjectVanillaMarket(char* data, size_t size) {
+    std::string text(data, size);
+    if (text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0) {
+        return;
+    }
+    char head[200];
+    sprintf_s(head,
+              "if (id == MARKET_INVENTORY_LIST_ID)\r\n{\r\n"
+              "int mwv = 0\r\n"
+              "callback($$Shell_CallbackHandler$$,50,%d,mwv)\r\n"
+              "if (mwv == 1)\r\n{\r\n",
+              kMwoPilotVanilla);
+    char tail[160];
+    sprintf_s(tail,
+              "callback($$Shell_CallbackHandler$$,49,%d,mwn,mwk)\r\n"
+              "nOfItems = mwk\r\n}\r\n}\r\n",
+              kMwoVanillaTrace);
+    std::string block = head;
+    block +=
+        "int mwn = nOfItems\r\n"
+        "int mwk = 0\r\n"
+        "int mwi\r\nint mwd\r\nint mwok\r\n"
+        "for (mwi = 0; mwi < mwn; mwi++)\r\n{\r\n"
+        "mwd = ids[mwi]\r\n"
+        "mwok = 1\r\n"
+        "if (mwd > 16 && mwd < 150)\r\n{\r\nmwok = 0\r\n}\r\n"
+        "if (mwd == 26 || mwd == 27)\r\n{\r\nmwok = 1\r\n}\r\n"
+        "if (mwd >= 51 && mwd <= 78)\r\n{\r\nmwok = 1\r\n}\r\n"
+        "if (mwd >= 100 && mwd <= 123)\r\n{\r\nmwok = 1\r\n}\r\n"
+        "if (mwd >= 131 && mwd < 150)\r\n{\r\nmwok = 1\r\n}\r\n"
+        "if (mwd >= 194 && mwd < 450)\r\n{\r\nmwok = 0\r\n}\r\n"
+        "if (mwok == 1)\r\n{\r\n"
+        "ids[mwk] = ids[mwi]\r\n"
+        "trade_value[mwk] = trade_value[mwi]\r\n"
+        "salvage_damage[mwk] = salvage_damage[mwi]\r\n"
+        "salvage_range[mwk] = salvage_range[mwi]\r\n"
+        "salvage_heat[mwk] = salvage_heat[mwi]\r\n"
+        "salvage_weapon_recycle[mwk] = salvage_weapon_recycle[mwi]\r\n"
+        "inventory_count[mwk] = inventory_count[mwi]\r\n"
+        "mwk++\r\n}\r\n}\r\n";
+    block += tail;
+    // The page's own fill (inventory_list's GUI_EXECUTE); the transaction
+    // window's call uses FMDataSetupTransactingChits instead.
+    if (!InsertAfterLine(&text, "callback ($$FM_CallbackHandler$$, inventoryPageCallback, ids[]",
+                         block)) {
+        Log("script: FreeMarket.script anchor not found; vanilla market filter not added\n");
+        return;
+    }
+    WriteBack(data, size, text, "FreeMarket.script", "Vanilla campaign market filter");
+}
+
 bool EndsWithI(const char* name, size_t len, const char* suffix) {
     const size_t n = strlen(suffix);
     return len >= n && _strnicmp(name + len - n, suffix, n) == 0;
@@ -762,13 +926,17 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             }
         }
         const bool video = len == sizeof(kTargetName) - 1 && _stricmp(name, kTargetName) == 0;
+        const bool controls =
+            len == sizeof(kControlsTarget) - 1 && _stricmp(name, kControlsTarget) == 0;
         const bool game = len == sizeof(kGameTarget) - 1 && _stricmp(name, kGameTarget) == 0;
         const bool join = len == sizeof(kJoinTarget) - 1 && _stricmp(name, kJoinTarget) == 0;
         const bool menu = GetConfig().menu_badge && len == sizeof(kMainMenuTarget) - 1 &&
                           _stricmp(name, kMainMenuTarget) == 0;
         const bool list = GetConfig().mechlab_filter && EndsWithI(name, len, kListBoxSuffix);
         const bool chassis = GetConfig().mechlab_filter && EndsWithI(name, len, kChassisSuffix);
-        if (!video && !game && !join && !menu && !list && !chassis) {
+        const bool market = GetConfig().vanilla_campaign && len == sizeof(kMarketTarget) - 1 &&
+                            _stricmp(name, kMarketTarget) == 0;
+        if (!video && !controls && !game && !join && !menu && !list && !chassis && !market) {
             return;
         }
         const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
@@ -781,6 +949,8 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         }
         if (video) {
             InjectWindowedCheckbox(data, size);
+        } else if (controls) {
+            InjectJoystickNone(data, size);
         } else if (game) {
             InjectGameSwitches(data, size);
         } else if (join) {
@@ -789,6 +959,8 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             InjectMainMenuBadge(data, size);
         } else if (list) {
             InjectListFilter(data, size);
+        } else if (market) {
+            InjectVanillaMarket(data, size);
         } else {
             InjectClassChoice(data, size);
         }

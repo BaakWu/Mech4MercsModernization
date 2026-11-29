@@ -70,13 +70,40 @@ void LoadConfig() {
     g_config.aim_sensitivity = (sensitivity > 0.05f && sensitivity < 20.0f) ? sensitivity : 1.0f;
     g_config.aim_marker = GetPrivateProfileIntW(L"aim", L"marker", 1, path) != 0;
     g_config.aim_gyro = GetPrivateProfileIntW(L"aim", L"gyro", 0, path) != 0;
+    g_config.aim_gyro_carry = GetPrivateProfileIntW(L"aim", L"gyro_carry", 1, path) != 0;
     g_config.aim_auto_center = GetPrivateProfileIntW(L"aim", L"auto_center", 0, path) != 0;
     g_config.full_company = GetPrivateProfileIntW(L"campaign", L"full_company", 0, path) != 0;
+    g_config.vanilla_campaign = GetPrivateProfileIntW(L"campaign", L"vanilla", 1, path) != 0;
     g_config.hud_sharp = GetPrivateProfileIntW(L"hud", L"sharp", 1, path) != 0;
     g_config.mechlab_filter = GetPrivateProfileIntW(L"mechlab", L"class_filter", 1, path) != 0;
     g_config.menu_badge = GetPrivateProfileIntW(L"frontend", L"badge", 1, path) != 0;
     g_config.hud_names = GetPrivateProfileIntW(L"hud", L"names", 1, path) != 0;
+    g_config.hud_aspect = GetPrivateProfileIntW(L"hud", L"aspect", 1, path) != 0;
+    g_config.hud_smooth = GetPrivateProfileIntW(L"hud", L"smooth", 1, path) != 0;
+    g_config.debug_hud_trace =
+        GetPrivateProfileIntW(L"debug", L"hud_trace", 0, path) != 0;
+    g_config.debug_hud_dump = GetPrivateProfileIntW(L"debug", L"hud_dump", 0, path) != 0;
+    g_config.debug_hud_factor =
+        static_cast<int>(GetPrivateProfileIntW(L"debug", L"hud_factor", 0, path));
     g_config.sound_background = GetPrivateProfileIntW(L"sound", L"background", 1, path) != 0;
+    g_config.sound_recover = GetPrivateProfileIntW(L"sound", L"recover", 1, path) != 0;
+    g_config.gameos_heap_fallback =
+        GetPrivateProfileIntW(L"gameos", L"heap_fallback", 1, path) != 0;
+    g_config.debug_sound_lost =
+        static_cast<int>(GetPrivateProfileIntW(L"debug", L"sound_lost", 0, path));
+    g_config.debug_sound_lost_all =
+        GetPrivateProfileIntW(L"debug", L"sound_lost_all", 0, path) != 0;
+    g_config.debug_sound_lost_play =
+        static_cast<int>(GetPrivateProfileIntW(L"debug", L"sound_lost_play", 0, path));
+    g_config.debug_abl_crash =
+        static_cast<int>(GetPrivateProfileIntW(L"debug", L"abl_crash", 0, path));
+    g_config.input_controllers = GetPrivateProfileIntW(L"input", L"controllers", 1, path) != 0;
+    g_config.input_other_devices =
+        GetPrivateProfileIntW(L"input", L"other_devices", 0, path) != 0;
+    g_config.input_gamepad_layout =
+        GetPrivateProfileIntW(L"input", L"gamepad_layout", 1, path) != 0;
+    g_config.input_joystick_none =
+        GetPrivateProfileIntW(L"input", L"joystick_none", 0, path) != 0;
     // "None" (or "_") = no camouflage; otherwise the camouflage's code, the
     // first character of its MechLab name (e.g. "a" for "a-Snow - SnowBall").
     wchar_t camo[64] = {};

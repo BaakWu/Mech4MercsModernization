@@ -29,3 +29,13 @@
 /dist/*.exe
 /dist/*.zip
 /dist/*.pdb
+
+# Hook build output and local link leftovers.
+/src/hook/bin/
+/src/hook/*.obj
+/src/hook/*.exp
+/src/hook/*.lib
+
+# Upscaled movies embedded in the release installer (issue #52). Made from
+# the game's own movies; never committed.
+/hd-movies/

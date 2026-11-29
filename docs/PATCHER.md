@@ -20,30 +20,49 @@ One window:
   - *Throttle Decay setting* (always included; it is an Options > Game
     switch, off until the player turns it on)
   - *MechWarrior 5-style controls* (optional checkbox; writes
-    `[controls] mw5=1` and `[aim] track_pointer=1`): the MW5 key layout
-    (new pilots get it automatically; existing pilots via DEFAULT in
-    Options > Controls) and the mouse aim point. Unticked keeps MW4's
-    controls.
+    `[controls] mw5=1` and, on a first install, `[aim] track_pointer=1`):
+    the MW5 key layout (new pilots get it automatically; existing pilots
+    via DEFAULT in Options > Controls) and the mouse aim point. Unticked
+    keeps MW4's controls. An update keeps an existing `track_pointer`
+    unless this checkbox is changed.
   - *Full company in campaign missions* (optional, experimental; writes
     `[campaign] full_company=1`): campaign missions that allow lancemates
     allow 7, including the Secondary Lance (issue #21).
+  - *Upscaled movies* (optional, ticked by default; issue #52): the 21
+    AI-upscaled movies (`tools/hdmovies/`, about 270 MB) into `mw4patch-hd\`,
+    which the ddraw proxy shows in place of the game's movies
+    (`docs/HOOK.md`). A build without `hd-movies\` has no movies and the
+    checkbox is disabled.
+- **Play** (enabled when the patch is installed) starts the game through the
+  patch's windowed shortcut, or `MW4Mercs.exe -window` when the shortcut is
+  missing, and closes the installer.
 - **Install** (shows **Update** when already installed), **Uninstall**,
   **Close**, and a log of the install output.
 
 Install/uninstall run on a worker thread; the result is shown in a message
 box. If the folder is not writable (Program Files), the installer offers to
-restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5` and
-`--full-company`).
+restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
+`--full-company` and `--hd-movies` / `--no-hd-movies`).
 
 **Update** re-runs install over an existing install:
 
 - The hook files are replaced (not backed up, since they are ours), and the
   MW5 choice is applied.
-- The player's Throttle Decay, Gyro Aim and aim settings from the installed
-  `mw4hook.ini` are kept.
-- The display settings in `options.ini` are left alone. Only a first install
-  writes the 1024x768 / 32-bit / Windowed keys; before 1.4 every update reset
-  the resolution.
+- The player's Throttle Decay, Gyro Aim, aim point (`[aim] track_pointer`)
+  and other aim settings from the installed `mw4hook.ini` are kept. The aim
+  point is only realigned with `[controls] mw5` when the MW5 checkbox itself
+  changes.
+- The player's display settings in `options.ini` are kept. Only a first
+  install writes the 1024x768 / 32-bit / Windowed keys; before 1.4 every
+  update reset the resolution. An update repairs keys that are missing or
+  that the game cannot use, the values behind the "hardware or driver setup
+  is not compatible" dialog: `videodriverindex` not 0-15 (e.g. `-1`),
+  `screenwidth` / `screenheight` outside 480-16384 (e.g. `0`) and `bitdepth`
+  other than 16 or 32 (e.g. `65535`). They get the first-install values and
+  the installer reports `Repaired N invalid display setting(s)`. Valid values
+  are not touched, and the file is not rewritten when nothing is invalid. The
+  repair runs after the install is complete, so a failure there is only a
+  warning.
 
 ## What it does
 
@@ -70,7 +89,30 @@ On install it:
    company choice, and `decay` carried over from an existing install),
 7. creates `MechWarrior 4 Mercenaries (Windowed).lnk` and updates the existing
    `Shortcut to MW4Mercs.exe.lnk` to use `-window`,
-8. writes `mw4patch-install.ini` with installed hashes and backup names.
+8. sets the game's `Assets\Binaries\imagehlp.dll` (2003) aside as
+   `imagehlp.dll.mw4patch-disabled` (issue #35: Windows finds it on the
+   game's DLL search path and it stops NVIDIA's DirectDraw hardware path,
+   giving the "Hardware Error"); a failure here is only a warning,
+9. with *Upscaled movies*: creates `mw4patch-hd\` if needed and writes each
+   movie (skipped when the file there already has the same hash; a file of
+   the same name the patch did not install is the player's own and is kept);
+   unticked on an update, removes the movies it installed,
+10. writes `mw4patch-install.ini` with installed hashes, backup names,
+   `aside.imagehlp.dll`, `hd_movies=1|0`, `movie.<name>=<sha256>` per
+   installed movie and `hd_dir_created=1` when it made the folder.
+
+Uninstall also deletes the movies the record lists (only when their hash
+still matches) and `mw4patch-hd\` when the patch created it and it is empty.
+
+The movies are embedded as RCDATA from `IDR_HD_MOVIE_BASE` (1000) with a
+`<id> <name> <sha256>` list (`IDR_HD_LIST`); `src/patcher/build.ps1 -HdMovies
+<folder>` (default `hd-movies\`) embeds them, `tools/New-Mw4Release.ps1`
+requires all 21 (`-NoHdMovies` builds without).
+
+Uninstall renames `imagehlp.dll.mw4patch-disabled` back to `imagehlp.dll`
+(the 3.1c original, SHA-256 `8b437274...`), so the folder matches the full
+manifest again. This is the only game file the patch touches (owner decision
+2026-11-19).
 
 The game executable is never modified. The proxy makes the `-window` switch
 follow the Windowed setting: a raw `MW4Mercs.exe` launch is relaunched with
@@ -109,7 +151,10 @@ mw4patch.exe info      [install-dir]
 
 If `install-dir` is omitted, the current directory is used. Without `--mw5` /
 `--no-mw5`, install keeps the installed MW5 setting (off on a first install);
-the same for `--full-company` / `--no-full-company`.
+the same for `--full-company` / `--no-full-company`. A new `--mw5` /
+`--no-mw5` also sets `[aim] track_pointer` to match; otherwise an existing
+`track_pointer` is kept, so an update never turns off the aim point on its
+own.
 
 Examples:
 

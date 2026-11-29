@@ -41,9 +41,53 @@ memory after the PECompact stub has unpacked the image.
   The options screen has no Cancel (OK always saves); the Video tab's
   **Reset** button restores the resolution *and* the Windowed setting to their
   values from when the tab was opened.
-- Sizes larger than the monitor (the 3.1c list goes up to 5040x1050): in a
+- Sizes larger than the monitor: the list is the same on every machine;
+  rows that fit the primary monitor are white and larger ones red. In a
   framed window the window is shrunk to fit the work area with the aspect
-  kept; the game still renders at the chosen size and the picture is scaled.
+  kept; the game still renders at the chosen size and the picture is
+  scaled.
+- **The list goes up to 4K** (issue #38): 29 sizes, from 640x480 to
+  3840x2160, including 2560x1080 (added 2026-11-25 for the 21:9 monitors
+  and the regression test, issue #45), 2560x1200, 2560x1440, 2560x1600 and
+  3440x1440. 29 is also the number of rows the game's own list holds.
+  2048x1536 remains out (it still stops on the loading screen; cause not
+  found). Two runtime fixes make the larger sizes playable:
+  - **Direct3D 7's artificial 2048 px limit.** `IDirect3D7::CreateDevice` in
+    Windows' own `d3dim700.dll` (10.0.26100.5074) compares the render
+    target's width and height with `0x800` and returns
+    `DDERR_INVALIDOBJECT` (`0x88760082`) above it, whatever the card
+    reports (16384x16384 on the test Radeon). This build has two copies of
+    the check (`B8 00 08 00 00 39`). The `ddraw.dll` proxy changes both
+    immediates to `-1` in memory, before GameOS creates a device; no
+    system file is touched. `Mw4D3DLimitRemoved` reports whether it
+    worked, and the list omits sizes above 2048 if it did not.
+  - **The HUD only knows certain screen heights.**
+    `HUDNumberText::GetIndex` (`0x00563A70`) picks the HUD's number font by
+    screen height. It knows 480, 600, 720, 768, 800, 854, 864, 900, 960,
+    1024, 1050, 1080, 1200, 1536, 1600 and 2400. 1440 and 2160 take its
+    error path (0x563D01), whose dialog never shows, so the mission load
+    waits forever. The display hook maps 1440 to the 1600 text set and 2160
+    to the 2400 set for the duration of the call, then restores the real
+    height. The list omits 1440/2160 if that hook could not be installed.
+  - The HUD atlas sharpener (`[hud] sharp`) copies the 256x256 atlases by a
+    power-of-two factor, 2x below 960 px tall and 4x from there (issue #43;
+    4x only above 1200 before), so the atlases stay power-of-two textures
+    at 1440p/4K.
+
+  After the game fills the list (ShellGetSupportedResolutions, shell
+  callback 124, `0x0051CD50`), the hook rewrites it in place with its 28
+  sizes and maps the rows to them. A saved size that cannot be played (an
+  older `options.ini`, or a size whose fix failed) is replaced at startup
+  by the listed size of the closest shape that fits inside it
+  (2048x1536 → 1600x1200), and saved on the next OK. **On a larger
+  monitor, Windowed off (borderless) scales the mission to fill the
+  screen.**
+- Verified (2026-11-21, 2560x1440 monitor): missions load and render at
+  2560x1440 (~150-160 fps), 2560x1600, 3440x1440 (~135 fps) and 3840x2160
+  (~130 fps; the borderless window is clamped to the 2560x1440 monitor and
+  the picture is scaled). The Video tab shows the selected size (including
+  3840 x 2160) and the list log reported 28 of 28 sizes (29 since 2560x1080). A 4K mission renders
+  the HUD at the 2400 text set with 1024x1024 sharpened atlases.
 - **Never 16-bit:** 16-bit requests are raised to 32-bit, and the 16-bit
   fallbacks in GameOS' (now unused) fullscreen setup are raised to 32-bit.
 - DPI: the process opts out of DPI virtualization, so one game pixel is one
@@ -136,9 +180,8 @@ next to the pilot names, which are TrueType text (Arial Rounded MT Bold)
 drawn at the screen resolution.
 
 When the game fetches one of those images from its archive, the member fetch
-hook (`0x00419150`) replaces it with a larger copy. The factor is the HUD
-scale (screen height / 600) rounded up, 2..4 (2 at 1080p, 3 at 1440p, 4 at
-2160p), so the atlas is drawn close to 1:1 on screen.
+hook (`0x00419150`) replaces it with a larger copy: 4x from 960 px tall,
+2x below (issue #43), so the game filters the atlas down to the screen.
 
 - **'Mech names in the roster are redrawn from the game's font.** HUDComm
   (the lance roster) registers one name image per chassis index *c*
@@ -163,11 +206,19 @@ scale (screen height / 600) rounded up, 2..4 (2 at 1080p, 3 at 1440p, 4 at
   a texel's whole 7x7 neighbourhood is white or fully transparent, the alpha
   is upscaled with Lanczos-3 and its edges are firmed (contrast 3 around 35%
   coverage, so thin diagonals keep their weight).
-- **Everything else** (translucent panels, coloured lines, the damage-label
-  boxes, the weapon-group digits) is copied texel for texel, so it looks
-  exactly as before and nothing bleeds between tightly packed drawings. An
+- **Everything else** (the radar's rings, rim and scale numbers, the
+  damage labels, the paper doll, the weapon-group digits) is doubled with a
+  pixel-art upscaler (2xBR without blending, once per doubling; issue #43):
+  a corner of each new 2x2 block takes a neighbour's colour where an edge
+  runs diagonally past it, so the radar's rings and rim come out round
+  instead of stair-stepped. Only the original texels' colours are used, so
+  nothing blurs or bleeds between tightly packed drawings. Two rules keep
+  small features: the inside corner of a 1-texel stroke is not rounded (the
+  HD/LT/CT labels keep their letters), and a step is only smoothed where the
+  stroke continues past it (a tick mark's 1-texel arm is left alone). An
   earlier version that filtered every texel doubled the radar rings and
-  pulled the white dividers into the label boxes.
+  pulled the white dividers into the label boxes. About 47 ms per atlas at
+  mission load (0.8 s in all).
 
 Direct3D texture coordinates are 0..1, so the larger atlas draws in the same
 places. The new image is allocated with the game's own allocator (the call
@@ -182,6 +233,153 @@ in `hud6a`; the roster's 'Mech names (BEHEMOTH II, BLACK HAWK, BLOOD ASP, ...)
 are crisp, right-aligned in their places; radar, damage labels, weapon groups
 and the rest of the HUD are unchanged. `[hud] names=0` keeps the upscaled
 original name images; `[hud] sharp=0` restores the stock images.
+
+### HUD panels keep their 4:3 shape (`[hud] aspect=1`, `[hud] smooth=1`; issue #43)
+
+The mission HUD is laid out in an 800x600 space. Its helpers turn that into
+pixels with two factors the HUD sets each frame (`0x00561CCB`, globals read
+from the pattern): width / 800 and height / 600. On a wider screen the
+panels were pulled sideways: 1.2x at 1920x1200, 1.78x at 2560x1080.
+
+- **Which panels.** Every HUD component draws through vtable slot 0 (the
+  HUD loop at `0x00636C63`). The hook finds the components' vtables through
+  the game's RTTI (`.?AVHUDDamage@MechWarrior4@@` -> complete object locator
+  -> the one vtable that points to it; 25 classes, about 50 ms) and wraps
+  slot 0. Anchors: left = target panel (HUDTargetDamage) and its target
+  camera; right = weapons (HUDWeapon) and damage (HUDDamage); centre =
+  compass (HUDNav), torso bar, heat, coolant, jump, speed. Left alone:
+  reticle, target arrows, chat, objectives, score, and the radar
+  (`GUIRadarManager`), which already sizes itself for the screen shape.
+- **How.** While a panel draws, the width factor is set to the height
+  factor, so everything the game computes for it (positions, sizes, its
+  font scale) comes out in 4:3 proportions as if the screen were 800 * sy
+  wide. Its vertices are then moved sideways by a whole number of pixels,
+  `a * (W - 800 * sy)` with a = 0 / 1/2 / 1, so it stays against its side.
+  A pure translation keeps text and images pixel for pixel. The vertices are
+  caught in GameOS' draw functions (lines `0x00713E50`, triangles
+  `0x00713E80`, quads `0x00713EC0`, fans `0x00713F70`, text glyph quad
+  `0x00744500`; 5- or 6-byte detours).
+- **Queued images.** The HUD's textured images are not drawn by the
+  components: they queue them (`0x00562260`, 7-byte detour) into a vector
+  that is sorted and drawn after the loop (`0x00561E00`). The queue hook
+  records which panel queued each item; the flush loop's call of the
+  per-item draw (`0x00561F53`, call target replaced) draws it with that
+  panel's settings.
+- **Target camera.** Every 3D camera sets its viewport as fractions of the
+  screen (`0x00488DA0`, 6-byte detour). A viewport that does not span the
+  screen (the target camera in the target panel, the zoom window) keeps its
+  4:3 width against its side, decided by where it sits, rounded to pixels.
+- **Smooth lines** (`[hud] smooth`). Direct3D 7 draws a line as a hard
+  1-pixel staircase. In the HUD, a slanted line is drawn instead as a thin
+  quad with a solid core (0.1 px half-width) and soft edges falling to alpha
+  0 at 0.9 px, with GameOS' alpha blending on for the draw
+  (gos_SetRenderState `0x00714070`, state 0xD = 3; the previous value is read
+  from GameOS' state array and restored). Horizontal and vertical lines are
+  drawn as before.
+- 4:3 and narrower screens are unchanged (the factors are equal).
+  `[hud] aspect=0` restores the stretched layout; `[hud] smooth=0` the
+  stock lines.
+- Test aids: `[debug] hud_trace=1` logs one frame's HUD draws (bounding box
+  per component, and per call chain outside them) for each
+  `mw4hook-hudtrace.req` file; `[debug] hud_anchor_<Class>=left|center|
+  right|none` overrides an anchor; `[debug] hud_dump=1` writes the original
+  HUD images to `mw4hook-hud\`; `[debug] hud_factor=2|4` forces the image
+  factor.
+
+- **Radar rings** (part of `[hud] sharp`). The radar picture in `hud4.tga`
+  (texels 104..235 x 128..255) has two 1-texel range rings and a rim (a
+  dark brown ring with a grey outline). Magnified, they are staircases that
+  the pixel-art upscaler can only round off near 45 degrees, so in the
+  upscaled atlas they are drawn again as anti-aliased circles of the same
+  colour, width, centre and radius (fitted to the texture: centre 168.0,
+  191.5 texels; radii 26.13, 42.37; rim 55.13, outline 56.13). Only output
+  pixels whose source texel is a ring, disk or panel colour are touched, so
+  the scale numbers, ticks and markers stay as they are. The texture is
+  checked first (97% of its ring and rim texels must lie on those circles),
+  otherwise nothing changes.
+- **Small white texts** (group digits, labels) are filtered at the factor
+  they had before (2x up to 1200 px tall, 4x above) and copied texel for
+  texel into the 4x atlas: filtered at 4x and shrunk by the game they came
+  out blobby.
+- **Target panel weapon names** (part of `[hud] names`). With the reticle on
+  a 'Mech, the target panel lists its weapons as 28 x 4-texel images in a
+  3 x 4 pixel font (HUDTargetDamage registers them in two loops: 3.1c
+  `0x0065205D`, `hud4`, ids 100..157, x 60..88, y 24 + 4i; `0x006520B7`,
+  `hud4x`, 9 rows). The game has no text for them, so each row is decoded
+  from its pixels (a table of the font's 27 glyphs; the one shape the font
+  uses for both M and N is read as N in NARC and LNG TOM) and drawn again
+  in MicroStyle Bold Extended at the same height and place, left-aligned.
+  All 67 decode (AC10 ... C ULTR4, LG X PLS ... CLUSTER; the list is in the
+  log); a row with an unknown glyph would be left as it is.
+
+Verified (2026-11-27) in Eaton - Merc Alley (Atlas) at 1920x1200 windowed,
+2560x1080 borderless and 1600x1200 (4:3 reference): weapons, damage
+(bars and paper doll), target panel with its 3D target view, compass and
+heat/speed keep their 4:3 shape against their edges; the radar is
+unchanged in shape; text stays at its native size. In Coliseum (owner
+holding the reticle on a Raven): the opponent's paper doll keeps its shape
+and its weapon names (NARC, SM PLS, SM LAS, LRM15) read in the HUD font.
+
+### Upscaled movies (`mw4patch-hd\`; issue #52)
+
+The game's 21 movies (`Content\Movies`) are small: 480x360 and 640x480
+MPEG-1 for the intros and campaign movies, 160x213 to 320x496 MPEG-1/AVI
+for the menus' loops, flags and static. When the game folder has an
+upscaled copy, `mw4patch-hd\<name>.mp4` (H.264, any size, same frame count
+and rate as the original), the menu present shows that copy instead, in the
+movie's place. The release installer ships the 21 copies as the optional
+*Upscaled movies* component (owner decision 2026-11-28; about 270 MB, made with
+`tools/hdmovies/`); without the folder nothing changes, so there is no ini
+setting.
+
+The game still plays the original: sound, timing, looping and click-to-skip
+are unchanged; only the picture comes from the HD file. How:
+
+- **Events** (dinput proxy, `movies.cpp`). GameOS' DirectShow wrappers are
+  detoured: `OpenFile` (`0x007508B0`, the file name), `SetState`
+  (`0x00750700`, run/stop) and `GetSampleTimes` (`0x00750B40`, the movie
+  clock of each stream, found through the sample's media stream). The movie
+  object's constructor (`0x00731FC0`, thiscall `(name, mode)`) and destructor
+  (`0x007324B0`) give each stream its object: mode 0 is a movie GameOS draws
+  itself, mode 1 one the shell draws as a texture (handle at `+0xE8`); the
+  movie size is at `+0xB8`/`+0xBC`.
+- **Where each movie is drawn.** Mode 0 (the intros, the campaign movies and
+  the main menu's three loops) is drawn by one call, `Blt(back buffer, dest
+  rect, movie surface (+0x28), source rect, DDBLT_WAIT)` at `0x00731DFB`;
+  that call is redirected. Mode 1 (the four sponsor flags on Roster > New)
+  is drawn by the shell through the text glyph quad (`0x00744500`) with the
+  movie's texture in render state 1; the GameOS draw detours of #43 report
+  it, and its texture coordinates are turned into fractions of the movie (it
+  sits in the top left of a power-of-two texture, 268x176 in 512x256). Each
+  draw is sent to the ddraw proxy (`Mw4MovieRect`) with the back buffer.
+- **Decode** (ddraw proxy, `hdmovie.cpp`). One Media Foundation source reader
+  per open movie (up to 8) on its own thread, RGB32 at the size the movie
+  is drawn in the view (Media Foundation's video processor resizes), four
+  frames ahead, kept on the game's clock for that stream; a clock that jumps
+  back (a loop) seeks the HD file. Media Foundation is delay-loaded, so a
+  Windows N edition without it just keeps the original movies.
+- **Present.** A movie is shown only in the frames GameOS drew it. One drawn
+  over the whole picture (intros, campaign) replaces the scale. In a box, the
+  menu usually draws over the movie (buttons, frames, the dark glass over the
+  main menu's centre loop, the sponsor pictures over the static), so right
+  after GameOS' draw the proxy snapshots the movie's rectangle of the back
+  buffer, and the HD frame replaces only the pixels where the finished frame
+  still shows exactly that snapshot. Whatever was drawn over the movie stays.
+  A movie under a see-through layer (the main menu's centre loop) therefore
+  keeps the original picture.
+
+The copies in `#52` were made with Real-ESRGAN (`realesrgan-x4plus`, then
+Lanczos to 2880x2160 for the 4:3 full-screen movies, 4x for the others;
+plain 4x pixel copies for the TV-static clips, which the AI smears), with
+`Gameopen`'s news-broadcast segment (frames 433-713: static, scanlines and
+the ComStar graphic) taken from the original, enlarged, because the AI
+ruins it.
+
+Verified (2026-11-28) at 1920x1200 windowed: the six intros and `Gameopen`
+(full view, 1.9-2.1 ms per decoded frame), the main menu's loops with the
+menu on top, and the Kell Hounds flag (536x352) on Roster > New. Not yet
+seen in the game: `Davion`/`Rogue`/`Steiner`, `DropShip`, `MMLoop`,
+`no_reinforcements`, `mektek` (they use the same two draw paths).
 
 ### Audio while the window is in the background (`[sound] background=1`; issue #26)
 
@@ -202,6 +400,401 @@ GameOS loads `dsound.dll` itself (`LoadLibrary` + `GetProcAddress
 
 Input still pauses while the window is inactive (GameOS skips its input
 update then). `[sound] background=0` restores the stock behaviour.
+
+### Lost DirectSound device at startup (`[sound] recover=1`; issue #46)
+
+On some launches (4 of about 25 on the owner's machine, USB headset chat
+endpoint as the default device) every `CreateSoundBuffer` on GameOS'
+`IDirectSound` returns `DSERR_BUFFERLOST` (`0x88780096`) from a point early
+in startup on, right after `gos_SetScreenMode 800x600`, whatever the sound
+(16-bit stereo `CTRLVOLUME | LOCSOFTWARE`, or mono `CTRLFREQUENCY | CTRLPAN |
+CTRLVOLUME | LOCSOFTWARE`). The 1.9.1 retry (25 tries 10 ms apart, with and
+without `GLOBALFOCUS`) never helped: the object itself stays broken. GameOS
+treats any failed DirectX call as fatal and shows its STOP dialog (or, on
+the mono-buffer path, the "Nested exception" box of issue #47).
+
+What the hook does now, on the same `dsound.dll` detour (installed when
+`[sound] background` or `[sound] recover` is on):
+
+1. It keeps a table of every `IDirectSound` the game makes, with its device
+   GUID, window and cooperative level (`DirectSoundCreate`, vtable slots 2
+   `Release` and 6 `SetCooperativeLevel`). GameOS makes one per device while
+   it enumerates them, then keeps one on the chosen device's GUID and calls
+   `SetCooperativeLevel(main window, PRIORITY)`. The intro movies' DirectShow
+   renderer makes its own on the default device. All are logged
+   (`sound: DirectSoundCreate(<guid>) -> <hr> <object>`).
+2. A `DSERR_BUFFERLOST` from `CreateSoundBuffer` (slot 3) is still retried
+   for 250 ms. If it is still lost, the hook creates **a new `IDirectSound`
+   on the same device** (same GUID, same window and level) and creates the
+   buffer there. From then on that object's `CreateSoundBuffer` and
+   `DuplicateSoundBuffer` (slot 5) calls go to the new one; a duplicate of a
+   buffer made before the switch still goes to the original. Buffers of two
+   DirectSound objects mix in Windows' audio engine like two programs.
+   Releasing the game's object releases the replacement.
+3. If the replacement cannot be made, or loses its buffers too, the game
+   gets a **silent buffer**: a complete `IDirectSoundBuffer` (with
+   `IDirectSound3DBuffer` for 3D sounds, which GameOS queries) that accepts
+   every call, keeps the sample data in memory and advances its play
+   position in real time, but plays nothing. That device then gets one
+   attempt per buffer, no retries, so loading is not slowed. The game starts
+   without those sounds instead of stopping.
+
+Only `DSERR_BUFFERLOST` is handled; other failures reach the game
+unchanged. Primary buffers are not replaced. `[sound] recover=0` restores
+the 1.9.1 behaviour (retry, then the game's own error).
+
+Verified with the test aid (below) from the in-game failure points of the
+issue: with `recover=0` the game stops on the same STOP as the reports
+(`CreateSoundBuffer(...: DSBCAPS_CTRLVOLUME | DSBCAPS_LOCSOFTWARE , (PCM
+16-bit, 2 Channel, 22050Hz, 88200bps))`); with recovery on, the replacement
+takes the buffers and the game runs; with the replacement failing too, the
+buffers are silent and the game runs. Whether a new object helps against
+the real failure (the issue's hypothesis) is not yet confirmed on the
+affected machine; the silent fallback covers it either way. Buffers that
+already exist when the device breaks are handled separately (next section).
+
+Test aid: `[debug] sound_lost=N` makes GameOS' own `IDirectSound` (the one
+opened by device GUID) return `DSERR_BUFFERLOST` for every secondary buffer
+from the Nth buffer request on; `sound_lost_all=1` makes its replacement fail
+too. DirectShow's object is left alone (it retries a failed buffer forever
+and the movie stalls). With `Set-Mw4IntroSkip.ps1`, `sound_lost=2` hits the
+stereo STOP of the 22:48 report and `sound_lost=3` the mono buffer of the
+22:58 report (#47).
+
+### Lost buffers while playing (`[sound] recover=1`; issue #44)
+
+A buffer that already exists can lose its memory too (device change,
+endpoint briefly gone). It then returns `DSERR_BUFFERLOST` from every call
+until `Restore()` is called, which GameOS never does; it treats the failure as
+fatal. In the session of issue #44 GameOS was already showing a crash
+dialog, paused its sounds for it, met such a buffer in `GetStatus` and showed
+"Nested exception! - Cause: 'SoundPause' ... DSERR_BUFFERLOST - GetStatus"
+instead of the real error.
+
+The hook patches the `IDirectSoundBuffer` methods GameOS uses, in the vtable
+shared by all secondary buffers (patched on the first real buffer; the
+silent buffers of #46 have their own): slots 4 `GetCurrentPosition`, 9
+`GetStatus`, 11 `Lock`, 12 `Play`, 13 `SetCurrentPosition`, 15 `SetVolume`,
+16 `SetPan`, 17 `SetFrequency`, 18 `Stop`, 19 `Unlock`, 20 `Restore`. On
+`DSERR_BUFFERLOST` it calls `Restore()` and repeats the call once. A buffer
+that stays lost answers as an idle one: the call returns `DS_OK` and does
+nothing, `GetStatus` reports "stopped", `GetCurrentPosition` 0, and `Lock`
+hands out zeroed scratch memory that `Unlock` frees. The game goes on
+without that sound. Restored memory is silent until GameOS writes it again
+(streamed music does at once). Log: `sound: GetStatus on buffer <p>:
+DSERR_BUFFERLOST; restored` or `...; still lost, answered as an idle buffer`
+(first 5, then every 500th). `[sound] recover=0` passes the error to the game
+again.
+
+Verified with the test aids below, in the menus (12 s after start, during the
+startup sounds) and in an Instant Action mission:
+
+| Run | Result |
+|---|---|
+| `sound_lost_play=12`, `recover=0` | "Fatal Error": `FAILED (0x88780096 - DSERR_BUFFERLOST) - GetStatus(0x13d16df0)` (and `Lock`, `put_Volume`), as in the issue |
+| `sound_lost_play=12` | buffers restored, the game runs |
+| `sound_lost_play=12`, `sound_lost_all=1` | `Restore` fails too; idle answers, the game runs |
+| `abl_crash=58`, `sound_lost_play=-1`, `sound_lost_all=1`, `recover=0` | the #44 sequence: the script crash, then `GetStatus` `DSERR_BUFFERLOST` while GameOS pauses the sounds; "Fatal Error" |
+| the same with recovery on | GameOS' normal Error dialog with the real error (`Attempt to read from address 0x00000094`) only |
+
+Test aid: `[debug] sound_lost_play=S` makes every real buffer lost S seconds
+after start until it is restored (`sound_lost_all=1`: `Restore` fails too);
+`-1` loses them when the `abl_crash` test fires.
+
+### ABL script crash report (issue #44)
+
+The mission scripts run in ABL, the FASA script interpreter also used by
+MechCommander 2. The crash of issue #44 (2026-11-24, in a campaign mission)
+was an access violation at `0x00667FA4` in ABL's routine call (3.1c
+`0x00667D40`; retail PR1 `0x0064F060`, the same code). After the called
+routine returns, its exit (`0x00664010`) restores the caller's code pointer
+from the routine's stack frame, and the next token is read through it:
+
+```text
+00664060  8B 48 0C           mov ecx,[eax+0Ch]       ; eax = stack frame: return address
+00664063  89 0D A0 81 1E 01  mov [011E81A0],ecx      ; codeSegmentPtr
+...
+00667F98  A1 A0 81 1E 01     mov eax,[011E81A0]
+00667FA4  0F BE 10           movsx edx,byte ptr [eax] ; fault
+```
+
+So the frame held a bad return address: a damaged ABL stack, or code freed
+while it ran. The code is unchanged from retail, the hook does not run in
+that path, and it happened once, without a dump; the cause is not known. The
+hook now writes the script state when it happens again: a vectored exception
+handler sees a fault inside the routine call (`0x00667D40`-`0x00667FCA`,
+found by pattern) before GameOS does, logs
+
+```text
+abl: access violation at 00667FA4 (reading 00000094) returning from ABL routine 'sit'
+(library none) in module 'MW4Mission'; call depth 1, code pointer 00000094, stack frame 14530A38
+```
+
+and lets GameOS handle the exception as before (its dialog text is logged as
+`gameos: error #n (flags 0x2011): ...`). Nothing in the game changes.
+
+Test aid: `[debug] abl_crash=S` writes `0x94` over the current ABL frame's
+return address from S seconds after start, which reproduces the fault in a
+mission (the example above); the game then stops on GameOS' Error dialog.
+
+### GameOS error reports (`[gameos] heap_fallback=1`; issue #47)
+
+**"Nested exception! - Cause: 'GetProcessorDetails' ... Attempt to read from
+address 0x00000094 at 0x6fabaa."** GameOS' error handler (3.1c
+`0x006FF600`, `__stdcall (flags, text)`) builds a report of the machine
+before it shows the error. Its `GetProcessorDetails` step allocates a
+12-byte object with `operator new` (`0x0040F3E0` = `gos_Malloc(size, -1)`).
+`-1` means "the current heap", the top of the stack kept by
+`gos_PushCurrentHeap` / `gos_PopCurrentHeap` (`0x006FB3C0` / `0x006FB400`,
+global `0x0123123C`); the bottom of that stack is null. `gos_Malloc`
+(`0x006FA790`) replaces a heap argument of 0 with the "Client Default" heap
+(`0x01231240`) but not the `-1` substitution:
+
+```text
+006FAA11  8B 45 0C           mov eax,[ebp+0C]        ; heap argument
+006FAA14  83 F8 FF           cmp eax,-1
+006FAA17  75 0B              jne 006FAA24
+006FAA19  8B 15 3C 12 23 01  mov edx,[0123123C]      ; current heap, may be 0
+006FAA1F  89 55 0C           mov [ebp+0C],edx
+006FAA22  EB 0C              jmp 006FAA30            ; no null check
+006FAA24  3B C7              cmp eax,edi             ; edi = 0
+006FAA26  75 08              jne 006FAA30
+006FAA28  A1 40 12 23 01     mov eax,[01231240]      ; Client Default heap
+006FAA2D  89 45 0C           mov [ebp+0C],eax
+...
+006FABAA  8A 88 94 00 00 00  mov cl,[eax+94h]        ; heap id -> fault on 0
+```
+
+An error raised while no heap is pushed (the mono sound-buffer path of #46,
+the fullscreen-switch errors of 2026-11-15) therefore crashed the handler,
+and the player saw this box instead of the real message. Every `0x6FABAA`
+entry in Windows Error Reporting is that: some other error first, then the
+handler's crash.
+
+The hook replaces the 11 bytes at `0x006FAA19`
+(`8B 15 <cur> 89 55 0C EB 0C`) with `A1 <cur> 89 45 0C 90 90 90`
+(`mov eax,[cur]; mov [ebp+0C],eax; nop x3`), so the code falls through to the
+existing "heap == 0" test and a null current heap uses Client Default. Only a
+call that would have faulted changes; a block records its heap in its header,
+so freeing it is unchanged. Verified: with `[gameos] heap_fallback=0` and
+`[debug] sound_lost=3` the game shows the issue's "Fatal Error" box (hook log
+`Attempt to read from address 0x00000094`); with the fix the same failure
+shows GameOS' normal Error dialog with the `DSERR_BUFFERLOST` text.
+`[gameos] heap_fallback=0` turns it off.
+
+**Error text in the hook log.** The handler is also detoured (9 bytes:
+`push ebp; mov ebp,esp; sub esp,1E0h`) so that every message it receives is
+written to `mw4hook-<pid>.log` before the dialog:
+`gameos: error #<n> (flags 0x182): FAILED (0x88780096 - DSERR_BUFFERLOST) -
+CreateSoundBuffer(...)`. GameOS passes its non-fatal warnings through the
+same handler with the same flags (DirectInput `Acquire`/`Poll` failures
+every frame, DirectPlay probes), so each distinct text is logged once; `n`
+counts all calls. The original error is then kept even if the handler
+itself fails.
+
+### "Hardware Error" at startup: renderer choice and texture memory test
+
+The dialog "Your current hardware or driver setup is not compatible with
+MechWarrior 4" (`MissionLang_MERCS.dll` strings 57/58) is shown at startup
+(3.1c `0x0040AC4E`) when GameOS reports, through
+`gos_GetMachineInformation(0x33)`, that it is not on the hardware renderer
+(flag `0x012423A4`, set only by the hardware device setup `0x00710790`).
+GameOS' renderer setup (`0x00711620`) tries hardware Direct3D only when the
+renderer option is 0 and at least one display device has a Direct3D 7 device
+with hardware rasterization (`D3DDEVCAPS_HWRASTERIZATION`, checked by the
+`IDirect3D7::EnumDevices` callback `0x0073C710`). It falls back to the
+software renderer (3) when that is not so, or when the hardware setup
+rejects the device. A broken `options.ini` (section 4.1 of AGENTS.md) is one
+way to get there; others are a missing GPU driver ("Microsoft Basic Display
+Adapter"), Remote Desktop or a virtual machine, and the setup's own checks.
+
+**NVIDIA: the game's own `imagehlp.dll` (the cause on NVIDIA, #35).** On two
+NVIDIA desktops (RTX 3090, RTX 5080) every hardware surface the device check
+tried failed with `DDERR_NODIRECTDRAWHW` (`0x88760233`), so GameOS found no
+hardware 3D device (`devcaps 0x00000000`) and showed the dialog; DxDiag still
+reported DirectDraw and Direct3D acceleration as enabled. A player fixed it by
+renaming `Assets\Binaries\imagehlp.dll` (2003). GameOS loads that file by
+full path with `LoadLibraryA` (import slot `0x00782230`, at `0x00734ABE`, in
+its debug-helper setup `0x00735430`, after it loads `dbghelp.dll`) and falls
+back to `imagehlp.dll` from a second folder (`0x00734B24`) when that fails.
+With the old copy in the process, later loads of `imagehlp.dll` bind to it,
+and NVIDIA's display driver then does not bring up its DirectDraw/Direct3D
+hardware path. The patch changes no game file, so `imagehlp.cpp` detours
+KernelBase's `LoadLibraryA` from DllMain (before GameOS runs; the packed
+executable fills its imports late) and refuses only
+`...\assets\binaries\imagehlp.dll` (`ERROR_MOD_NOT_FOUND`). GameOS then takes
+its fallback, Windows' `imagehlp.dll`, as after the rename. Log: `imagehlp:
+not loading the game's own imagehlp.dll; Windows' is used instead`. Verified
+in-process through GameOS' own import slot (the game's copy refused with
+error 126, Windows' copy loaded); the dev PC's AMD path never reaches that
+setup, so the NVIDIA result rests on the player's rename test.
+
+**1.7.5 did not fix it; 1.7.6 sets the file aside.** Refusing GameOS' own
+full-path load was not enough on the NVIDIA PC: GameOS also puts
+`assets\binaries` on the game's DLL search path, so a load of `imagehlp.dll`
+by name (as a driver or any module does) still finds the old copy there. The
+installer now renames the file to `imagehlp.dll.mw4patch-disabled` and
+uninstall renames it back (`docs/PATCHER.md`); the hook's refusal stays as a
+second layer for installs where the file is back.
+
+**Texture memory test (skipped).** The hardware setup rejects a card whose
+local + AGP video memory (record `+0x10AC` + `+0x10B0`, from DirectDraw) is
+below the game's minimum of `0x1400` KB (5 MB, set at `0x0040B3BC`):
+`mov ecx,[min]; cmp ecx,ebx; je; shl ecx,0Ah; cmp eax,ecx; jb <reject>`
+(`0x007111BA`). The total is a 32-bit byte count; current cards report
+gigabytes, so it can wrap below 5 MB, and no current card has less. The hook
+NOPs the `jb` (pattern `texture_memory_test`, always on; log `display:
+texture memory minimum skipped`). The other checks after it (the
+`VideoCard.txt` `LowEndCard` flag, which only applies to a few Intel 8xx
+chips under Windows 98, and the Direct3D caps bits) are unchanged.
+
+**Device caps test (logged, then accepted).** After the memory test the
+setup rejects the card unless the `VideoCard.txt` `LowEndCard` flag is clear
+and the triangle caps from `GetCaps` (the `D3DDEVICEDESC7` at `0x01242078`,
+`dpcTriCaps` at `+0x3C`) include `D3DPMISCCAPS_CULLNONE`, `SRCALPHA` /
+`INVSRCALPHA` blending, `D3DPTEXTURECAPS_PERSPECTIVE`, `D3DPTFILTERCAPS_NEAREST`,
+`D3DPTBLENDCAPS_MODULATE` in the DX5-era `dwTextureBlendCaps`, and
+`D3DPTADDRESSCAPS_WRAP` (`0x007111CF..0x0071123F`). Every GPU of the last 25
+years does all of these, but a current driver need not advertise the legacy
+bits. An RTX 5080 got the Hardware Error with the hardware device created
+and the memory test passing (#35; dgVoodoo and the DX11 build worked). The
+hook replaces `test dh,8; jne <reject>` with a jump to a stub that logs the
+caps and continues on the success path (pattern `device_caps_test`; log
+`renderer: hardware device caps: ... ; the game would reject it for missing
+<bits>` or `; all the game checks`).
+
+**Diagnostics.** After each renderer setup the hook logs the inputs and the
+result, and each display device's caps:
+
+```
+renderer: option 0, 3 device(s), 4 with hardware 3D, selected 0, windowed, 32-bit -> hardware Direct3D
+renderer:   device 0 "aticfx32.dll" devcaps 0x061BBEF1 (hardware rasterization)
+```
+
+and the ddraw log lists every Direct3D device Windows offers (`d3d device
+"Direct3D HAL" (...): devcaps ... hardware rasterization`) and any failed
+`CreateDevice` with its HRESULT. A player's log then shows which input sent
+the game to the software renderer.
+### Input devices at startup (`[input]`; issues #34, #40)
+
+At startup the game enumerates every attached DirectInput device
+(`EnumDevices`, all types, attached only; 3.1c `0x00720F60`) and opens each
+one that is not a mouse or keyboard with `CreateDeviceEx` (callback
+`0x00720FA0`; a device it cannot open is skipped). Opening a HID device makes
+Windows' DirectInput build the device's object list. On one player's PC
+that crashed the game before the window showed anything: an access violation
+in `dinput.dll` 10.0.26100.8115 at `CHid_InitAxisClass+0x63E` (offset
+`0x12941`, named with Microsoft's public symbols). That function appends one
+0x74-byte axis entry per input value without checking the count the table
+was allocated for (`CHid_AllocObjectMemory`), so a device whose HID
+description doesn't match that count writes past the heap block. The stock
+game does the same; the crash is not in the patch's code.
+
+The game only uses joysticks, gamepads and wheels (`DIDEVTYPE_JOYSTICK`), but
+it also opened everything DirectInput lists as `DIDEVTYPE_DEVICE`: lighting
+controllers, headset and media keys, microphones, touchpads and the extra
+HID collections of gaming keyboards and mice (the dev PC lists over 30). The
+`dinput.dll` proxy now always wraps `IDirectInput::EnumDevices` (vtable slot
+4), `CreateDevice` (3) and `IDirectInput7::CreateDeviceEx` (9):
+
+- devices of type `DIDEVTYPE_DEVICE` are not offered to the game
+  (`[input] other_devices=1` restores the stock behaviour);
+- `[input] controllers=0` leaves only the system keyboard and mouse;
+- every device is logged once with its type and whether it was offered
+  (`dinput: device "Razer Spectre" (other device, type 00010001) not offered
+  to the game`);
+- opening a controller is logged before and after, and runs under a guard: if
+  DirectInput faults inside it, the device is logged (`opening "..." crashed
+  DirectInput`) and the open fails like an unplugged device. The fault means
+  DirectInput already wrote past its table, so this is a last resort.
+
+**Device-agnostic protection (after 1.7.3).** 1.7.3 still crashed for the same
+player, at `CHid_InitAxisClass+0xF6` (another write through a table pointer
+for a value cap), so the patch no longer depends on knowing which devices
+are bad. `input_probe.cpp`:
+
+1. **Probe.** Before the game's first enumeration, the hook runs
+   `rundll32.exe "<game>\dinput.dll",ProbeInputDevices <mode>|<skip list>|<file>`
+   (32-bit rundll32, `CREATE_NO_WINDOW`; DllMain does nothing but resolve the
+   real DirectInput when the host is rundll32). The mode is `S` (list the
+   controllers and open them: the default), `A` (`other_devices=1`: list
+   every device and open controllers and other devices), or `T<n>` (list one
+   `DIDEVTYPE`; used for the fallback below). The probe creates each device
+   it opens, sets the joystick data format, the cooperative level (hidden
+   window), acquires, polls and reads it. It writes each step to the file
+   before taking it; a crash is recorded by its own unhandled-exception
+   filter (`crash C0000005 dinput.dll+0x...`) and ends the process without
+   Windows Error Reporting. The hook keeps the device the probe stopped on
+   from the game and runs another round without it (up to 4 rounds, 6 s
+   each), so the devices after it are checked too. Measured: the `S` round
+   opens and reads the Logitech Extreme 3D in about 0.7 s (process start,
+   DirectInput, enumeration); an `A` round opened 28 devices in 0.3 s.
+2. **Crash memory** (`mw4hook-input.ini` next to the game). Before the game
+   opens a controller it is written to `[opening]` and removed when the open
+   returns. An entry left there means the game closed during that open: at
+   the next start it moves to `[skip]` and the device is not offered again
+   (`input: the game closed while opening "..." last time; it is skipped from
+   now on`). Delete the file to try the device again. The file exists only
+   while there is something to remember; uninstall removes it. This also
+   covers machines where the probe cannot run.
+3. The guard above, and `[input] controllers=0`.
+
+Every decision is logged: `dinput: device "..." (controller, ...) not offered
+to the game: DirectInput failed opening it in the probe (C0000005
+dinput.dll+0x123F9)`.
+
+**The full listing no longer costs the joystick (issue #40).** A player's
+Logitech headset and receiver made DirectInput crash while listing the
+devices. The probe then reported the listing as unsafe and the game was given
+the keyboard and mouse only, so Options > Controls greyed the joystick out.
+The game now asks DirectInput for one type at a time:
+
+- keyboard and mouse (the system devices), then
+- controllers (`DIDEVTYPE_JOYSTICK`) when `[input] controllers=1`.
+
+`EnumDevices(0)` (the stock walk of every HID device) is used only with
+`[input] other_devices=1`, which is opt-in. The default path never touches
+the other HID devices, so a headset or receiver cannot cost the player the
+joystick. With `other_devices=1`, an `A` listing that fails falls back to
+`S` and `T1`, so a broken other device still cannot cost the controllers.
+The probe measures the same thing before the game sees it; if the controllers
+cannot even be listed on their own, the game gets the keyboard and mouse only
+and the log says why (`input: the controllers cannot be listed safely ...`).
+
+Gamepads are controllers too: the Xbox 360 Controller for Windows enumerates
+as `DIDEVTYPE_JOYSTICK` (subtype gamepad, `00010404`) and is listed next to
+the joystick in Options > Controls. The filter is by DirectInput device type,
+not by vendor or model, so any joystick, gamepad or wheel is offered; the
+headset/microphone collections stay in `DIDEVTYPE_DEVICE` and are not.
+
+**Gamepad axes (`[input] gamepad_layout=1`; issue #42).** A gamepad reports
+its right stick as `Rx`/`Ry` and its triggers as `Z`/`Rz`, not where MW4
+expects a joystick. The `GetDeviceState` hook rebuilds the buffer for a
+`DIDEVTYPEJOYSTICK_GAMEPAD` device (the Xbox 360 pad is subtype 4):
+
+- left stick X stays X: Turn Left/Right, as in MW5;
+- the stock pad axes for pitch/torso/throttle are neutralised: on this pad
+  **Z and Rx both drive the game's throttle**, so feeding the right stick into
+  either made it accelerate as well as twist. The drive hook writes the torso
+  **yaw/pitch rate commands** directly instead: right stick X twists right /
+  left, right stick Y pitches up / down;
+- the left stick's Y is not given to the game as an axis. The drive hook reads
+  it and sets the game's Accelerate/Decelerate held counters, so the throttle
+  ramps and holds like W/S, and Throttle Decay works. Centered leaves the
+  keyboard counters alone.
+
+The Logitech Extreme 3D is subtype 1 (traditional/unknown), so it keeps the
+stock axes. The gamepad's face buttons still use the game's joystick bindings;
+the full MW5 button layout is issue #42's follow-up.
+
+**Joystick > None.** The Joystick list gets a **None** item after the devices
+(`OM_Controls.script` is rewritten in memory, like the Windowed checkbox).
+Selecting it writes `[input] joystick_none=1` and zeroes every joystick's
+`GetDeviceState` result (centered axes, no buttons, no throttle), so the
+game's own polling cannot move the 'Mech; keyboard and mouse keep working.
+The controllers stay in the list, and picking one clears the flag and turns
+the joystick back on. The script's remap poller is guarded so the None index
+(out of range) is never passed to `js_getbutton`/`js_getaxis`.
 
 ### Direct3D: per-frame display rebuild, depth buffer
 
@@ -240,6 +833,19 @@ behaves the same):
   The proxy retries the failed request as standard D24S8 (or D24X8 if no
   stencil was asked for) and reports the created format back. `[display]
   zbuffer_fix=0` disables it.
+- **The hooks must be re-applied to every DirectDraw object** (2026-11-17).
+  The proxy patches the shared `IDirectDraw7` vtable (`QueryInterface`,
+  `CreateSurface`, `GetGDISurface`, `GetAvailableVidMem`). It used to patch
+  it once, for the first object. A trace showed the slots holding the
+  original functions again for every later `DirectDrawCreateEx` object (the
+  display rebuilds at a resolution change and at mission start). So the
+  mission device got none of the Direct3D fixes above, and the per-frame
+  rebuild and see-through terrain came back. Measured at 1920x1200 in Eaton -
+  Merc Alley: 13-15 fps with the hooks lost, 363 fps once
+  they were re-applied, with one `SetWindowPos` in place of the rebuild loop.
+  The proxy now checks each new object and re-applies the hooks when they
+  are gone. It logs `DirectDraw vtable ... had lost its hooks; re-applied`.
+  What puts the original vtable back has not been found.
 - The Direct3D 7 runtime gives each device its own vtable copy and can switch
   a device to another copy; the production hooks only rely on the `Clear`
   slot (verified to stay hooked on the mission device). The development trace
@@ -343,8 +949,12 @@ preset holds, and a W tap from it decays again.
 
 ### Mouse aim point (`[aim] track_pointer=1`, part of the MW5 controls; issue #15)
 
-It is installed together with the MW5-style controls: the installer sets
-`track_pointer` to the same choice as `mw5`. There is no in-game switch.
+It is installed together with the MW5-style controls: a first install sets
+`track_pointer` to the same choice as `mw5`, and changing the MW5 checkbox
+in the installer aligns it again. An update keeps the installed
+`track_pointer` value, so it cannot turn the aim point (and with it the
+Gyro Aim switch) off on its own. There is no in-game switch for the aim
+point itself.
 
 **Stock behavior.** The mouse sets a torso turn *speed*. The per-frame mouse
 step (`0x0054EDA0`) adds each frame's motion × sensitivity (`+0x17C`) to an
@@ -367,12 +977,31 @@ step (which computes the torso keys and auto-centering), the hook:
 - moves the aim point by motion × sensitivity × 0.116 rad per slider unit
   (`[aim] sensitivity` multiplies it), in the same directions as the stock
   mouse, including the game's Y invert;
-- clamps it to the mech's own twist and pitch limits (`mech+0x76C`,
-  `mech+0x7C8`; ±80° / ±30° on the test mech), so it **stops at the limit**
-  and nothing piles up beyond it;
+- clamps it to the mech's own twist and pitch limits, so it **stops at the
+  limit** and nothing piles up beyond it. The limits are the ones the game's
+  torso update (`0x005F3C30`) clamps with: it gets the 'Mech's torso data
+  from the torso state's sub-object at `+0x78` (virtual `[1]`, no
+  arguments) and clamps the yaw / pitch to ±`+0x63C` / ±`+0x640` (twist /
+  pitch rate at `+0x634` / `+0x638`). Measured: Vulture 2π / 50°,
+  Hunchback 120° / 50°. Until issue #37 the hook read `mech+0x76C` /
+  `mech+0x7C8`, which hold 80° / 30° on both, so every 'Mech's aim point
+  stopped at 80° / 30° (they remain the fallback if the torso data cannot
+  be read);
+- **a torso that turns all the way round** (twist limit ≥ π, the Vulture):
+  the update wraps the yaw to ±π (`0x00420FB0`) before it clamps, so such a
+  limit never stops the torso. The aim point then has no limit either. It
+  wraps like the yaw and may lead the torso by at most π − 0.05 either way,
+  so the way round is never in doubt and spinning the mouse does not pile
+  up turns for the torso to catch up on;
 - steers the torso (`+0x2E4` yaw, `+0x2E0` pitch) with
   `clamp((target - angle) / (rate × τ), ±1)`. That is full rate while far
   away, then proportional, so there is no overshoot. τ = max(2 frames, 60 ms).
+  Within 0.0005 rad of the aim point (under a pixel) the command is exactly
+  0 (issue #32). The proportional tail never reaches 0 by itself, and the
+  game starts the torso twist sound (`sfx_torso.wav`, controller event
+  `0x17`) for any yaw command other than exactly 0.0 (`0x0054E0AA`), while
+  it only moves the torso for |command| ≥ 0.0001 (`0x0081851C`). The
+  leftover command kept the sound playing with the torso standing still.
   `rate` is learned per axis from the torso's response (the measured twist
   rate was 0.78 rad/s and pitch 0.64 rad/s on the test mech), which also
   absorbs the game's zoom speed modifiers.
@@ -403,6 +1032,13 @@ It works with the game's other torso controls:
 - **Torso keys** (held counters `+0x464`..`+0x470`) and **Center Torso**
   (`+0x6D0`) drive the torso as usual. The aim point follows the torso while
   they are in use.
+- **The joystick's Y (pitch) and Z (twist) axes** drive the same commands.
+  While either axis is moved, the hook leaves that command alone instead of
+  replacing it with the aim steering, and moves the aim point to the torso,
+  so the stick pitches and twists as usual; with the stick centered the
+  mouse aim takes over again. Before this the aim code replaced `+0x2E0`
+  every frame, so a joystick could not look up or down while the aim point
+  was in use (the default with the installer's MW5 controls).
 - Turning the legs (A/D) carries the aim point along, as in the stock game,
   unless Gyro Aim is on (below).
 
@@ -421,10 +1057,33 @@ its direction in the world:
   (`torso+0x19C`, clamped to the twist limit), and the aim point moves with
   it. So the torso holds its world direction like a gyro-stabilized turret,
   however fast the legs turn.
+- The legs turn in the frame's update after the drive step, and the frame
+  is drawn after that. Taking off only the turn measured since the last
+  step (1.7.1 and earlier) drew the aim one frame of leg turn off. That
+  amount changes with each frame's length, so the view shook while A/D was
+  held (issue #33): over a 0.8 s turn the drawn aim slid 0.032 rad and a
+  56 ms frame threw it 0.013 rad. Now this frame's turn is predicted and
+  taken off in the same step, plus whatever the last prediction missed.
+  The legs turn by rate × their turn command (controller `+0x2DC`, set by
+  A/D and the Center Legs commands) × the frame time; the rate is learned
+  from the last frame (0.957 rad/s on the test Archer, the same at every
+  command and frame time).
 - At the twist limit the aim point stops and the torso is carried with the
-  legs. With Gyro Aim on, this also replaces the auto-centering compensation
-  above.
+  legs (a torso that turns all the way round never reaches one). With Gyro
+  Aim on, this also replaces the auto-centering compensation above.
 - Mouse aiming still twists at the mech's own rate.
+- **Turning toward the aim point** (issue #57, `[aim] gyro_carry=1`, the
+  default). When the legs turn the way the aim point lies from the torso
+  (aim point left of the torso, legs turning left), that part of the legs'
+  turn is not taken off: it carries the torso toward the aim point, so the
+  torso closes on it at legs + twist rate, the top speed it has with Gyro
+  Aim off. The carried amount is capped at the remaining gap
+  (`aim point − yaw`, wrapped for a full-turn torso), so the torso never
+  passes the aim point; once on it, the torso holds its world direction
+  again. The aim point itself still holds its world direction. Legs turning
+  away from the aim point are cancelled in full as before. Yaw only;
+  `gyro_carry=0` restores the full cancel. The `gyro:` trace logs `gap=` and
+  `carry=`.
 
 A first version used a counter-rotation *command* instead. That is capped at
 the mech's twist rate, so on a held turn (legs turning faster than the torso
@@ -447,6 +1106,18 @@ Verified (Instant Action, holding the turn keys, a mech with an 80° limit):
   exactly.
 - Switched Off in the menu: saved as `gyro=0`, and the aim turned with the
   legs as in the stock game.
+
+Verified with the prediction (2026-11-17, Instant Action, Eaton - Merc
+Alley, Archer, about 24 fps), measuring the torso's world direction in each
+drawn frame:
+
+- A and D held 0.8 s, and 150 ms taps: the drawn aim did not change at all
+  (0.00000 rad spread). Only the first turn after the mission starts, before
+  the rate is learned, showed one 0.008 rad step on its first frame.
+- A held 2.5 s: the aim held exactly until the twist limit, then was carried
+  with the legs at their turn rate, with no jitter.
+- After a mouse flick the yaw command settled to exactly 0 (it stayed at a
+  tiny non-zero value before the issue #32 fix).
 
 Applies only with the mouse on and Mouse X Axis = Torso (the MW5 layout sets
 both). Otherwise, or with `track_pointer=0`, the stock code runs unchanged.
@@ -477,6 +1148,17 @@ Verified in Tharkad - Checkmate (fresh extraction, `track_pointer=1`):
 | 3000 counts left | aim point stops at +1.3963 (the limit); 1200 back lands at 0.0043 |
 | pitch, 2000 counts | stops at −0.5236 (the limit) |
 | 20° flick | compass 4° → 23°; marker shown while turning |
+
+Twist limits (issue #37, 2026-11-20, Instant Action, Eaton - Merc Alley):
+
+| Test | Result |
+|---|---|
+| Vulture, stock torso keys (before the fix) | the torso turns all the way round, yaw wrapping at ±π; the torso data reads 6.2832 / 0.8727, `mech+0x76C` 1.3963 |
+| Vulture, 30000 counts left | the torso turned left past ±π and stopped on the aim point 4.65 rad (266°) from the start; the aim point led by at most π − 0.05 |
+| Vulture, 1500 counts right | turned right across −π, stopped on target (+2.91) |
+| Vulture, pitch | stops at −0.8727 (50°; was 30°) |
+| Vulture, Gyro Aim, A held 7 s | the legs turned more than a full circle; the torso's world direction held at −2.2857 throughout |
+| Hunchback, 30000 counts left / pitch | stops at +2.0944 (120°; was 80°) / −0.8727 |
 
 ### Default camouflage for new pilots (`[mechlab] default_camo`; issue #19)
 
@@ -619,6 +1301,71 @@ the Secondary Lance column accepts a commander, and in the mission the HUD's
 lance roster lists the secondary lancemate under the divider (Rufus, Shredder
 | Hannibal).
 
+### Vanilla campaign pilots (`[campaign] vanilla=1`; issue #48)
+
+Roster > New (Join Regiment) has a **Vanilla Campaign** checkbox right of the
+Camouflage list, off by default. A pilot created with it ticked gets a
+campaign whose **Free Market** sells only the 'Mechs and weapons of the
+original 2002 game. Instant Action has no market and is unchanged; pilots
+created without the box, and every pilot made before the patch, are stock.
+The box is not offered in Roster > Update: the choice is made once, at
+creation. `[campaign] vanilla=0` removes the box and the filter.
+
+What counts as original (spec in the issue): the 44 'Mechs of the retail
+game and its two 'Mech Paks, and Microsoft's 71 weapons. MekTek numbers them
+first in `mercsshellscripts\MechLabHeaders_MERCS.h`, so the market's item ids
+give the answer directly:
+
+| Item ids (market chits) | Kind | Vanilla |
+|---|---|---|
+| 0-16, 26-27 | lasers, PPC, ER PPC; Flamer, Clan Flamer | kept |
+| 17-25, 28-50 | MekTek energy and missile weapons (Light PPC, ATM, ...) | removed |
+| 51-78 | LRM 5 ... Artillery Beacon | kept |
+| 79-99, 125 | MekTek ballistic and battle armor weapons | removed |
+| 100-123 | AC/5 ... Long Tom | kept |
+| 131-149 | equipment (jump jets, AMS, heat sinks, ...): all original | kept |
+| 150 + 0-43 | 'Mechs `M_ArcticWolf` ... `M_Zeus` (with the 'Mech Paks) | kept |
+| 150 + 44-127 | MekTek 'Mechs, battle armor, infantry | removed |
+| 450 and up | personnel | kept |
+
+**Where.** `mechbay\FreeMarket.script` (in `props.mw4`) fills each list page
+with one `$$FM_CallbackHandler$$` call (`inventoryPageCallback`: market or
+player, 'Mechs by class, weapons by type, personnel) into `ids[]` and five
+parallel arrays, then builds the rows; a purchase takes the item id from the
+row (`MarketMultiColumnListbox.script`, `column[0]`). The archive member hook
+(`shellscript.cpp`, `InjectVanillaMarket`) inserts a block right after that
+call: for the **market** list (`id == MARKET_INVENTORY_LIST_ID`, not the
+player's inventory) it asks the hook whether the selected pilot is a vanilla
+pilot (`ShellGetOptionValue` 210) and, if so, compacts the arrays to the
+allowed ids and lowers `nOfItems`. Hidden items have no row, so they cannot
+be bought. The page then reports both counts (`ShellSetOptionValue` 211) for
+the log: `vanilla: free market page 7 items -> 6 (original-game only)`.
+
+**The checkbox.** `JoinRegimentModal.script` gets the stock `s_checkbox`
+(`checkbox_15x15_4state.tga`, which toggles itself and draws its label) at
+490,398. OK passes its state just before `ShellCreateNewPilot`
+(`ShellSetOptionValue` 209; state 2 = ticked); after the pilot is created
+the hook records it in `mw4hook-pilots.ini`, `[vanilla] <pilot>=1` (written
+as 0, i.e. removed, for a pilot created without it, so a deleted pilot's
+name does not pass its flag on). Selecting a pilot (`ShellSelectPilot`)
+loads its flag; a rename moves it. The Camouflage list (issue #19) had left
+99 bytes of room in that script, so its rewrite now also drops the spaces
+next to `=` and `,` and inside `( )` outside strings (`Compact(..., tight)`),
+which leaves 268 bytes after the checkbox.
+
+Not covered (owner, 2026-11-27): campaign salvage never contains MekTek's
+items, so the market is the only list filtered; 'Mechs and weapons a pilot
+already owns are kept; lancemates' 'Mechs are mission-supplied.
+
+Verified (2026-11-29, fresh extraction, `mw4patch.exe install`): a new Kell
+Hounds pilot with the box ticked logs `#209 2` and `vanilla: new pilot
+'vanilla': vanilla campaign`; its Free Market lists 6 'Mechs (Chimera, Flea,
+Hellspawn, Osiris, Raven, Wolfhound) and 31 weapons, where a pilot created
+without the box sees 7 'Mechs including MekTek's **Dasher** and 32 weapons.
+After quitting and restarting the game the vanilla pilot's market is still
+filtered, and Roster > Update shows no checkbox. Regression scenario VAN-1
+(`docs/REGRESSION.md`).
+
 ### Selected resolution
 
 The Resolution dropdown is filled by `ShellGetSupportedResolutions` from a
@@ -739,8 +1486,8 @@ Alt+Enter updates the box). Like the script's own `dRes`, a `dWin` variable
 records the setting when the tab opens, and the Reset button's handler sets it
 back next to `dRes`. The rewritten script uses all but 14 bytes of the buffer.
 
-The Resolution dropdown lists the 29 sizes returned by the game's
-`ShellGetSupportedResolutions` (MekTek's list), not the retail game's five.
+The Resolution dropdown lists the hook's 29 general sizes (issue #38),
+not the game's 29-entry table or the retail game's five.
 The list opens where it was last scrolled, each arrow click scrolls two rows,
 and like every shell button an entry only takes a click after the pointer has
 rested on it briefly (normal for this UI; automated tests must hover first). They talk to the hook through the game's own
@@ -757,6 +1504,15 @@ game's handler sees it.
 | `#VBD` member fetch | `0x00419150` | 7-byte detour (shell scripts; sharper HUD images and roster names) |
 | fullscreen 16-bit (renderer path) | `0x0070FECC` | `0x10` -> `0x20` |
 | fullscreen 16-bit (last resort) | `0x007100F0`, `0x007100FA` | `0x10` -> `0x20` |
+| `HUDNumberText::GetIndex` | `0x00563A70` | 7-byte detour (1440/2160 use the 1600/2400 text sets) |
+| HUD component draws | vtable slot 0 of 25 HUD classes (found by RTTI) | wrapped: 4:3 panel layout (#43) |
+| GameOS draw functions | `0x00713E50`, `0x00713E80`, `0x00713EC0`, `0x00713F70`, `0x00744500` | 5/6-byte detours: panel shift, smooth HUD lines (#43); where a movie texture is drawn (#52) |
+| HUD image queue / flush | `0x00562260`; call at `0x00561F53` | 7-byte detour; call target replaced (#43) |
+| 3D viewport | `0x00488DA0` | 6-byte detour: HUD 3D views keep their 4:3 width (#43) |
+| movie `OpenFile` / `SetState` / `GetSampleTimes` | `0x007508B0`, `0x00750700`, `0x00750B40` | 6/7/6-byte detours: movie events (#52) |
+| movie object constructor / destructor | `0x00731FC0`, `0x007324B0` | 9-byte detours: a movie's stream, texture and surface (#52) |
+| movie draw | call at `0x00731DFB` | call target replaced: where a mode-0 movie is drawn (#52) |
+| Direct3D 7 2048 check | `d3dim700.dll`, both `B8 00 08 00 00 39` sites | immediate `0x800` -> `-1` in memory (no system file change) |
 | `IDirect3DDevice7::Clear` | ddraw.dll vtable slot 10 | retry failed Clear without stencil / depth |
 | `IDirectDraw7::CreateSurface` | ddraw.dll vtable slot 6 | retry failed 32-bit depth request as D24S8/D24X8 |
 | `IDirectDrawSurface7::Blt` | ddraw.dll vtable slot 5 | present scaling; window DC off the main monitor; aim marker |
@@ -765,6 +1521,11 @@ game's handler sees it.
 | new-'Mech skin copy | `0x00625E39`, `0x00625967` | 6-byte detours (a new pilot's default camouflage) |
 | campaign mission lookup | `0x0059A960` | 7-byte detour (full company, opt-in) |
 | drop zone next position | `0x004E61F0` | 6-byte detour (lancemates in an empty drop zone, full company) |
+| `gos_Malloc` current heap | `0x006FAA19` | 11 bytes: a null current heap falls through to the default heap (#47) |
+| GameOS error handler | `0x006FF600` | 9-byte detour (logs the error text, #47) |
+| ABL routine call | `0x00667D40` | none: a vectored exception handler logs faults inside it (#44) |
+| `IDirectSoundBuffer` | vtable slots 4, 9, 11, 12, 13, 15-20 | restore lost buffers, answer as idle (#44) |
+| `IDirectSound` | dsound.dll `DirectSoundCreate` (5-byte detour), vtable slots 2, 3, 5, 6 | background audio, lost-device recovery (#26, #46) |
 
 The last three are COM vtable hooks inside the `ddraw.dll` proxy; nothing in
 `MW4Mercs.exe` is patched for them.
@@ -786,6 +1547,7 @@ checkbox=1    ; add the Windowed checkbox to Options > Video
 clear_fix=1   ; (default, not in the shipped ini) stop the per-frame rebuild
 zbuffer_fix=1 ; (default, not in the shipped ini) 24-bit depth instead of 16
 depth_fix=1   ; (default, not in the shipped ini) bind the attached depth buffer
+resolution_hack=1 ; (default, not in the shipped ini) remove D3D7's 2048 px limit
 [controls]
 mw5=0         ; faster W/S + DEFAULT applies the MW5 key layout
 decay=0       ; Throttle Decay (also Options > Game; written there)
@@ -794,16 +1556,31 @@ track_pointer=0 ; mouse moves an aim point; the torso turns to it and stops
 sensitivity=1.0 ; aim point speed (x the game's mouse sensitivity slider)
 marker=1        ; small circle at the aim point (always shown in aim mode)
 gyro=0          ; Gyro Aim (Options > Game; written there)
+gyro_carry=1    ; with Gyro Aim: legs turning toward the aim point carry the torso (#57)
 [mechlab]
 class_filter=1 ; MechLab Class droplist (All/Light/Medium/Heavy/Assault)
 default_camo=None ; a new pilot's camouflage (code char, or None; empty = Pink)
 [campaign]
 full_company=0 ; 7 lancemates in campaign missions that allow 1-6 (opt-in)
+vanilla=1      ; Roster > New: Vanilla Campaign box (original 'Mechs/weapons in the Free Market)
 [hud]
-sharp=1       ; sharper HUD text images (2-4x, by resolution)
+sharp=1       ; sharper HUD images (2x below 960 px tall, 4x from there)
 names=1       ; roster 'Mech names redrawn from the MicroStyle font
+aspect=1      ; HUD panels keep their 4:3 shape on wider screens (#43)
+smooth=1      ; HUD slanted lines drawn anti-aliased (#43)
 [sound]
 background=1  ; keep the audio playing when the window is not focused
+recover=1     ; (default, not in the shipped ini) survive a lost DirectSound device:
+              ; a new DirectSound on the same device, else silent buffers (#46);
+              ; lost existing buffers are restored or answered as idle (#44)
+[gameos]
+heap_fallback=1 ; (default, not in the shipped ini) null current heap -> default heap,
+                ; so GameOS' error dialog shows the real error (#47)
+[input]
+controllers=1   ; (default, not in the shipped ini) open joysticks, gamepads, wheels;
+                ; they are listed on their own, so other HID devices cannot hide them
+other_devices=0 ; (default, not in the shipped ini) also offer other HID devices (stock);
+                ; the game then walks every HID device, as the stock game did
 [frontend]
 stretch=1     ; scale the picture into the window
 badge=1       ; Main Menu "MODERNIZED / PATCH vX.Y.Z" badge (bottom left)
@@ -821,6 +1598,11 @@ Development only (not shipped):
 [debug]
 automation=1  ; in-process test driver + frame capture (see below)
 dump_image=1  ; write the unpacked image to mw4hook-image-<pid>.bin
+sound_lost=N  ; GameOS' DirectSound loses every buffer from the Nth on (#46)
+sound_lost_all=1 ; with sound_lost: its replacement too (silent buffers);
+                 ; with sound_lost_play: Restore fails too
+sound_lost_play=S ; every existing buffer is lost S s after start (-1: with abl_crash) (#44)
+abl_crash=S   ; damage the ABL frame's return address after S s: the #44 crash
 ```
 
 ## Build and install
@@ -851,6 +1633,22 @@ pwsh ./tools/Send-Mw4Automation.ps1 -Install $install -ShotDir out `
 ```
 
 `smove` takes coordinates in the scaled picture (800x600 in menus).
+`key <vk> <ms> <n>` presses a key n times (droplists take Up/Down/Enter, so
+a row can be picked exactly: Up to the top, Down n, Enter).
+
+With automation on the hook also logs what a test needs to check (all of
+it off without `[debug] automation=1`; used by `tools/Test-Mw4Regression.ps1`,
+`docs/REGRESSION.md`):
+
+| Log line | Meaning |
+|---|---|
+| `script: load <name>.script` | a shell screen script was loaded (screen checkpoints) |
+| `shell: <cmd> -><result> <args>` | selected shell calls: 1 Instant Action screen, 5 player 'Mech, 7 time, 18/19 pilot create/select, 49 set option, 54 action type, 55/56 lancemate skill/'Mech, 71 map, 74 difficulty, 88 mission result (mission, pilot, deaths, kills, result > 0 = success, type, difficulty) |
+| `shell: 4 row <n> '<name>'`, `shell: 114 row ...` | the Instant Action 'Mech droplists (player, lancemates), row by row |
+| `mechlab: filter <class>, <n> rows`, `mechlab: row '<name>' class <c>` | the MechLab chassis list's visible rows after a Class choice (the list script reports them through option 207/208, which the hook consumes) |
+| `controls: t=... throttle ... keys ..` | throttle changes |
+| `aim: t=... heading=... world=... gyro=.. cmd0=..` | aim point, torso, legs heading, world aim; `cmd0=1` means the yaw command is exactly 0 (no torso twist sound, issue #32) |
+| `gyro: ... drawn_world=...` | Gyro Aim: the torso's world direction in each drawn frame |
 `click <ms>` holds the button that long (default 150; list arrows auto-repeat
 while held, `click 40` scrolls one step). `movewin x y` moves the window.
 With automation on, every shell script the game loads is also saved to
