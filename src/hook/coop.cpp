@@ -20,6 +20,8 @@
 #include <tlhelp32.h>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace mw4hook {
 namespace {
@@ -45,6 +47,606 @@ const char* CoopMission() {
         return g_campaign_mission[0] ? g_campaign_mission : nullptr;
     }
     return g_mission[0] ? g_mission : nullptr;
+}
+
+// coop_trace: a vehicle request in a player slot is a game stream (data at
+// +0x10..+0x14). Log its bytes and, for the 4-byte 'Mech key at its end, the
+// 'Mech database entry ([0x0103B630]+0x14 map, find 0x0041C370, node+0x10).
+void LogDbEntry(unsigned key);
+
+// 'Mech keys are resource keys: low word the archive (1 = Resource\core.mw4,
+// loaded first on every install), high word the entry in its directory. A
+// campaign 'Mech is an entry of the pilot's save archive (e.g. "osiris1" in
+// Resource\Pilots\<pilot>\Games\<mission>.mw4), which a joined player does
+// not have, so a request with that key crashes its 'Mech lookup (0x004C5500).
+// The co-op host requests the stock variant of the same chassis instead:
+// core.mw4's "mechs\<chassis>\<chassis>.instance" (the lobby's Flea is
+// 0x04D90001, mechs\flea\flea.instance). Archive directories are read from
+// the files: VBD header 0x14 bytes (+0x0C directory end), then 23-byte
+// records plus the name (record +0x16 is the name length).
+bool VbdEntryName(const char* path, unsigned index, char* out, size_t cch) {
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    bool found = false;
+    unsigned char header[0x14];
+    DWORD got = 0;
+    if (ReadFile(file, header, sizeof(header), &got, nullptr) && got == sizeof(header) &&
+        memcmp(header, "#VBD", 4) == 0) {
+        unsigned end = 0;
+        memcpy(&end, header + 12, 4);
+        if (end > 0x14 && end < 64u * 1024 * 1024) {
+            unsigned char* dir = static_cast<unsigned char*>(malloc(end - 0x14));
+            if (dir && ReadFile(file, dir, end - 0x14, &got, nullptr) && got == end - 0x14) {
+                unsigned o = 0;
+                for (unsigned i = 0; o + 23 <= got; ++i) {
+                    const unsigned n = dir[o + 22];
+                    if (o + 23 + n > got) {
+                        break;
+                    }
+                    if (i == index && n < cch) {
+                        memcpy(out, dir + o + 23, n);
+                        out[n] = '\0';
+                        found = true;
+                        break;
+                    }
+                    o += 23 + n;
+                }
+            }
+            free(dir);
+        }
+    }
+    CloseHandle(file);
+    return found;
+}
+
+int VbdFindEntry(const char* path, const char* name) {
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    int found = -1;
+    unsigned char header[0x14];
+    DWORD got = 0;
+    const size_t len = strlen(name);
+    if (ReadFile(file, header, sizeof(header), &got, nullptr) && got == sizeof(header) &&
+        memcmp(header, "#VBD", 4) == 0) {
+        unsigned end = 0;
+        memcpy(&end, header + 12, 4);
+        if (end > 0x14 && end < 64u * 1024 * 1024) {
+            unsigned char* dir = static_cast<unsigned char*>(malloc(end - 0x14));
+            if (dir && ReadFile(file, dir, end - 0x14, &got, nullptr) && got == end - 0x14) {
+                unsigned o = 0;
+                for (int i = 0; o + 23 <= got; ++i) {
+                    const unsigned n = dir[o + 22];
+                    if (o + 23 + n > got) {
+                        break;
+                    }
+                    if (n == len && _strnicmp(reinterpret_cast<const char*>(dir + o + 23), name,
+                                              len) == 0) {
+                        found = i;
+                        break;
+                    }
+                    o += 23 + n;
+                }
+            }
+            free(dir);
+        }
+    }
+    CloseHandle(file);
+    return found;
+}
+
+// The archive's file name: the resource table entry for (archive, any entry)
+// holds it as a C string at +0x0C ("Resource\Pilots\xcvxc\Games\...mw4").
+const char* ArchivePath(unsigned key) {
+    unsigned char* db = *reinterpret_cast<unsigned char**>(0x0103B630);
+    if (!db) {
+        return nullptr;
+    }
+    using Find_t = unsigned char*(__thiscall*)(void* map, const unsigned* key);
+    unsigned char* node = reinterpret_cast<Find_t>(0x0041C370)(db + 0x14, &key);
+    if (!node || IsBadReadPtr(node, 0x14)) {
+        return nullptr;
+    }
+    const unsigned char* entry = *reinterpret_cast<unsigned char* const*>(node + 0x10);
+    if (!entry || IsBadReadPtr(entry, 0x10)) {
+        return nullptr;
+    }
+    const char* path = *reinterpret_cast<const char* const*>(entry + 0x0C);
+    return path && !IsBadReadPtr(path, 8) ? path : nullptr;
+}
+
+// A campaign 'Mech is an entry of a pilot's save, Resource\Pilots\<pilot>\...
+bool IsCampaignMechKey(unsigned key) {
+    if ((key & 0xFFFF) == 1) {
+        return false;
+    }
+    const char* path = ArchivePath(key);
+    return path && _strnicmp(path, "Resource\\Pilots\\", 16) == 0;
+}
+
+// Returns the core.mw4 key of the stock variant for a campaign 'Mech key, or
+// the key itself when it is already a core.mw4 key or cannot be mapped.
+unsigned StockMechKey(unsigned key) {
+    if ((key & 0xFFFF) == 1) {
+        return key;
+    }
+    const char* archive = ArchivePath(key);
+    char name[96] = {};
+    if (!archive || !VbdEntryName(archive, key >> 16, name, sizeof(name))) {
+        Log("coop: 'Mech key %08X: archive entry not found\n", key);
+        return key;
+    }
+    // "osiris1" -> "osiris": the campaign numbers each 'Mech it owns.
+    size_t n = strlen(name);
+    while (n > 0 && name[n - 1] >= '0' && name[n - 1] <= '9') {
+        name[--n] = '\0';
+    }
+    char stock[256];
+    sprintf_s(stock, "mechs\\%s\\%s.instance", name, name);
+    const int index = VbdFindEntry("Resource\\core.mw4", stock);
+    if (index <= 0 || index > 0xFFFF) {
+        Log("coop: 'Mech key %08X (%s): no %s in core.mw4\n", key, archive, stock);
+        return key;
+    }
+    const unsigned mapped = (static_cast<unsigned>(index) << 16) | 1;
+    Log("coop: 'Mech key %08X (%s) -> stock %s %08X\n", key, name, stock, mapped);
+    return mapped;
+}
+
+// The host's campaign 'Mechs for joined players. A vehicle request ends with
+// the 'Mech: [0][4-byte key] (a resource every player has) or [1][archive]:
+// a small VBD archive that each receiver registers as a new archive and
+// whose entry 1 is the 'Mech (decoder 0x00529C90; the lobby sends custom
+// MechLab variants this way, read from Resource\VariantsMTMP3\*.mw4). For a
+// campaign 'Mech the co-op host builds that archive from its campaign save:
+// entry 0 a name, entry 1 the 'Mech's instance entry ("wolfhound3") and
+// entry 2 its "<name>{Subsystem}" entry, both copied byte for byte as the
+// game stored them (still in the game's secure format; nothing is decoded
+// or changed). VBD: header "#VBD", 4, 63, directory end, count, count; then
+// per entry 8 bytes (time), unpacked size, stored size, data offset from
+// the directory end, index (16 bits), name length (8 bits), name.
+//
+// A player's own 'Mech must also be signed: the decoders (0x0052A173 and
+// two more) open the archive's entry 3, "icuedbdii", and compare its 16
+// bytes with MD5(salt 0xA1252388 as 4 bytes, then entry 1 as the game reads
+// it); MechLab writes it when it saves a multiplayer variant (0x006187AC).
+// SignMech computes the same digest with the game's own MD5 (0x00712950
+// init, 0x00712980 update, 0x00712A20 final, all stdcall) over the 'Mech's
+// entry read through the game's resource stream (0x004C5500 open(key, 1),
+// data at +0x10, size at +0x1C; 0x004C5800 closes it).
+bool SignMech(unsigned key, unsigned char (&digest)[16]) {
+    using Open_t = void*(__thiscall*)(void* self, const unsigned short* key, int mode);
+    using Close_t = void(__thiscall*)(void* self);
+    using Md5Init_t = void(__stdcall*)(void* ctx);
+    using Md5Update_t = void(__stdcall*)(void* ctx, const void* data, unsigned size);
+    using Md5Final_t = void(__stdcall*)(unsigned char* out, void* ctx);
+    alignas(8) unsigned char stream[0x100] = {};
+    const unsigned short k[2] = {static_cast<unsigned short>(key & 0xFFFF),
+                                 static_cast<unsigned short>(key >> 16)};
+    reinterpret_cast<Open_t>(0x004C5500)(stream, k, 1);
+    const unsigned char* data = *reinterpret_cast<unsigned char* const*>(stream + 0x10);
+    const unsigned size = *reinterpret_cast<const unsigned*>(stream + 0x1C);
+    bool ok = false;
+    if (data && size && size < 0x100000 && !IsBadReadPtr(data, size)) {
+        alignas(8) unsigned char ctx[0x80] = {};
+        const unsigned salt = 0xA1252388;
+        reinterpret_cast<Md5Init_t>(0x00712950)(ctx);
+        reinterpret_cast<Md5Update_t>(0x00712980)(ctx, &salt, 4);
+        reinterpret_cast<Md5Update_t>(0x00712980)(ctx, data, size);
+        reinterpret_cast<Md5Final_t>(0x00712A20)(digest, ctx);
+        ok = true;
+    }
+    reinterpret_cast<Close_t>(0x004C5800)(stream);
+    return ok;
+}
+
+bool BuildMechArchive(unsigned key, std::vector<unsigned char>& out) {
+    const char* archive = ArchivePath(key);
+    if (!archive) {
+        return false;
+    }
+    HANDLE file = CreateFileA(archive, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::vector<unsigned char> data(GetFileSize(file, nullptr));
+    DWORD got = 0;
+    const bool read = !data.empty() && data.size() < 64u * 1024 * 1024 &&
+                      ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &got, nullptr) &&
+                      got == data.size();
+    CloseHandle(file);
+    if (!read || data.size() < 0x14 || memcmp(data.data(), "#VBD", 4) != 0) {
+        return false;
+    }
+    unsigned end = 0;
+    memcpy(&end, &data[12], 4);
+    if (end > data.size()) {
+        return false;
+    }
+    struct Entry {
+        size_t record;  // offset of the directory record
+        unsigned stored, offset;
+        std::string name;
+    };
+    std::vector<Entry> entries;
+    for (size_t o = 0x14; o + 23 <= end;) {
+        const unsigned n = data[o + 22];
+        if (o + 23 + n > end) {
+            break;
+        }
+        Entry e{o, 0, 0, std::string(reinterpret_cast<char*>(&data[o + 23]), n)};
+        memcpy(&e.stored, &data[o + 12], 4);
+        memcpy(&e.offset, &data[o + 16], 4);
+        entries.push_back(e);
+        o += 23 + n;
+    }
+    const unsigned index = key >> 16;
+    if (index >= entries.size() || entries.empty()) {
+        return false;
+    }
+    const Entry& mech = entries[index];
+    const Entry* subsystem = nullptr;
+    for (const Entry& e : entries) {
+        if (e.name == mech.name + "{Subsystem}") {
+            subsystem = &e;
+        }
+    }
+    if (!subsystem) {
+        return false;
+    }
+    // The 'Mech's instance refers to its subsystem entry by index within its
+    // archive (wolfhound2 at 0x10 loads 0x11), so the subsystem keeps its
+    // save index; empty entries fill the indices between.
+    const size_t sub_index = static_cast<size_t>(subsystem - entries.data());
+    if (sub_index < 2 || sub_index == 3 || sub_index > 0x400) {
+        return false;  // entry 3 is the signature
+    }
+    unsigned char digest[16];
+    if (!SignMech(key, digest)) {
+        Log("coop: 'Mech key %08X: could not read it to sign it\n", key);
+        return false;
+    }
+    std::vector<const Entry*> parts(sub_index < 3 ? 4 : sub_index + 1, nullptr);
+    parts[0] = &entries[0];
+    parts[1] = &mech;
+    parts[sub_index] = subsystem;
+    static const Entry kSignature{0, 16, 0, "icuedbdii"};
+    parts[3] = &kSignature;
+    for (const Entry* e : parts) {
+        if (e && static_cast<size_t>(end) + e->offset + e->stored > data.size()) {
+            return false;
+        }
+    }
+    const std::string label = "Resource\\Coop\\" + mech.name;
+    std::vector<unsigned char> dir;
+    std::vector<unsigned char> body;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const Entry* e = parts[i];
+        char filler[16];
+        sprintf_s(filler, "{Coop%u}", static_cast<unsigned>(i));
+        const std::string name = i == 0 ? label : e ? e->name : std::string(filler);
+        unsigned char record[23] = {};
+        if (e == &kSignature) {
+            memcpy(record, &data[mech.record], 8);  // time
+            memcpy(record + 8, &e->stored, 4);      // unpacked size = stored size (raw)
+            memcpy(record + 12, &e->stored, 4);
+        } else if (e) {
+            memcpy(record, &data[e->record], 16);  // time, unpacked and stored size
+        } else {
+            memcpy(record, &data[mech.record], 8);  // time; sizes 0
+        }
+        const unsigned offset = static_cast<unsigned>(body.size());
+        memcpy(record + 16, &offset, 4);
+        const unsigned short idx = static_cast<unsigned short>(i);
+        memcpy(record + 20, &idx, 2);
+        record[22] = static_cast<unsigned char>(name.size());
+        dir.insert(dir.end(), record, record + 23);
+        dir.insert(dir.end(), name.begin(), name.end());
+        if (e == &kSignature) {
+            body.insert(body.end(), digest, digest + 16);
+        } else if (e) {
+            body.insert(body.end(), data.begin() + end + e->offset,
+                        data.begin() + end + e->offset + e->stored);
+        }
+    }
+    unsigned char header[0x14];
+    memcpy(header, data.data(), 12);  // "#VBD", version, flags
+    const unsigned dir_end = static_cast<unsigned>(0x14 + dir.size());
+    memcpy(header + 12, &dir_end, 4);
+    const unsigned short count = static_cast<unsigned short>(parts.size());
+    memcpy(header + 16, &count, 2);
+    memcpy(header + 18, &count, 2);
+    out.assign(header, header + 0x14);
+    out.insert(out.end(), dir.begin(), dir.end());
+    out.insert(out.end(), body.begin(), body.end());
+    Log("coop: 'Mech key %08X: %s + %s from %s, %u-byte archive\n", key, mech.name.c_str(),
+        subsystem->name.c_str(), archive, static_cast<unsigned>(out.size()));
+    return true;
+}
+
+// Set while the host starts a co-op mission: the campaign 'Mech key each
+// joined player's connection plays (the lancemate it replaces).
+unsigned g_joiner_key[16] = {};
+unsigned g_slot_key[16] = {};  // last campaign key seen per slot (host)
+
+using SetSlotRequest_t = void(__thiscall*)(void* game, int slot, void* stream);
+SetSlotRequest_t g_set_slot_request = nullptr;  // trampoline
+using PlayerRequest_t = bool(__thiscall*)(void* game, int slot, void* stream);
+PlayerRequest_t g_player_request = nullptr;  // trampoline
+
+// On a co-op host, rewrites a vehicle request that ends in [0][key]: a
+// campaign 'Mech key becomes the archive form, and a joined player's 'Mech
+// becomes the campaign 'Mech of the lancemate it replaces. Returns false
+// when the request stays as it is.
+bool RewriteRequest(void* game, int slot, void* stream, std::vector<unsigned char>& bytes) {
+    unsigned char* g = static_cast<unsigned char*>(game);
+    // Only in the co-op mission. In the lobby a joined player keeps its own
+    // pick: answering it with another 'Mech makes it request again and again,
+    // and the archive it registers there is stale once the mission loads (the
+    // receiver reuses a connection's cached archive, +0x357C; 0x0052A86F).
+    if (!g_own_script || !stream || !Campaign() || slot < 0 || slot >= 16 ||
+        IsBadReadPtr(g + 0x16, 1) || !g[0x16] || IsBadReadPtr(stream, 0x20)) {
+        return false;
+    }
+    const unsigned char* begin = *reinterpret_cast<unsigned char* const*>(
+        static_cast<unsigned char*>(stream) + 0x10);
+    const unsigned size = *reinterpret_cast<const unsigned*>(static_cast<unsigned char*>(stream) +
+                                                             0x1C);
+    // Only the key form, exactly [0][key]: an archive request is left alone,
+    // so a request is never converted twice on its way through.
+    if (!begin || size != 5 || IsBadReadPtr(begin, size) || begin[0] != 0) {
+        return false;
+    }
+    unsigned key = 0;
+    memcpy(&key, begin + 1, 4);
+    unsigned want = key;
+    if (g_joiner_key[slot]) {
+        want = g_joiner_key[slot];
+        Log("coop: slot %d is a joined player: 'Mech %08X -> the lancemate's %08X\n", slot, key,
+            want);
+    } else {
+        // Only campaign 'Mechs (entries of a pilot's save); core.mw4 and the
+        // other resources every player has stay as they are.
+        if (!IsCampaignMechKey(key)) {
+            return false;
+        }
+        g_slot_key[slot] = key;
+    }
+    if ((want & 0xFFFF) == 1 && want == key) {
+        return false;  // a core.mw4 'Mech every player has
+    }
+    // Every campaign 'Mech, a joined player's included, goes as a signed
+    // archive (see BuildMechArchive).
+    std::vector<unsigned char> archive;
+    if ((want & 0xFFFF) != 1 && BuildMechArchive(want, archive)) {
+        bytes.assign(1, 1);
+        bytes.insert(bytes.end(), archive.begin(), archive.end());
+        Log("coop: slot %d request: 'Mech %08X sent as its campaign variant (%u -> %u bytes)\n",
+            slot, want, size, static_cast<unsigned>(bytes.size()));
+        return true;
+    }
+    // No archive: the stock variant of the chassis (a core.mw4 key).
+    const unsigned use = (want & 0xFFFF) == 1 ? want : StockMechKey(want);
+    bytes.assign(begin, begin + size);
+    memcpy(&bytes[size - 4], &use, 4);
+    Log("coop: slot %d request: 'Mech %08X sent as %08X\n", slot, want, use);
+    return true;
+}
+
+// A read view over bytes (the game's stream 0x00421FC0: data, size, 0).
+void MakeView(unsigned char (&view)[0x40], const std::vector<unsigned char>& bytes) {
+    memset(view, 0, sizeof(view));
+    using View_t = void*(__thiscall*)(void* self, const void* data, unsigned size, int);
+    reinterpret_cast<View_t>(0x00421FC0)(view, bytes.data(), static_cast<unsigned>(bytes.size()),
+                                         0);
+}
+
+// game->SetSlotRequest(slot, stream) (0x0053DAA0) copies a vehicle request
+// into the player slot (the lance add, the vehicle-create message).
+void __fastcall Hook_SetSlotRequest(void* game, void* /*edx*/, int slot, void* stream) {
+    std::vector<unsigned char> bytes;
+    if (!RewriteRequest(game, slot, stream, bytes)) {
+        g_set_slot_request(game, slot, stream);
+        return;
+    }
+    unsigned char view[0x40];
+    MakeView(view, bytes);
+    g_set_slot_request(game, slot, view);
+}
+
+// game->vtable+0x6C (0x005391B0): a player's vehicle request (the host's own
+// from 0x00529700, a joined player's from the network); the host then sends
+// it to everyone.
+bool __fastcall Hook_PlayerRequest(void* game, void* /*edx*/, int slot, void* stream) {
+    std::vector<unsigned char> bytes;
+    if (!RewriteRequest(game, slot, stream, bytes)) {
+        return g_player_request(game, slot, stream);
+    }
+    unsigned char view[0x40];
+    MakeView(view, bytes);
+    return g_player_request(game, slot, view);
+}
+
+// game->SetConnectionRequest(slot, stream) (0x0053D8E0) stores a player's
+// vehicle request in its connection record (+0x54, game+0x3584 + i*0x2098)
+// and drops the archive registered for the previous one (+0x4C). The host
+// sends that stored request to the other players, and each receiver stores
+// and decodes it (0x0052A5D0), so a player's 'Mech is converted here too.
+using SetConnectionRequest_t = void(__thiscall*)(void* game, int slot, void* stream);
+SetConnectionRequest_t g_set_connection_request = nullptr;  // trampoline
+
+void __fastcall Hook_SetConnectionRequest(void* game, void* /*edx*/, int slot, void* stream) {
+    std::vector<unsigned char> bytes;
+    if (!RewriteRequest(game, slot, stream, bytes)) {
+        g_set_connection_request(game, slot, stream);
+        return;
+    }
+    unsigned char view[0x40];
+    MakeView(view, bytes);
+    g_set_connection_request(game, slot, view);
+}
+
+// coop_trace: a receiver's player-vehicle decoder (0x0052A5D0, thiscall
+// game, slot): it reads the request stream at connection +0x54 (+0x3584) and
+// reuses the connection's registered archive at +0x4C (+0x357C).
+using DecodePlayer_t = void*(__thiscall*)(void* game, int slot);  // the vehicle info (0x7C bytes)
+DecodePlayer_t g_decode_player = nullptr;  // trampoline
+
+void* __fastcall Hook_DecodePlayer(void* game, void* /*edx*/, int slot) {
+    unsigned char* c = static_cast<unsigned char*>(game) + 0x3530 + slot * 0x2098;
+    const unsigned char* archive = *reinterpret_cast<unsigned char**>(c + 0x4C);
+    const unsigned char* stream = *reinterpret_cast<unsigned char**>(c + 0x54);
+    char hex[3 * 24 + 1] = {};
+    unsigned size = 0;
+    if (stream && !IsBadReadPtr(stream, 0x20)) {
+        const unsigned char* begin = *reinterpret_cast<unsigned char* const*>(stream + 0x10);
+        size = *reinterpret_cast<const unsigned*>(stream + 0x1C);
+        if (begin && size && !IsBadReadPtr(begin, min(size, 24u))) {
+            for (unsigned i = 0; i < min(size, 24u); ++i) {
+                sprintf_s(hex + 3 * i, 4, "%02X ", begin[i]);
+            }
+        }
+    }
+    Log("coop: decode player %d: cached archive %p (id %d), stream %p, %u bytes: %s\n", slot,
+        archive,
+        archive && !IsBadReadPtr(archive + 0x1A, 2) ? *reinterpret_cast<const short*>(archive + 0x1A)
+                                                     : -1,
+        stream, size, hex);
+    void* info = g_decode_player(game, slot);
+    Log("coop: decode player %d done: info %p, archive %p, unverified %d\n", slot, info,
+        *reinterpret_cast<void**>(c + 0x4C), c[0x50]);
+    return info;
+}
+
+void InstallSlotRequestHook() {
+    if (GetConfig().debug_coop_trace) {
+        // push ebp; mov ebp,esp; push -1; push 767xxxh; mov eax,fs:[0]; ...
+        unsigned char* decode = FindUnique(
+            "player_vehicle_decode",
+            "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 1C 03 "
+            "00 00 53 8B 5D 08 56 57 8B F9 53");
+        if (decode) {
+            // push ebp; mov ebp,esp; push -1; push imm32 (10 bytes).
+            InstallDetour(decode, 10, reinterpret_cast<void*>(&Hook_DecodePlayer),
+                          reinterpret_cast<void**>(&g_decode_player));
+        }
+        Log("coop: player decode trace %s\n", g_decode_player ? "ok" : "FAILED");
+    }
+    // mov eax,fs:[0]; push -1; push 7683xxh; push eax; mov eax,[esp+10h];
+    // mov fs:[0],esp; imul eax,eax,22ACh; push ebx; push esi; lea esi,[eax+ecx];
+    // push edi; mov edi,[esi+20BCBCh]
+    unsigned char* target = FindUnique(
+        "set_slot_request",
+        "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 8B 44 24 10 64 89 25 00 00 00 00 69 C0 AC 22 "
+        "00 00 53 56 8D 34 08 57 8B BE BC BC 20 00");
+    if (!target) {
+        Log("coop: slot request hook: pattern not found\n");
+        return;
+    }
+    // mov eax,fs:[0] (6 bytes) is position independent.
+    InstallDetour(target, 6, reinterpret_cast<void*>(&Hook_SetSlotRequest),
+                  reinterpret_cast<void**>(&g_set_slot_request));
+    Log("coop: slot request hook %s\n", g_set_slot_request ? "ok" : "FAILED");
+    // mov eax,fs:[0]; push -1; push 7680xxh; push eax; mov fs:[0],esp;
+    // sub esp,150h; push ebx; mov ebx,[esp+164h]; push ebp; mov ebp,ecx
+    unsigned char* player = FindUnique(
+        "player_vehicle_request",
+        "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 81 EC 50 01 00 00 53 8B "
+        "9C 24 64 01 00 00 55 8B E9");
+    if (player) {
+        InstallDetour(player, 6, reinterpret_cast<void*>(&Hook_PlayerRequest),
+                      reinterpret_cast<void**>(&g_player_request));
+    }
+    Log("coop: player request hook %s\n", g_player_request ? "ok" : "FAILED");
+    // mov eax,fs:[0]; push -1; push 7682xxh; push eax; mov eax,[esp+10h];
+    // mov fs:[0],esp; mov edx,eax; push ebx; shl edx,6; add edx,eax; push esi;
+    // push edi; lea edx,[eax+edx*8]; lea eax,[eax+edx*2];
+    // mov edi,[ecx+eax*8+3584h]
+    unsigned char* connection = FindUnique(
+        "set_connection_request",
+        "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 8B 44 24 10 64 89 25 00 00 00 00 8B D0 53 C1 "
+        "E2 06 03 D0 56 57 8D 14 D0 8D 04 50 8B BC C1 84 35 00 00");
+    if (connection) {
+        InstallDetour(connection, 6, reinterpret_cast<void*>(&Hook_SetConnectionRequest),
+                      reinterpret_cast<void**>(&g_set_connection_request));
+    }
+    Log("coop: connection request hook %s\n",
+        g_set_connection_request ? "ok" : "FAILED");
+}
+
+void LogVehicleRequest(int slot, const void* request) {
+    if (!request || IsBadReadPtr(request, 0x28)) {
+        return;
+    }
+    const unsigned char* const* p = static_cast<const unsigned char* const*>(request);
+    {
+        const unsigned* d = static_cast<const unsigned*>(request);
+        Log("coop: request %d object: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X\n", slot,
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
+        for (int i = 0; i < 10; ++i) {
+            const unsigned* t = reinterpret_cast<const unsigned*>(d[i]);
+            if (d[i] > 0x10000 && !IsBadReadPtr(t, 0x40)) {
+                Log("coop:   +%02X -> %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X "
+                    "%08X %08X %08X %08X %08X\n",
+                    i * 4, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10],
+                    t[11], t[12], t[13], t[14], t[15]);
+            }
+        }
+    }
+    const unsigned char* begin = p[4];
+    const unsigned char* end = p[6];
+    if (!begin || end < begin || end - begin > 1024 || IsBadReadPtr(begin, end - begin)) {
+        Log("coop: request %d: stream %p..%p\n", slot, begin, end);
+        return;
+    }
+    char hex[3 * 256 + 1] = {};
+    const int n = static_cast<int>(min(end - begin, 256));
+    for (int i = 0; i < n; ++i) {
+        sprintf_s(hex + 3 * i, 4, "%02X ", begin[i]);
+    }
+    Log("coop: request %d (%d bytes): %s\n", slot, static_cast<int>(end - begin), hex);
+    if (end - begin < 4) {
+        return;
+    }
+    unsigned key = 0;
+    memcpy(&key, end - 4, 4);
+    LogDbEntry(key);
+}
+
+void LogDbEntry(unsigned key) {
+    unsigned char* db = *reinterpret_cast<unsigned char**>(0x0103B630);
+    if (!db) {
+        return;
+    }
+    using Find_t = unsigned char*(__thiscall*)(void* map, const unsigned* key);
+    unsigned char* node = reinterpret_cast<Find_t>(0x0041C370)(db + 0x14, &key);
+    if (!node || IsBadReadPtr(node, 0x14)) {
+        Log("coop:   key %08X: not in the 'Mech database\n", key);
+        return;
+    }
+    const unsigned* entry = *reinterpret_cast<const unsigned* const*>(node + 0x10);
+    if (!entry || IsBadReadPtr(entry, 0x40)) {
+        return;
+    }
+    Log("coop:   key %08X entry %p: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X\n",
+        key, entry, entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6],
+        entry[7], entry[8], entry[9], entry[10], entry[11]);
+    for (int i = 0; i < 12; ++i) {
+        const char* s = reinterpret_cast<const char*>(entry[i]);
+        if (entry[i] > 0x10000 && !IsBadReadPtr(s, 24)) {
+            char text[25] = {};
+            for (int j = 0; j < 24; ++j) {
+                text[j] = (s[j] >= 32 && s[j] < 127) ? s[j] : '.';
+            }
+            Log("coop:     +%02X -> %s\n", i * 4, text);
+        }
+    }
 }
 
 void __fastcall Hook_SetMissionPath(void* game, void* /*edx*/, const char* path) {
@@ -106,12 +708,14 @@ void __fastcall Hook_SetMissionPath(void* game, void* /*edx*/, const char* path)
                 const unsigned char* a = *reinterpret_cast<unsigned char**>(0x0103B60C);
                 const unsigned char* b = *reinterpret_cast<unsigned char**>(0x0103B608);
                 Log("coop: local player index %d / %d\n", a ? a[0x28] : -1, b ? b[0x28] : -1);
-                for (int s = 0; s < 8; ++s) {
-                    const unsigned char* slot = static_cast<unsigned char*>(game) + s * 0x22AC;
-                    Log("coop:   slot %d: request %p connection %p flags %02X %02X\n", s,
-                        *reinterpret_cast<void* const*>(slot + 0x20BCBC),
-                        *reinterpret_cast<void* const*>(slot + 0x20BCC0), slot[0x20BECC],
-                        slot[0x20BECD]);
+                for (int s = 0; s < 6; ++s) {
+                    const unsigned char* slot =
+                        static_cast<unsigned char*>(game) + 0x20BCBC + s * 0x22AC;
+                    const unsigned* d = reinterpret_cast<const unsigned*>(slot);
+                    Log("coop:   slot %d: %08X %08X %08X %08X %08X %08X %08X %08X | +210 %02X %02X "
+                        "%02X %02X\n",
+                        s, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], slot[0x210],
+                        slot[0x211], slot[0x212], slot[0x213]);
                 }
                 // The lance add uses roster positions as slot indices (player
                 // 0, lancemates 1..), but in a network game the host is a
@@ -128,6 +732,8 @@ void __fastcall Hook_SetMissionPath(void* game, void* /*edx*/, const char* path)
                 static unsigned char before[16][0x22AC];
                 static unsigned char moved[16][0x22AC];
                 memcpy(before, slots, sizeof(before));
+                memset(g_joiner_key, 0, sizeof(g_joiner_key));
+                memset(g_slot_key, 0, sizeof(g_slot_key));
                 Log("coop: adding the campaign lance (0x00529A60) ...\n");
                 reinterpret_cast<AddLance_t>(lance)(game);
                 Log("coop: campaign lance added\n");
@@ -140,27 +746,113 @@ void __fastcall Hook_SetMissionPath(void* game, void* /*edx*/, const char* path)
                         memcpy(slots + s * kSlot, before[s], kSlot);
                     }
                 }
-                int next = host + 1;
+                // Joined players replace lancemates: one AI lancemate fewer
+                // per player connected besides the host. A connection record
+                // is game+0x3530 + i*0x2098 (byte +0 connected, +2 ready; the
+                // lobby's GetPlayerConnectionReady 0x00511B20).
+                // The last lancemates in the roster make room; each joined
+                // player gets the campaign 'Mech of the one it replaces.
+                int joined = 0;
+                for (int i = 0; i < kSlots; ++i) {
+                    const unsigned char* c =
+                        static_cast<unsigned char*>(game) + 0x3530 + i * 0x2098;
+                    if (c[0] && i != host && joined < count) {
+                        const int replaced = count - 1 - joined;
+                        g_joiner_key[i] = g_slot_key[from[replaced]];
+                        ++joined;
+                        Log("coop: player connection %d (ready %d) replaces lancemate %d "
+                            "('Mech %08X)\n",
+                            i, c[2], replaced, g_joiner_key[i]);
+                    }
+                }
+                if (joined) {
+                    Log("coop: %d of %d lancemates stay out for joined players\n", joined, count);
+                    count -= joined;
+                }
+                // Joined players take the connection slots after the host's
+                // (and their requests may not have arrived yet), so the
+                // lancemates go into the highest slots, from the top down.
+                int next = kSlots - 1;
                 for (int k = 0; k < count; ++k) {
                     // The next slot that was empty (no request) before the add.
-                    while (next < kSlots &&
+                    while (next > host &&
                            *reinterpret_cast<void* const*>(before[next]) != nullptr) {
-                        ++next;
+                        --next;
                     }
-                    if (next >= kSlots) {
+                    if (next <= host) {
                         Log("coop: no free slot for lancemate %d\n", k);
                         break;
                     }
                     memcpy(slots + next * kSlot, moved[k], kSlot);
                     Log("coop: lancemate from slot %d placed in slot %d (host slot %d)\n",
                         from[k], next, host);
-                    ++next;
+                    --next;
                 }
-                for (int s = 0; s < 8; ++s) {
-                    Log("coop:   slot %d after: request %p flags %02X\n", s,
-                        *reinterpret_cast<void* const*>(slots + s * kSlot),
-                        slots[s * kSlot + 0x210]);
+                for (int s = 0; s < kSlots; ++s) {
+                    void* request = *reinterpret_cast<void* const*>(slots + s * kSlot);
+                    if (request) {
+                        Log("coop:   slot %d after: request %p flags %02X\n", s, request,
+                            slots[s * kSlot + 0x210]);
+                        LogVehicleRequest(s, request);
+                    }
                 }
+            }
+            // The host's campaign 'Mech: the campaign start sends the player's
+            // vehicle with game->0x00529700(), built from the shell's campaign
+            // 'Mech (shell+0x4098C name, +0x40990 variant, +0x40994) and the
+            // lance commander; the network start sends the lobby's choice
+            // (0x005290F0, from the lobby list shell+0x40EF8). 0x00529700
+            // submits it for the local player's index ([0x0103B608]+0x28).
+            static const unsigned char kPlayer[] = {0x6A, 0xFF, 0x68, 0x80, 0x76, 0x76, 0x00,
+                                                    0x64, 0xA1, 0x00, 0x00, 0x00, 0x00};
+            void* player = reinterpret_cast<void*>(0x00529700);
+            if (GetConfig().debug_coop_mech && memcmp(player, kPlayer, sizeof(kPlayer)) == 0) {
+                unsigned char* sh = static_cast<unsigned char*>(shell);
+                Log("coop: lobby 'Mech key (shell+0x4097C) %08X\n",
+                    *reinterpret_cast<unsigned*>(sh + 0x4097C));
+                LogDbEntry(*reinterpret_cast<unsigned*>(sh + 0x4097C));
+                const char* mech = *reinterpret_cast<const char**>(sh + 0x4098C);
+                const char* variant = *reinterpret_cast<const char**>(sh + 0x40990);
+                const unsigned char* b = *reinterpret_cast<unsigned char**>(0x0103B608);
+                const int index = b ? b[0x28] : 0;
+                unsigned char* slot =
+                    static_cast<unsigned char*>(game) + 0x20BCBC + index * 0x22AC;
+                Log("coop: campaign 'Mech \"%s\" variant \"%s\" (+0x40994 %02X), game+0x352C %d, "
+                    "slot %d request %p\n",
+                    mech && !IsBadReadPtr(mech, 1) ? mech : "?",
+                    variant && !IsBadReadPtr(variant, 1) ? variant : "?", sh[0x40994],
+                    *reinterpret_cast<int*>(static_cast<unsigned char*>(game) + 0x352C), index,
+                    *reinterpret_cast<void**>(slot));
+                // Its 'Mech key is the lance commander's campaign 'Mech; the
+                // slot request hook sends it in the archive form.
+                using SendPlayer_t = void(__thiscall*)(void* game);
+                reinterpret_cast<SendPlayer_t>(player)(game);
+                // Each joined player gets the 'Mech of the lancemate it
+                // replaces, submitted the same way ([0][key], rewritten to
+                // the archive form by Hook_PlayerRequest); its lobby choice
+                // is replaced.
+                for (int i = 0; i < 16; ++i) {
+                    if (!g_joiner_key[i] || !g_player_request) {
+                        continue;
+                    }
+                    std::vector<unsigned char> bytes(5, 0);
+                    memcpy(&bytes[1], &g_joiner_key[i], 4);
+                    unsigned char view[0x40];
+                    MakeView(view, bytes);
+                    const bool ok = Hook_PlayerRequest(game, nullptr, i, view);
+                    Log("coop: joined player %d gets the lancemate's 'Mech %08X: %s\n", i,
+                        g_joiner_key[i], ok ? "accepted" : "refused");
+                    // The connection record's request, which goes to the
+                    // other players (the joined player's own included).
+                    if (g_set_connection_request) {
+                        unsigned char again[0x40];
+                        MakeView(again, bytes);
+                        Hook_SetConnectionRequest(game, nullptr, i, again);
+                    }
+                }
+                Log("coop: campaign 'Mech sent: slot %d request %p flags %02X, game+0x352C %d\n",
+                    index, *reinterpret_cast<void**>(slot), slot[0x210],
+                    *reinterpret_cast<int*>(static_cast<unsigned char*>(game) + 0x352C));
             }
         } else {
             Log("coop: campaign mission setup skipped (no shell or bytes differ)\n");
@@ -279,16 +971,71 @@ void InstallKeepCampaign() {
 // 2 or more players (lancemates count) have been in for 5 s (0x0060DAC0), and
 // end the game on its time or frag limit. A co-op mission ends through its own
 // script, so the stub skips them while g_own_script is set.
+//
+// Joined players wait for the round start before they can move: the game's
+// 0x0053ECE0 (game) sets the round-started flag, runs the mission's round
+// start (vtable +0xAC) and sends message 0x3B to every connection in the
+// game (game+0x3534 + i*0x2098) except the host's. The co-op stub calls it
+// once, 5 s after a joined player is in the game, and skips the rest (the
+// team scoring 0x0060DAC0 crashed with lancemates).
 void* g_rules_continue = nullptr;
 void* g_rules_skip = nullptr;
+
+void __cdecl CoopRoundStart(unsigned char* game, unsigned char* mission) {
+    static unsigned char* s_mission = nullptr;
+    static DWORD s_seen = 0;
+    static bool s_started = false;
+    if (mission != s_mission) {
+        s_mission = mission;
+        s_seen = 0;
+        s_started = false;
+    }
+    if (s_started || !game || !mission || IsBadReadPtr(mission + 0x60, 4) ||
+        *reinterpret_cast<int*>(mission + 0x60) == 0) {
+        return;
+    }
+    const unsigned char* local = *reinterpret_cast<unsigned char**>(0x0103B60C);
+    const int host = local ? local[0x28] : -1;
+    int joined = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (i != host && game[0x3534 + i * 0x2098]) {
+            ++joined;
+        }
+    }
+    if (!joined) {
+        s_seen = 0;
+        return;
+    }
+    const DWORD now = GetTickCount();
+    if (!s_seen) {
+        s_seen = now;
+        Log("coop: %d joined player(s) in the game; round start in 5 s\n", joined);
+        return;
+    }
+    if (now - s_seen < 5000) {
+        return;
+    }
+    s_started = true;
+    Log("coop: round start (0x0053ECE0) for %d joined player(s)\n", joined);
+    using RoundStart_t = void(__thiscall*)(void* game);
+    reinterpret_cast<RoundStart_t>(0x0053ECE0)(game);
+    Log("coop: round started; mission+0x60 now %d\n", *reinterpret_cast<int*>(mission + 0x60));
+}
 
 __declspec(naked) void StubNetworkRules() {
     __asm {
         cmp byte ptr [g_own_script], 0
-        jne skip
+        jne own
         cmp byte ptr [edi+17h], 1
         jne skip
         jmp dword ptr [g_rules_continue]
+    own:
+        pushad
+        push esi
+        push edi
+        call CoopRoundStart
+        add esp, 8
+        popad
     skip:
         jmp dword ptr [g_rules_skip]
     }
@@ -353,7 +1100,17 @@ void* Campaign() {
     }
     const uintptr_t globals =
         *reinterpret_cast<uintptr_t*>(holder) ^ *reinterpret_cast<uintptr_t*>(0x0103B0B8);
-    return reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(globals + 0x44) ^ 0x85739531u);
+    if (!globals || IsBadReadPtr(reinterpret_cast<void*>(globals + 0x44), 4)) {
+        return nullptr;
+    }
+    // No campaign is the key itself (0 ^ key); a game that never had one may
+    // also hold a raw 0, which would decode to the key.
+    const uintptr_t raw = *reinterpret_cast<uintptr_t*>(globals + 0x44);
+    void* campaign = reinterpret_cast<void*>(raw ^ 0x85739531u);
+    if (!raw || !campaign || IsBadReadPtr(campaign, 0x50)) {
+        return nullptr;
+    }
+    return campaign;
 }
 
 volatile DWORD g_result_thread = 0;  // thread that set the mission result (the game's)
@@ -963,6 +1720,7 @@ bool InstallCoopHooks() {
         InstallAiGate();
         InstallKeepCampaign();
         InstallNetworkRulesGate();
+        InstallSlotRequestHook();
     }
     return true;
 }

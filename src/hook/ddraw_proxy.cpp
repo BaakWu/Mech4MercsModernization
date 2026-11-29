@@ -19,7 +19,7 @@
 // The scaled viewport is exported (Mw4FrontendViewport) while the shell is
 // shown, so the dinput proxy can map the cursor to match.
 //
-// Development only ([debug] automation=1): mw4hook-shot.req captures the
+// Development only ([debug] automation=1): mw4hook-shot-<pid>.req captures the
 // presented frame to a BMP.
 //
 // This is a runtime hook only. The game executable on disk is not modified.
@@ -445,7 +445,7 @@ HRESULT WINAPI Hook_GetAttachedSurface(IDirectDrawSurface7* self,
 
 // ---------------------------------------------------------------------------
 // Development-only frame capture. The test automation writes the output file
-// name into mw4hook-shot.req; the next presented frame is saved as a BMP of
+// name into mw4hook-shot-<pid>.req; the next presented frame is saved as a BMP of
 // exactly what reaches the window (after the frontend scaler). Polled at most
 // every 200 ms, so it costs nothing measurable when unused.
 // ---------------------------------------------------------------------------
@@ -468,7 +468,9 @@ bool TakeShotRequest(wchar_t* out_path, size_t cch) {
     }
     last_check = now;
     wchar_t req[MAX_PATH];
-    if (!GameDirPath(L"mw4hook-shot.req", req, MAX_PATH)) {
+    wchar_t req_name[64];
+    swprintf_s(req_name, L"mw4hook-shot-%lu.req", GetCurrentProcessId());
+    if (!GameDirPath(req_name, req, MAX_PATH)) {
         return false;
     }
     HANDLE file = CreateFileW(req, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,

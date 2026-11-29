@@ -79,8 +79,20 @@ float* __fastcall Hook_NextPosition(void* zone, void* /*edx*/, float* out) {
                 *reinterpret_cast<void**>(static_cast<char*>(zone) + kZoneMarkers) == nullptr;
     }
     float* result = g_next_position(zone, out);
+    if (!spawn && result && GetConfig().debug_coop_trace) {
+        Log("coop: drop position from %p in zone %p at (%.0f, %.0f, %.0f)\n", caller, zone,
+            result[3], result[7], result[11]);
+    }
     if (!spawn || !result) {
         return result;
+    }
+    if (GetConfig().debug_coop_trace) {
+        // The spawn passes lea [ebp-1A8h] as out; its slot index is the byte
+        // at [ebp-10h] (vehicle-create message handler 0x00532E60).
+        const unsigned char* frame = reinterpret_cast<const unsigned char*>(out) + 0x1A8;
+        const int slot = !IsBadReadPtr(frame - 0x10, 1) ? frame[-0x10] : -1;
+        Log("coop: spawn slot %d in zone %p (%s) at (%.0f, %.0f, %.0f)\n", slot, zone,
+            empty ? "no markers" : "markers", result[3], result[7], result[11]);
     }
     if (!empty) {
         if (g_recorded_count < kMaxRecorded) {

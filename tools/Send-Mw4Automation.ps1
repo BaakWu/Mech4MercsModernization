@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory = $true)][string[]]$Command,
     [int]$TimeoutSeconds = 60,
     # Directory that receives PNG copies of 'shot' frames.
-    [string]$ShotDir = ''
+    [string]$ShotDir = '',
+    # The game process to drive (default: the newest one with a hook log).
+    [int]$ProcessId = 0
 )
 
 # Test-only: drive the running game through the hook's in-process automation
@@ -18,7 +20,7 @@ $installPath = [IO.Path]::GetFullPath($Install)
 # The game process whose hook log exists (the relaunched one), newest first.
 # The window handle is not used: from another Windows session (e.g. SSH) a
 # process's MainWindowHandle reads 0.
-$proc = Get-Process MW4Mercs -ErrorAction Stop |
+$proc = Get-Process MW4Mercs -ErrorAction Stop | Where-Object { -not $ProcessId -or $_.Id -eq $ProcessId } |
     Where-Object { Test-Path -LiteralPath (Join-Path $installPath "mw4hook-$($_.Id).log") } |
     Sort-Object StartTime -Descending | Select-Object -First 1
 if (-not $proc) { throw 'No MW4Mercs process with a hook log is running.' }
@@ -26,7 +28,7 @@ $log = Join-Path $installPath "mw4hook-$($proc.Id).log"
 if (-not (Test-Path -LiteralPath $log)) { throw "Hook log not found: $log" }
 
 $before = (Get-Content -LiteralPath $log | Select-String -SimpleMatch 'auto: batch done').Count
-$cmd = Join-Path $installPath 'mw4hook-cmd.txt'
+$cmd = Join-Path $installPath "mw4hook-cmd-$($proc.Id).txt"
 $tmp = "$cmd.tmp"
 Set-Content -LiteralPath $tmp -Value ($Command -join "`r`n") -Encoding ascii
 Move-Item -LiteralPath $tmp -Destination $cmd -Force

@@ -6,7 +6,8 @@
 // - cursor.cpp reads a virtual cursor from here instead of GetCursorPos,
 // - DirectInput mouse/keyboard GetDeviceState results get injected buttons
 //   and keys,
-// - commands are read from mw4hook-cmd.txt in the game directory.
+// - commands are read from mw4hook-cmd-<pid>.txt in the game directory (per
+//   process, so two instances of one install can be driven separately).
 //
 // Commands (one per line):
 //   move  <x> <y>       client coordinates (physical pixels)
@@ -238,7 +239,7 @@ void Execute(const std::string& line) {
     } else if (_stricmp(verb, "wait") == 0) {
         Sleep(static_cast<DWORD>(atoi(rest)));
     } else if (_stricmp(verb, "shot") == 0) {
-        std::wstring req = GameDirFile(L"mw4hook-shot.req");
+        std::wstring req = GameDirFile((L"mw4hook-shot-" + std::to_wstring(GetCurrentProcessId()) + L".req").c_str());
         HANDLE file = CreateFileW(req.c_str(), GENERIC_WRITE, 0, nullptr,
                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file != INVALID_HANDLE_VALUE) {
@@ -276,8 +277,9 @@ void KeepAppActive() {
 }
 
 DWORD WINAPI AutomationThread(LPVOID) {
-    const std::wstring cmd = GameDirFile(L"mw4hook-cmd.txt");
-    const std::wstring busy = GameDirFile(L"mw4hook-cmd.busy");
+    const std::wstring id = std::to_wstring(GetCurrentProcessId());
+    const std::wstring cmd = GameDirFile((L"mw4hook-cmd-" + id + L".txt").c_str());
+    const std::wstring busy = GameDirFile((L"mw4hook-cmd-" + id + L".busy").c_str());
     for (;;) {
         Sleep(50);
         if (g_active) {
