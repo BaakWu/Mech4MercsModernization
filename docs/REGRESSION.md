@@ -67,8 +67,9 @@ The hook writes the test traces only with `[debug] automation=1`
 |---|---|---|
 | INST-1 | install (#35) | install record, `imagehlp.dll` renamed to `imagehlp.dll.mw4patch-disabled`, `mw5=1 track_pointer=1 full_company=1 decay=0` |
 | DISP-1 | launch | `main window created`: client 1024x768, framed, centred in the primary monitor's work area; `-window` from the shortcut |
-| CAMO-1 | new pilot camouflage (#19) | Roster > New > Kell Hounds, Camouflage `1-Ops - Red`; the campaign's 'Mechs read skin `1`, never `7` (Pink); MechLab frame |
+| CAMO-1 | new pilot camouflage (#19) | Roster > New > Kell Hounds, Camouflage `1-Ops - Red`, Vanilla Campaign ticked; the campaign's 'Mechs read skin `1`, never `7` (Pink); MechLab frame |
 | LAB-3 | campaign MechLab filter (#28) | Class Light lists only class-0 rows (`mechlab:` trace) |
+| VAN-1 | vanilla campaign (#48) | the new pilot is created with Vanilla Campaign ticked; the campaign Free Market's Chassis and Weapons pages report the filter (`vanilla: free market page N items -> M`); MekTek's Dasher is removed from the 'Mechs (fresh Kell Hounds market: 7 -> 6) |
 | DISP-2 | resolution above 2048 (#38) | Options > Video `2560 x 1080` (row 23); mission mode `2560x1080x32`; the mission frame has content to its edges |
 | DISP-3 | Windowed (#1) | checkbox off -> borderless, saved `windowed=false`; Alt+Enter in the menus -> framed, saved `true`; Alt+Enter off and on in a mission (borderless frame as wide as the monitor) |
 | LAB-1 | Instant Action MechLab filter (#28) | each class lists only rows of that class; All lists them all |

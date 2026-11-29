@@ -226,6 +226,7 @@ $scenarios = [ordered]@{
     'DISP-1'  = 'Launches windowed: framed window, 1024x768 client, centered on the main monitor'
     'CAMO-1'  = "New pilot with a camouflage other than 7-Ops - Pink; campaign MechLab shows it (#19)"
     'LAB-3'   = 'Campaign MechLab: Class filter lists only the classes of the company (#28)'
+    'VAN-1'   = "Vanilla Campaign pilot: the campaign Free Market lists only original-game 'Mechs and weapons (#48)"
     'DISP-2'  = "Options > Video resolution $Resolution; missions render at that size and fill the window (#38)"
     'DISP-3'  = 'Windowed checkbox and Alt+Enter switch windowed <-> borderless both ways, menus and mission; saved (#1)'
     'LAB-1'   = 'Instant Action MechLab: each class lists only its band; All restores the full list (#28)'
@@ -721,8 +722,9 @@ function Disable-TestMode {
 $ui = @{
     MainInstantAction = 387, 243; MainOptions = 387, 303; MainRoster = 387, 333; MainCampaign = 387, 364
     RosterNew = 157, 360; RosterJoinKell = 428, 391; RosterStart = 678, 561
-    JoinCompany = 273, 310; JoinCamo = 330, 405; JoinCamoRed = 223, 439; JoinOk = 249, 432
-    CommandMechLab = 674, 388; CommandMainMenu = 683, 480
+    JoinCompany = 273, 310; JoinCamo = 330, 405; JoinCamoRed = 223, 439; JoinOk = 249, 432; JoinVanilla = 497, 405
+    CommandMechLab = 674, 388; CommandMainMenu = 683, 480; CommandFreeMarket = 674, 294
+    MarketChassis = 607, 87; MarketWeapons = 708, 87; MarketClose = 719, 567
     CampaignLabClass = 262, 137; CampaignLabClose = 712, 588
     OptGameTab = 107, 79; OptVideoTab = 252, 79; OptOk = 677, 559
     OptDecayOn = 105, 405; OptGyroOn = 105, 455
@@ -765,10 +767,13 @@ function Invoke-NewPilot {
     # Camouflage: the list opens at the top (None, 0-Ops - Blue, 1-Ops - Red,
     # ...) and does not take the Up key, so the Red row is clicked.
     Send-Game ((Click $ui.JoinCamo) + @('wait 800') + (Click $ui.JoinCamoRed) + @('wait 800')) | Out-Null
+    # Vanilla Campaign (#48): checked by VAN-1 in the campaign's Free Market.
+    Send-Game (Click $ui.JoinVanilla) | Out-Null
     $mark = Get-LogMark
     Send-Game (Click $ui.JoinOk) | Out-Null
     Wait-Log "camo: dialog camouflage \d+ '1-Ops - Red'" $mark 10 | Out-Null
     Wait-Log "controls: new pilot '$PilotName' created" $mark 10 | Out-Null
+    $script:vanillaPilot = Wait-Log "vanilla: new pilot '$PilotName': vanilla campaign" $mark 5 -NoThrow
     $mark = Get-LogMark
     Invoke-Ui 'Roster START' (Click $ui.RosterStart) 'script: load MainMenu\.script' 15 | Out-Null
     Wait-Log "controls: new pilot '$PilotName': MW5 layout applied and saved" 0 5 | Out-Null
@@ -805,6 +810,32 @@ function Invoke-CampaignMechLab {
     try { Invoke-Ui 'Class > All' ((Pick $ui.CampaignLabClass 0 8) + @('wait 1000')) '^mechlab: filter -1, ' 12 | Out-Null } catch { if ($_.Exception.Message -like 'GAME:*') { throw } }
     Invoke-Ui 'MechLab > Close' ((Click $ui.IaLabNeutral) + (Click $ui.CampaignLabClose)) 'script: load CommandCenter\.script' 30 | Out-Null
     Start-Sleep -Seconds 2
+    # The pilot was created with Vanilla Campaign ticked: each market page
+    # reports "items before -> after" from the filter (FreeMarket.script).
+    # A fresh Kell Hounds campaign offers MekTek's Dasher (7 -> 6 'Mechs)
+    # and one MekTek weapon (32 -> 31).
+    Test-Scenario 'VAN-1' {
+        Assert $script:vanillaPilot "the new pilot was not recorded as a vanilla-campaign pilot"
+        Invoke-Ui 'Command Center > Free Market' (Click $ui.CommandFreeMarket) 'script: load FreeMarket\.script' 30 | Out-Null
+        $pages = @{}
+        try {
+            Start-Sleep -Seconds 4
+            foreach ($tab in 'Chassis', 'Weapons') {
+                $line = Invoke-Ui "Free Market > $tab" ((Click $ui["Market$tab"]) + @('wait 1000')) '^vanilla: free market page \d+ items -> \d+' 12
+                $null = $line -match 'page (\d+) items -> (\d+)'
+                $pages[$tab] = @([int]$Matches[1], [int]$Matches[2])
+            }
+            $shot = Save-Shot 'free-market-weapons'
+        } finally {
+            # Back to the Command Center either way (the next steps start there).
+            Invoke-Ui 'Free Market > Close' (Click $ui.MarketClose) 'script: load CommandCenter\.script' 30 | Out-Null
+            Start-Sleep -Seconds 2
+        }
+        $c = $pages['Chassis']; $w = $pages['Weapons']
+        Assert ($c[1] -gt 0 -and $c[1] -lt $c[0]) "'Mechs $($c[0]) -> $($c[1]) (expected MekTek's Dasher removed)"
+        Assert ($w[1] -gt 0 -and $w[1] -le $w[0]) "weapons $($w[0]) -> $($w[1])"
+        "market 'Mechs $($c[0]) -> $($c[1]), weapons $($w[0]) -> $($w[1]); frame $([IO.Path]::GetFileName($shot))"
+    } | Out-Null
     Invoke-Ui 'Command Center > Main Menu' (Click $ui.CommandMainMenu) 'script: load MainMenu\.script' 30 | Out-Null
     Start-Sleep -Seconds 2
 }

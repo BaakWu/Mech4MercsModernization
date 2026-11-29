@@ -1301,6 +1301,71 @@ the Secondary Lance column accepts a commander, and in the mission the HUD's
 lance roster lists the secondary lancemate under the divider (Rufus, Shredder
 | Hannibal).
 
+### Vanilla campaign pilots (`[campaign] vanilla=1`; issue #48)
+
+Roster > New (Join Regiment) has a **Vanilla Campaign** checkbox right of the
+Camouflage list, off by default. A pilot created with it ticked gets a
+campaign whose **Free Market** sells only the 'Mechs and weapons of the
+original 2002 game. Instant Action has no market and is unchanged; pilots
+created without the box, and every pilot made before the patch, are stock.
+The box is not offered in Roster > Update: the choice is made once, at
+creation. `[campaign] vanilla=0` removes the box and the filter.
+
+What counts as original (spec in the issue): the 44 'Mechs of the retail
+game and its two 'Mech Paks, and Microsoft's 71 weapons. MekTek numbers them
+first in `mercsshellscripts\MechLabHeaders_MERCS.h`, so the market's item ids
+give the answer directly:
+
+| Item ids (market chits) | Kind | Vanilla |
+|---|---|---|
+| 0-16, 26-27 | lasers, PPC, ER PPC; Flamer, Clan Flamer | kept |
+| 17-25, 28-50 | MekTek energy and missile weapons (Light PPC, ATM, ...) | removed |
+| 51-78 | LRM 5 ... Artillery Beacon | kept |
+| 79-99, 125 | MekTek ballistic and battle armor weapons | removed |
+| 100-123 | AC/5 ... Long Tom | kept |
+| 131-149 | equipment (jump jets, AMS, heat sinks, ...): all original | kept |
+| 150 + 0-43 | 'Mechs `M_ArcticWolf` ... `M_Zeus` (with the 'Mech Paks) | kept |
+| 150 + 44-127 | MekTek 'Mechs, battle armor, infantry | removed |
+| 450 and up | personnel | kept |
+
+**Where.** `mechbay\FreeMarket.script` (in `props.mw4`) fills each list page
+with one `$$FM_CallbackHandler$$` call (`inventoryPageCallback`: market or
+player, 'Mechs by class, weapons by type, personnel) into `ids[]` and five
+parallel arrays, then builds the rows; a purchase takes the item id from the
+row (`MarketMultiColumnListbox.script`, `column[0]`). The archive member hook
+(`shellscript.cpp`, `InjectVanillaMarket`) inserts a block right after that
+call: for the **market** list (`id == MARKET_INVENTORY_LIST_ID`, not the
+player's inventory) it asks the hook whether the selected pilot is a vanilla
+pilot (`ShellGetOptionValue` 210) and, if so, compacts the arrays to the
+allowed ids and lowers `nOfItems`. Hidden items have no row, so they cannot
+be bought. The page then reports both counts (`ShellSetOptionValue` 211) for
+the log: `vanilla: free market page 7 items -> 6 (original-game only)`.
+
+**The checkbox.** `JoinRegimentModal.script` gets the stock `s_checkbox`
+(`checkbox_15x15_4state.tga`, which toggles itself and draws its label) at
+490,398. OK passes its state just before `ShellCreateNewPilot`
+(`ShellSetOptionValue` 209; state 2 = ticked); after the pilot is created
+the hook records it in `mw4hook-pilots.ini`, `[vanilla] <pilot>=1` (written
+as 0, i.e. removed, for a pilot created without it, so a deleted pilot's
+name does not pass its flag on). Selecting a pilot (`ShellSelectPilot`)
+loads its flag; a rename moves it. The Camouflage list (issue #19) had left
+99 bytes of room in that script, so its rewrite now also drops the spaces
+next to `=` and `,` and inside `( )` outside strings (`Compact(..., tight)`),
+which leaves 268 bytes after the checkbox.
+
+Not covered (owner, 2026-11-27): campaign salvage never contains MekTek's
+items, so the market is the only list filtered; 'Mechs and weapons a pilot
+already owns are kept; lancemates' 'Mechs are mission-supplied.
+
+Verified (2026-11-29, fresh extraction, `mw4patch.exe install`): a new Kell
+Hounds pilot with the box ticked logs `#209 2` and `vanilla: new pilot
+'vanilla': vanilla campaign`; its Free Market lists 6 'Mechs (Chimera, Flea,
+Hellspawn, Osiris, Raven, Wolfhound) and 31 weapons, where a pilot created
+without the box sees 7 'Mechs including MekTek's **Dasher** and 32 weapons.
+After quitting and restarting the game the vanilla pilot's market is still
+filtered, and Roster > Update shows no checkbox. Regression scenario VAN-1
+(`docs/REGRESSION.md`).
+
 ### Selected resolution
 
 The Resolution dropdown is filled by `ShellGetSupportedResolutions` from a
@@ -1497,6 +1562,7 @@ class_filter=1 ; MechLab Class droplist (All/Light/Medium/Heavy/Assault)
 default_camo=None ; a new pilot's camouflage (code char, or None; empty = Pink)
 [campaign]
 full_company=0 ; 7 lancemates in campaign missions that allow 1-6 (opt-in)
+vanilla=1      ; Roster > New: Vanilla Campaign box (original 'Mechs/weapons in the Free Market)
 [hud]
 sharp=1       ; sharper HUD images (2x below 960 px tall, 4x from there)
 names=1       ; roster 'Mech names redrawn from the MicroStyle font
