@@ -1850,8 +1850,9 @@ try {
         '| Id | Status | Scenario | Detail |',
         '|---|---|---|---|'
     ) + ($rows | ForEach-Object { "| $($_.Id) | $($_.Status) | $($_.Scenario) | $(($_.Detail -replace '\|', '/') -replace "`r?`n", ' ') |" })
-    # What each scenario reported in every session, when it ran in more than one.
-    $replayed = @($scenarios.Keys | Where-Object { $history.ContainsKey($_) -and @($history[$_] | ForEach-Object { ($_ -split ':')[0] } | Select-Object -Unique).Count -gt 1 })
+    # Every session's result for a scenario that ran in more than one session
+    # and did not pass in all of them (the flaky ones).
+    $replayed = @($scenarios.Keys | Where-Object { $history.ContainsKey($_) -and @($history[$_] | ForEach-Object { ($_ -split ':')[0] } | Select-Object -Unique).Count -gt 1 -and ($history[$_] -match '^session \d+: (FAIL|SKIP)') })
     if ($replayed) {
         $md += @('', '## Sessions', '', '| Id | Results per session |', '|---|---|') +
             ($replayed | ForEach-Object { "| $_ | $((($history[$_] -join ' / ') -replace '\|', '/') -replace "`r?`n", ' ') |" })
