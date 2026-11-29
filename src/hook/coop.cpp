@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
 namespace mw4hook {
 namespace {
 
@@ -1296,6 +1298,16 @@ LONG CALLBACK CoopExceptionLog(EXCEPTION_POINTERS* info) {
     }
     if (code < 0xC0000000 || code == 0xE06D7363) {
         return EXCEPTION_CONTINUE_SEARCH;  // only errors (access violation, ...)
+    }
+    // Only faults in the game or this DLL: IsBadReadPtr probes fault inside
+    // system DLLs and are handled there; they would use up the log budget.
+    HMODULE origin = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCWSTR>(info->ExceptionRecord->ExceptionAddress),
+                            &origin) ||
+        (origin != GetModuleHandleW(nullptr) && origin != reinterpret_cast<HMODULE>(&__ImageBase))) {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
     static volatile LONG logged = 0;
     if (InterlockedIncrement(&logged) <= 20) {
