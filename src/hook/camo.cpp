@@ -87,12 +87,16 @@ volatile LONG g_code = 0;     // the code to give the current pilot
 volatile LONG g_saved = 0;    // the current pilot's recorded choice ([camo]), 0 = none
 char g_current[64] = {};      // the selected pilot (ShellSelectPilot)
 volatile LONG g_update_initial = 0;  // code the Update dialog's list opened with
+volatile LONG g_vanilla_chosen = 0;  // the dialog's Vanilla Campaign box was ticked
+volatile LONG g_vanilla = 0;         // the selected pilot is a vanilla-campaign pilot
 void* g_trampoline[2] = {};
 
 // mw4hook-pilots.ini next to the game (removed by uninstall):
 //   [new_controls] <pilot>=1      layout still to apply (new pilot)
 //   [camo_pending] <pilot>=<code> camouflage to apply at its next new 'Mech
 //   [camo]         <pilot>=<code> the pilot's chosen camouflage (for Update)
+//   [vanilla]      <pilot>=1      vanilla campaign: original 'Mechs and
+//                                 weapons only in the free market (#48)
 // Codes are stored as numbers (several are ini punctuation: [ ] # ...).
 const wchar_t* RecordsPath() {
     static wchar_t path[MAX_PATH] = {};
@@ -212,6 +216,11 @@ void QueueNewPilot(const char* name) {
     const char chosen = static_cast<char>(InterlockedExchange(&g_chosen, 0));
     const char code = chosen ? chosen : GetConfig().default_camo;
     WriteRecord(L"new_controls", name, 1);
+    // Also clears a record left by a deleted pilot of the same name.
+    const bool vanilla = InterlockedExchange(&g_vanilla_chosen, 0) != 0;
+    WriteRecord(L"vanilla", name, vanilla ? 1 : 0);
+    Log("vanilla: new pilot '%s': %s\n", name,
+        vanilla ? "vanilla campaign (original 'Mechs and weapons)" : "standard campaign");
     if (code) {
         WriteRecord(L"camo_pending", name, static_cast<unsigned char>(code));
         WriteRecord(L"camo", name, static_cast<unsigned char>(code));
@@ -238,7 +247,7 @@ void RenamePilotRecords(const char* from, const char* to) {
     if (_stricmp(from, to) == 0) {
         return;
     }
-    for (const wchar_t* section : {L"new_controls", L"camo_pending", L"camo"}) {
+    for (const wchar_t* section : {L"new_controls", L"camo_pending", L"camo", L"vanilla"}) {
         const int value = ReadRecord(section, from);
         if (value) {
             WriteRecord(section, to, value);
@@ -261,8 +270,14 @@ bool TakeNewPilotControls(const char* name) {
 // The selected pilot: arm its pending camouflage, if any. Only this pilot's
 // 'Mechs are created until another pilot is selected.
 void SetCurrentPilot(const char* name) {
+    const bool changed = _stricmp(name, g_current) != 0;
     strncpy_s(g_current, name, _TRUNCATE);
     InterlockedExchange(&g_saved, name[0] ? ReadRecord(L"camo", name) : 0);
+    const LONG vanilla = name[0] ? ReadRecord(L"vanilla", name) : 0;
+    if (InterlockedExchange(&g_vanilla, vanilla) != vanilla || (changed && vanilla)) {
+        Log("vanilla: %s: %s\n", name[0] ? name : "(no pilot)",
+            vanilla ? "vanilla campaign (original 'Mechs and weapons)" : "standard campaign");
+    }
     const int code = name[0] ? ReadRecord(L"camo_pending", name) : 0;
     InterlockedExchange(&g_code, code);
     InterlockedExchange(&g_pending, code ? 1 : 0);
@@ -278,6 +293,16 @@ int CurrentPilotCamoIndex() {
     // What the Update dialog opened with: leaving it alone changes nothing.
     InterlockedExchange(&g_update_initial, static_cast<unsigned char>(CamoCode(index)));
     return index;
+}
+
+// Join Regiment's Vanilla Campaign box, passed just before the pilot is
+// created (QueueNewPilot records it).
+void ChoosePilotVanilla(bool vanilla) {
+    InterlockedExchange(&g_vanilla_chosen, vanilla ? 1 : 0);
+}
+
+bool CurrentPilotVanilla() {
+    return g_vanilla != 0;
 }
 
 bool InstallCamoHooks() {

@@ -643,6 +643,22 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
         }
         return result;
     }
+    if (cmd == kShellSetOptionValue && args && args[1] == kMwoVanillaTrace) {
+        // FreeMarket.script reports what the vanilla filter left of a market
+        // page (shellscript.cpp): items before, items after.
+        auto int_arg = [](int v) {
+            return v > 0x10000 && !IsBadReadPtr(reinterpret_cast<void*>(v), 4)
+                       ? *reinterpret_cast<const int*>(v)
+                       : v;
+        };
+        static int logged = 0;
+        if (logged < 200) {
+            ++logged;
+            Log("vanilla: free market page %d items -> %d (original-game only)\n",
+                int_arg(args[2]), int_arg(args[3]));
+        }
+        return 1;
+    }
     if (cmd == kShellSetOptionValue && args && (args[1] == 207 || args[1] == 208)) {
         // Test aid: the MechLab class filter's visible rows (shellscript.cpp,
         // only sent with [debug] automation=1). Not passed to the game.
@@ -679,6 +695,22 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
                 ChoosePilotCamo(*value);
             } else {
                 *value = update ? CurrentPilotCamoIndex() : CamoIndex(GetConfig().default_camo);
+            }
+            return 1;
+        }
+        if (option == kMwoNewPilotVanilla) {
+            // Join Regiment's Vanilla Campaign box (s_checkbox state, 2 = ticked).
+            if (cmd == kShellSetOptionValue) {
+                ChoosePilotVanilla(*value == 2);
+            } else {
+                *value = 0;
+            }
+            return 1;
+        }
+        if (option == kMwoPilotVanilla) {
+            // FreeMarket.script: filter the market for this pilot.
+            if (cmd == kShellGetOptionValue) {
+                *value = GetConfig().vanilla_campaign && CurrentPilotVanilla() ? 1 : 0;
             }
             return 1;
         }

@@ -78,6 +78,12 @@ a Camouflage list (default None). MekTek's template profile gave every new
 unit "7-Ops - Pink". Roster > Update changes a pilot's camouflage for the
 'Mechs it gets from then on (as does Options > Multiplayer > Skin).
 
+**Vanilla campaign** (issue #48): Join Regiment also has a **Vanilla
+Campaign** checkbox (off by default). A pilot created with it ticked plays a
+campaign whose Free Market sells only the 'Mechs and weapons of the original
+2002 game and its 'Mech Paks; MekTek's additions (Dasher, Light PPC, ATM, ...)
+are not offered. Instant Action and other pilots keep the full list.
+
 ### Optional: MechWarrior 5-style controls
 
 Ticked in the installer:
@@ -218,8 +224,8 @@ proxy. Together they:
 - relaunch a raw `MW4Mercs.exe` launch with `-window` before the game starts
 - fix the per-frame display rebuild (frame rate, audio), the unbound depth
   buffer (see-through terrain) and the frozen window on a second monitor
-- add the gameplay options, the mouse aim point, the camouflage choice and
-  background audio described above
+- add the gameplay options, the mouse aim point, the camouflage choice, the
+  vanilla campaign option and background audio described above
 - do not modify `MW4Mercs.exe` or any game file on disk
 
 Build, test and technical details are in `docs/HOOK.md`; open problems are in
