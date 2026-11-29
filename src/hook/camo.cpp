@@ -301,6 +301,8 @@ void ChoosePilotVanilla(bool vanilla) {
     InterlockedExchange(&g_vanilla_chosen, vanilla ? 1 : 0);
 }
 
+const char* CurrentPilotName() { return g_current; }
+
 bool CurrentPilotVanilla() {
     return g_vanilla != 0;
 }

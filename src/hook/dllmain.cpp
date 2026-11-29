@@ -114,6 +114,7 @@ DWORD WINAPI HookThread(LPVOID) {
     // Before GameOS loads dsound.dll and creates its buffers.
     if (config.hooks_enabled) {
         mw4hook::InstallSoundHooks();
+        mw4hook::StartCoopShare();
         HANDLE hud = CreateThread(nullptr, 0, HudThread, nullptr, 0, nullptr);
         if (hud) {
             CloseHandle(hud);

@@ -80,6 +80,7 @@ struct Config {
     bool debug_coop_trace = false;     // [debug] coop_trace: log mission starts (#16 recon)
     wchar_t debug_coop_mission[64] = {};  // [debug] coop_mission: network start loads this mission
     bool debug_coop_lance = false;     // [debug] coop_lance: add the campaign lance to a co-op mission
+    wchar_t debug_coop_share[8] = {};  // [debug] coop_share=host|join: share the host's save
     bool debug_coop_mech = false;      // [debug] coop_mech: the host plays its campaign 'Mech
     bool controls_mw5 = false;  // [controls] mw5: MW5-style driving (opt-in)
     bool throttle_decay = false;  // [controls] decay: initial Throttle Decay setting
@@ -166,6 +167,7 @@ bool GyroAimEnabled();
 bool InstallCampaignHooks();
 // Campaign co-op recon (coop.cpp, issue #16; debug only).
 bool InstallCoopHooks();
+void StartCoopShare();  // [debug] coop_share (coopshare.cpp)
 
 // Sharper HUD images (hudtex.cpp, issue #27): the archive member hook passes
 // each fetched entry; textures\hud\*.tga are replaced by a 4x copy.
@@ -202,6 +204,7 @@ void SetCurrentPilot(const char* name);          // ShellSelectPilot
 int CurrentPilotCamoIndex();
 // Vanilla campaign pilots (issue #48): [vanilla] in mw4hook-pilots.ini.
 void ChoosePilotVanilla(bool vanilla);           // the dialog's Vanilla Campaign box
+const char* CurrentPilotName();                  // ShellSelectPilot's pilot, "" before
 bool CurrentPilotVanilla();                      // the selected pilot has it
 constexpr int kCamoCount = 52;       // MekTek's MechLab camouflage list
 constexpr int kCamoNone = 51;        // "None" (code '_')

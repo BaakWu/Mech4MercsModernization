@@ -34,6 +34,7 @@ $sources = @(
     'sound.cpp',
     'campaign.cpp',
     'coop.cpp',
+    'coopshare.cpp',
     'hudtex.cpp',
     'hudlayout.cpp',
     'movies.cpp',
