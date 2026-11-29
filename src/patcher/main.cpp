@@ -31,7 +31,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"2.1.0";
+constexpr const wchar_t* kToolVersion = L"2.1.1";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -1077,7 +1077,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         SetIniValue(text, "campaign", "full_company", use_company ? "1" : "0");
         // Player tuning kept from an existing install.
         if (FileExists(existing)) {
-            for (const wchar_t* key : {L"sensitivity", L"marker", L"gyro", L"auto_center"}) {
+            for (const wchar_t* key : {L"sensitivity", L"marker", L"gyro", L"gyro_carry", L"auto_center"}) {
                 wchar_t value[64] = {};
                 GetPrivateProfileStringW(L"aim", key, L"", value, 64, existing.c_str());
                 if (value[0]) {

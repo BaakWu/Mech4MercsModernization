@@ -76,6 +76,7 @@ struct Config {
     float aim_sensitivity = 1.0f;    // [aim] sensitivity: multiplier on the game's slider
     bool aim_marker = true;          // [aim] marker: show where the torso is turning to
     bool aim_gyro = false;           // [aim] gyro: initial Gyro Aim setting (Options > Game)
+    bool aim_gyro_carry = true;      // [aim] gyro_carry: legs' turn carries the torso to the aim (#57)
     bool aim_auto_center = false;    // [aim] auto_center: keep auto-centering in aim mode (#31)
     bool full_company = false;  // [campaign] full_company: 7 lancemates where 1-6 (#21)
     bool hud_sharp = true;          // [hud] sharp: 4x HUD images (#27)
