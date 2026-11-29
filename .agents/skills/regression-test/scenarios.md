@@ -298,7 +298,7 @@ starting `auto:` are the automation's own and ignored).
 ## INST-2
 **Intent:** running the installer again updates in place and keeps the player's own choices (Throttle Decay, Gyro Aim on from OPT-1), with MW5 controls and the aim point still on.
 **Proof:** `mw4hook.ini` before/after: decay and gyro unchanged (both 1), `mw5=1`, `track_pointer=1`. `installer-update.log`.
-**Intent values:** all of those. "Throttle Decay was not on before the update" = OPT-1 failed earlier; fix that first.
+**Intent values:** all of those. If the last session stopped before OPT-1, the test sets `decay=1` / `gyro=1` in `mw4hook.ini` itself (the detail says so), so this check never depends on a menu step.
 
 ## INST-3
 **Intent:** uninstall restores the stock game exactly: `imagehlp.dll`

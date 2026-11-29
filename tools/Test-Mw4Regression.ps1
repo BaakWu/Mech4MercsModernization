@@ -58,7 +58,14 @@ param(
     [switch]$GameOnly,
     # Development: skip phases of the game session (Pilot = new pilot,
     # campaign MechLab; Lab = Instant Action MechLab filter).
-    [ValidateSet('Pilot', 'Lab')][string[]]$Skip = @()
+    [ValidateSet('Pilot', 'Lab')][string[]]$Skip = @(),
+    # Game sessions: when a session ends with failed or not-run scenarios
+    # (and no crash), the game is restarted from the state the install had
+    # before the first session and the session is played again. A scenario
+    # passes if it passed in any session (owner 2026-11-28: different menu
+    # checks failing in different runs is the test's automation, not the
+    # game). A crash in any session is a failure and is not retried.
+    [int]$SessionAttempts = 3
 )
 
 $ErrorActionPreference = 'Stop'
@@ -251,9 +258,28 @@ function Write-Step([string]$Text) {
     Add-Content -LiteralPath $transcript -Value $line
 }
 
+# Session attempt (see -SessionAttempts) and what each scenario reported in
+# the earlier attempts.
+$script:attempt = 1
+$script:sessionsPlayed = 0
+$history = @{}
+
 function Set-Result([string]$Id, [ValidateSet('PASS', 'FAIL', 'SKIP')][string]$Status, [string]$Detail = '') {
+    $tag = if ($script:attempt -gt 1) { " (session $script:attempt)" } else { '' }
+    Write-Step ("{0,-7} {1}  {2}{3}" -f $Id, $Status, $Detail, $tag)
+    $old = $results[$Id]
+    if (-not $history.ContainsKey($Id)) { $history[$Id] = [System.Collections.Generic.List[string]]::new() }
+    $history[$Id].Add("session $($script:attempt): $Status $Detail")
+    if ($old -and $old.Status -eq 'PASS' -and $Status -ne 'PASS' -and $Id -ne 'CRASH-1') {
+        return   # passed in an earlier session; that result stands
+    }
+    if ($old -and $old.Status -eq 'FAIL' -and $Id -eq 'CRASH-1') {
+        return   # a crash in any session is a failure
+    }
+    if ($old -and $old.Status -eq 'FAIL' -and $Status -eq 'PASS') {
+        $Detail = "$Detail [passed in session $($script:attempt); earlier: $($old.Detail)]"
+    }
     $results[$Id] = [pscustomobject]@{ Id = $Id; Status = $Status; Detail = $Detail }
-    Write-Step ("{0,-7} {1}  {2}" -f $Id, $Status, $Detail)
 }
 
 # Runs one check; an exception is a FAIL with its message. Returns $true on PASS.
@@ -281,14 +307,19 @@ function Assert($Condition, [string]$Message) {
 # ---------------------------------------------------------------------------
 # Game process, log and automation
 # ---------------------------------------------------------------------------
-$script:gamePid = 0
-$script:logPath = ''
-$script:crash = ''
-foreach ($v in 'company', 'missionB', 'missionBChecked', 'decay', 'gyroOn', 'gyroOff', 'gyroLines', 'carryLines', 'zeroOn', 'zeroOff',
-    'menuToggle', 'missionToggle', 'missionShot', 'missionRender', 'controlsShot', 'videoSaved', 'lanceShot',
-    'missionAResult', 'fullRows', 'driveNote') {
-    Set-Variable -Scope Script -Name $v -Value $null
+# What one game session measured (cleared before each session).
+function Clear-SessionData {
+    foreach ($v in 'company', 'missionB', 'missionBChecked', 'decay', 'gyroOn', 'gyroOff', 'gyroLines', 'carryLines', 'zeroOn', 'zeroOff',
+        'menuToggle', 'missionToggle', 'missionShot', 'missionRender', 'controlsShot', 'videoSaved', 'lanceShot',
+        'missionAResult', 'fullRows', 'driveNote') {
+        Set-Variable -Scope Script -Name $v -Value $null
+    }
+    $script:gamePid = 0
+    $script:logPath = ''
+    $script:crash = ''
+    $script:crashReported = $false
 }
+Clear-SessionData
 
 function Get-GameProcesses { @(Get-Process MW4Mercs -ErrorAction SilentlyContinue) }
 
@@ -880,7 +911,10 @@ function Invoke-LanceSetup([switch]$Fresh) {
     }
     # A click on the title first: the screen ignores its first click.
     Send-Game @('smove 400 12', 'wait 400', 'click', 'wait 600') | Out-Null
-    for ($pass = 1; $pass -le 2; $pass++) {
+    # Four rounds (was two): run 20261128-181524 still had three lancemates
+    # wrong after the second (the droplist read back unreadable names for a
+    # while, then took the same picks).
+    for ($pass = 1; $pass -le 4; $pass++) {
         foreach ($step in $steps) {
             for ($try = 1; -not (& $isSet $step) -and $try -le 3; $try++) {
                 $m = Get-LogMark
@@ -1192,6 +1226,14 @@ function Invoke-MissionBChecks {
     $mark = Get-LogMark
     Send-Game @('key 88 100', 'wait 2500') | Out-Null    # X: full stop
     $decay.Stop = @(Get-Throttle (Get-LogSince $mark))
+    if (-not $decay.Stop) {
+        # Retried: a 100 ms X press can be lost (runs 20261128-185609 THR-1,
+        # issue46-silent THR-2: no controls: line at all).
+        Write-Step '  X: no throttle line, pressing again'
+        $mark = Get-LogMark
+        Send-Game @('key 88 100', 'wait 2500') | Out-Null
+        $decay.Stop = @(Get-Throttle (Get-LogSince $mark))
+    }
     $script:decay = $decay
 }
 
@@ -1255,7 +1297,39 @@ try {
         if (-not $ok) { throw 'install failed; nothing else can run' }
     }
 
-    # 2. Game session.
+    # 2. Game session, played again (up to -SessionAttempts) while scenarios
+    # failed or did not run, from the state the install had before the first
+    # session: options.ini (display mode), mw4hook.ini (Throttle Decay, Gyro
+    # Aim) and the pilot saves (the new pilot).
+    $sessionStart = Join-Path $OutDir 'session-start'
+    New-Item -ItemType Directory -Force -Path $sessionStart | Out-Null
+    foreach ($f in 'options.ini', 'mw4hook.ini') {
+        Copy-Item -LiteralPath (Join-Path $install $f) -Destination $sessionStart -Force
+    }
+    $sessionPilots = Join-Path $install 'RESOURCE\Pilots'
+    if (Test-Path -LiteralPath $sessionPilots) { Copy-Item -LiteralPath $sessionPilots -Destination (Join-Path $sessionStart 'Pilots') -Recurse -Force }
+    $sessionIds = @($scenarios.Keys | Where-Object { $_ -notlike 'INST-*' })
+    $sessionSkip = $Skip
+    for ($script:attempt = 1; $script:attempt -le [math]::Max(1, $SessionAttempts); $script:attempt++) {
+    if ($script:attempt -gt 1) {
+        $open = @($sessionIds | Where-Object { -not $results.Contains($_) -or $results[$_].Status -eq 'FAIL' })
+        Write-Step "Session $($script:attempt) of $SessionAttempts`: $($open -join ', ') failed or did not run; playing the session again"
+        foreach ($f in 'options.ini', 'mw4hook.ini') {
+            Copy-Item -LiteralPath (Join-Path $sessionStart $f) -Destination (Join-Path $install $f) -Force
+        }
+        if (Test-Path -LiteralPath (Join-Path $sessionStart 'Pilots')) {
+            if (Test-Path -LiteralPath $sessionPilots) { Remove-Item -LiteralPath $sessionPilots -Recurse -Force }
+            Copy-Item -LiteralPath (Join-Path $sessionStart 'Pilots') -Destination $sessionPilots -Recurse -Force
+        }
+        # The Instant Action MechLab phase is last and stands alone: skip it
+        # once its scenarios have passed.
+        if (@('LAB-1', 'LAB-2' | Where-Object { $results.Contains($_) -and $results[$_].Status -eq 'PASS' }).Count -eq 2 -and 'Lab' -notin $sessionSkip) {
+            $sessionSkip = @($sessionSkip) + 'Lab'
+        }
+        Clear-SessionData
+    }
+    $Skip = $sessionSkip
+    $script:sessionsPlayed = $script:attempt
     Enable-TestMode
     try {
         Start-Game
@@ -1570,7 +1644,22 @@ try {
                         return [int]([regex]::Match($hit, ', (\d+) rows').Groups[1].Value)
                     }
                     Write-Step "  Type > $pickName : $(if ($changed) { "keys reached the Class list ($changed)" } else { 'no chassis loaded' }) (try $try of 5)"
-                    if ($changed) {
+                    if ($changed -and $try -ge 2) {
+                        # Run 20261128-192301: once the keys reached the
+                        # Class list, they did so on every later try (5/5) in
+                        # the same MechLab. Close and reopen it: a fresh
+                        # MechLab, then the class again.
+                        Write-Step "  Type > $pickName : reopening the MechLab"
+                        Invoke-Ui 'MechLab > Close' ((Click $ui.IaLabNeutral) + (Click $ui.IaLabClose)) '^shell: 1 ->' 30 | Out-Null
+                        Start-Sleep -Seconds 3
+                        Invoke-Ui 'Instant Action > MechLab' (Click $ui.IaMechLab) 'script: load MechBay\.script' 30 | Out-Null
+                        Start-Sleep -Seconds 8
+                        # A reopened MechLab may already show this class (All),
+                        # and picking it again reports nothing: not an error.
+                        try { Invoke-Ui 'Class (again)' ((Click $ui.IaLabNeutral) + (Pick $ui.IaLabClass $Class 8) + @('wait 1500')) "^shell: 49 ->\S+ #206 $Class$" 15 2 | Out-Null }
+                        catch { if ($_.Exception.Message -like 'GAME:*') { throw } }
+                        Start-Sleep -Seconds 8
+                    } elseif ($changed) {
                         Invoke-Ui 'Class (again)' ((Click $ui.IaLabNeutral) + (Pick $ui.IaLabClass $Class 8) + @('wait 1500')) "^shell: 49 ->\S+ #206 $Class$" 15 | Out-Null
                         Start-Sleep -Seconds 8
                     }
@@ -1617,6 +1706,7 @@ try {
         if ($_.Exception.Message -like 'GAME:*') {
             Save-Evidence 'crash'
             Set-Result 'CRASH-1' FAIL $_.Exception.Message.Substring(5).Trim()
+            $script:crashReported = $true
         } else {
             Write-Step "Game session stopped: $($_.Exception.Message)"
             Add-Content -LiteralPath $transcript -Value $_.ScriptStackTrace
@@ -1651,7 +1741,7 @@ try {
             Assert $loop "the main menu's loop was not shown from its HD copy (shown: $($shown -join ', '))"
             "shown: $($shown -join ', ')"
         } | Out-Null
-        if (-not $results.Contains('CRASH-1')) {
+        if (-not $script:crashReported) {
             Test-Scenario 'CRASH-1' {
                 Assert (-not $script:crash) $script:crash
                 # 'sound:' lines are the hook's own recovery from a lost DirectSound
@@ -1667,19 +1757,43 @@ try {
         Stop-Game
         Disable-TestMode
     }
+    # Done when every session scenario passed (or was skipped); a crash is
+    # the game's failure and is not played again.
+    $open = @($sessionIds | Where-Object { -not $results.Contains($_) -or $results[$_].Status -eq 'FAIL' })
+    if (-not $open) { break }
+    if ($results.Contains('CRASH-1') -and $results['CRASH-1'].Status -eq 'FAIL') {
+        Write-Step 'The game crashed: the session is not played again'
+        break
+    }
+    }
 
     if (-not $GameOnly) {
         # 3. Update in place, uninstall, manifest.
         Test-Scenario 'INST-2' {
             $ini = Join-Path $install 'mw4hook.ini'
+            # The player's choices the update must keep: Throttle Decay and
+            # Gyro Aim on (OPT-1 switches them on in the game). If the last
+            # session did not get that far, the test makes the choice itself,
+            # so this check does not depend on a menu step (it failed as
+            # "OPT-1 must pass first" whenever a session stopped early).
+            $setByTest = ''
+            foreach ($k in @(@('controls', 'decay'), @('aim', 'gyro'))) {
+                if ((Get-IniValue $ini $k[0] $k[1]) -ne '1') {
+                    $text = Get-Content -LiteralPath $ini -Raw
+                    $text = [regex]::Replace($text, "(?m)^$($k[1])=[^
+]*", "$($k[1])=1")
+                    Set-Content -LiteralPath $ini -Value $text -NoNewline
+                    $setByTest += " $($k[1])=1 set by the test;"
+                }
+            }
             $before = @{ decay = Get-IniValue $ini 'controls' 'decay'; gyro = Get-IniValue $ini 'aim' 'gyro' }
             Invoke-Installer install 'update'
             $after = @{ decay = Get-IniValue $ini 'controls' 'decay'; gyro = Get-IniValue $ini 'aim' 'gyro'; mw5 = Get-IniValue $ini 'controls' 'mw5'; tp = Get-IniValue $ini 'aim' 'track_pointer' }
-            Assert ($before.decay -eq '1') "Throttle Decay was not on before the update ($($before.decay)); OPT-1 must pass first"
+            Assert ($before.decay -eq '1' -and $before.gyro -eq '1') "could not set decay=1 / gyro=1 before the update ($($before.decay) / $($before.gyro))"
             Assert ($after.decay -eq $before.decay) "update changed decay $($before.decay) -> $($after.decay)"
             Assert ($after.gyro -eq $before.gyro) "update changed gyro $($before.gyro) -> $($after.gyro)"
             Assert ($after.mw5 -eq '1' -and $after.tp -eq '1') "update: mw5=$($after.mw5) track_pointer=$($after.tp)"
-            "updated in place; decay=$($after.decay) gyro=$($after.gyro) kept"
+            "updated in place; decay=$($after.decay) gyro=$($after.gyro) kept$(if ($setByTest) { ' (' + $setByTest.Trim(' ;') + ')' })"
         } | Out-Null
         Test-Scenario 'INST-3' {
             Invoke-Installer uninstall 'uninstall'
@@ -1730,11 +1844,19 @@ try {
         "- Installer SHA-256: ``$installerHash``",
         "- Start: $($started.ToString('yyyy-MM-dd HH:mm:ss')), duration $([math]::Round(((Get-Date) - $started).TotalMinutes, 1)) min",
         "- Source: $(if ($GameOnly) { 'existing install (-GameOnly)' } else { 'fresh MekTek.rar extraction' })",
+        "- Game sessions played: $script:sessionsPlayed of $SessionAttempts (a scenario passes if it passed in any session; a crash fails)",
         "- Result: **$nPass passed, $nFail failed, $nSkip skipped**",
         '',
         '| Id | Status | Scenario | Detail |',
         '|---|---|---|---|'
     ) + ($rows | ForEach-Object { "| $($_.Id) | $($_.Status) | $($_.Scenario) | $(($_.Detail -replace '\|', '/') -replace "`r?`n", ' ') |" })
+    # Every session's result for a scenario that ran in more than one session
+    # and did not pass in all of them (the flaky ones).
+    $replayed = @($scenarios.Keys | Where-Object { $history.ContainsKey($_) -and @($history[$_] | ForEach-Object { ($_ -split ':')[0] } | Select-Object -Unique).Count -gt 1 -and ($history[$_] -match '^session \d+: (FAIL|SKIP)') })
+    if ($replayed) {
+        $md += @('', '## Sessions', '', '| Id | Results per session |', '|---|---|') +
+            ($replayed | ForEach-Object { "| $_ | $((($history[$_] -join ' / ') -replace '\|', '/') -replace "`r?`n", ' ') |" })
+    }
     $md | Set-Content -LiteralPath (Join-Path $OutDir 'summary.md')
     $rows | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir 'results.json')
     Write-Host ''

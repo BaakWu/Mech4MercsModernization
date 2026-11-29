@@ -207,6 +207,13 @@ go back to step 5 for that one.
 Flaky check: if a scenario failed once and passes on the re-run with no
 change, say so to the user (scenario, both run folders). Do not hide it.
 
+The script already replays the game session itself (`-SessionAttempts`,
+default 3) and counts a scenario as passed if it passed in any session; a
+crash is never replayed. A scenario that passed only in a later session
+reads `[passed in session N; earlier: ...]`, and `summary.md` has a
+`## Sessions` table. Report those as flaky too. A scenario that failed in
+every session is a real failure: triage it with step 5.
+
 ## Step 7. Finish
 
 1. Check nothing is left running: `Get-Process MW4Mercs, WerFault -ErrorAction SilentlyContinue`.

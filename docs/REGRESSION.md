@@ -88,7 +88,7 @@ The hook writes the test traces only with `[debug] automation=1`
 | DISP-4 | 32-bit | every `gos_SetScreenMode` is 32-bit; no 16-bit depth buffer in the ddraw log |
 | MOV-1 | upscaled movies (#52) | installed by the installer (INST-1 checks all 21 against the record's hashes; INST-3 that `mw4patch-hd\` is gone after uninstall): `movie: hooks installed`; the ddraw log shows the first intro (`mektek_mekpak31_logo`, played as the 1-second placeholder of the intro skip) and the main menu's loop (`MP3Loop`) opened from their HD copies at the size they are drawn, and no HD movie error; **skipped** for an installer built with `-NoHdMovies` |
 | CRASH-1 | crashes (#44) | no dialog in the game process, no Windows Error Reporting window, no unexpected exit, no `00667FA4` / `DSERR_BUFFERLOST` / `SoundPause` / exception in the logs; any of these stops the session. The hook's own `sound:` lines are left out: a lost DirectSound buffer it recovered from (#46) is counted in the result, not failed |
-| INST-2 | update | installer again: `decay` and `gyro` keep the player's values, `mw5`/`track_pointer` stay 1 |
+| INST-2 | update | installer again: `decay` and `gyro` keep the player's values (both 1: from OPT-1, or set in `mw4hook.ini` by the test when the last session stopped before OPT-1), `mw5`/`track_pointer` stay 1 |
 | INST-3 | uninstall | `imagehlp.dll` back, no patch file or log left, full manifest matches |
 
 Mission A (decay and Gyro Aim off) holds the throttle, aim, Vulture,
@@ -106,6 +106,16 @@ multiplayer join (#12, manual).
   checkpoint (each menu step is retried 3 times first).
 - A crash stops the game session (`CRASH-1`), the hook logs are kept under
   `logs\crash-*`.
+- **Session replays** (`-SessionAttempts`, default 3). When a game session
+  ends with a scenario failed or not run, and the game did not crash, the
+  game is closed, `options.ini`, `mw4hook.ini` and the pilot saves are put
+  back as they were before the first session, and the session is played
+  again. A scenario passes if it passed in any session (owner 2026-11-28:
+  different menu checks failing in different runs is the test's automation,
+  not the game). A crash in any session fails `CRASH-1` and is not replayed.
+  Once `LAB-1` and `LAB-2` have passed, a replay skips the Instant Action
+  MechLab. `summary.md` says how many sessions were played and lists every
+  session's result for a replayed scenario (`## Sessions`).
 - The menu coordinates are in the `$ui` table at the top of the script
   (800x600 menu picture). The droplists are driven with the keyboard (open,
   Up to the top, Down n, Enter), so a row is picked by number; the row
