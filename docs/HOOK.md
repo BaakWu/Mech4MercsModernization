@@ -1072,6 +1072,18 @@ its direction in the world:
   legs (a torso that turns all the way round never reaches one). With Gyro
   Aim on, this also replaces the auto-centering compensation above.
 - Mouse aiming still twists at the mech's own rate.
+- **Turning toward the aim point** (issue #57, `[aim] gyro_carry=1`, the
+  default). When the legs turn the way the aim point lies from the torso
+  (aim point left of the torso, legs turning left), that part of the legs'
+  turn is not taken off: it carries the torso toward the aim point, so the
+  torso closes on it at legs + twist rate, the top speed it has with Gyro
+  Aim off. The carried amount is capped at the remaining gap
+  (`aim point − yaw`, wrapped for a full-turn torso), so the torso never
+  passes the aim point; once on it, the torso holds its world direction
+  again. The aim point itself still holds its world direction. Legs turning
+  away from the aim point are cancelled in full as before. Yaw only;
+  `gyro_carry=0` restores the full cancel. The `gyro:` trace logs `gap=` and
+  `carry=`.
 
 A first version used a counter-rotation *command* instead. That is capped at
 the mech's twist rate, so on a held turn (legs turning faster than the torso
@@ -1479,6 +1491,7 @@ track_pointer=0 ; mouse moves an aim point; the torso turns to it and stops
 sensitivity=1.0 ; aim point speed (x the game's mouse sensitivity slider)
 marker=1        ; small circle at the aim point (always shown in aim mode)
 gyro=0          ; Gyro Aim (Options > Game; written there)
+gyro_carry=1    ; with Gyro Aim: legs turning toward the aim point carry the torso (#57)
 [mechlab]
 class_filter=1 ; MechLab Class droplist (All/Light/Medium/Heavy/Assault)
 default_camo=None ; a new pilot's camouflage (code char, or None; empty = Pink)

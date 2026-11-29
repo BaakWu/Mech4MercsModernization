@@ -232,6 +232,7 @@ $scenarios = [ordered]@{
     'AIM-5'   = 'Gyro Aim off: the aim turns with the legs; on: it holds its world direction (#17)'
     'AIM-6'   = 'Gyro Aim on: turning with A/D does not shake the view (#33)'
     'AIM-7'   = "Vulture (360-degree torso): the aim point twists past 90 degrees (#37)"
+    'AIM-8'   = "Gyro Aim on: legs turning toward the aim point carry the torso to it, then it holds (#57)"
     'CTRL-1'  = 'Joystick / gamepad listed and usable (skipped if none is plugged in) (#40, #42)'
     'OPT-1'   = 'Options > Game: Throttle Decay and Gyro Aim switch on and are saved'
     'COMP-1'  = "Full company: drive $DriveSeconds s on the start heading, stop; the 7 lancemates finish within $MissionMinutes min (#21)"
@@ -283,7 +284,7 @@ function Assert($Condition, [string]$Message) {
 $script:gamePid = 0
 $script:logPath = ''
 $script:crash = ''
-foreach ($v in 'company', 'missionB', 'missionBChecked', 'decay', 'gyroOn', 'gyroOff', 'gyroLines', 'zeroOn', 'zeroOff',
+foreach ($v in 'company', 'missionB', 'missionBChecked', 'decay', 'gyroOn', 'gyroOff', 'gyroLines', 'carryLines', 'zeroOn', 'zeroOff',
     'menuToggle', 'missionToggle', 'missionShot', 'missionRender', 'controlsShot', 'videoSaved', 'lanceShot',
     'missionAResult', 'fullRows', 'driveNote') {
     Set-Variable -Scope Script -Name $v -Value $null
@@ -1155,6 +1156,13 @@ function Invoke-MissionBChecks {
     $script:gyroLines = @($lines | Where-Object { $_ -match '^gyro: .* drawn_world=([-+\d.]+)' })
     $script:zeroOn = @($script:gyroOn | Select-Object -Last 5)
 
+    # Gyro Aim on, aim point left of the torso, A held (issue #57): the legs'
+    # turn carries the torso to the aim point, then the torso holds.
+    Send-Game @('wait 1000') | Out-Null
+    $mark = Get-LogMark
+    Send-Game @('mouse -400 0 0', 'key 65 2500', 'wait 1500') | Out-Null
+    $script:carryLines = @(Get-LogSince $mark)
+
     # The mission at the Options > Video resolution (DISP-2).
     Send-Game @('wait 500') | Out-Null
     $script:missionShot = Save-Shot 'mission-b'
@@ -1381,6 +1389,38 @@ try {
             # the aim 0.032 rad, so it still fails.
             Assert ($spread -le 0.02)("the drawn aim moved {0:N4} rad while A was held" -f $spread)
             'drawn aim spread {0:N5} rad over {1} frames' -f $spread, $g.Count
+        } | Out-Null
+        Test-Scenario 'AIM-8' {
+            $pat = '^gyro: t=(?<t>[-\d.]+) .* drawn_world=(?<w>[-+\d.]+) .* gap=(?<gap>[-+\d.]+) carry=(?<c>[-+\d.]+)'
+            $g = @($script:carryLines | Where-Object { $_ -match $pat } | ForEach-Object {
+                    [pscustomobject]@{ T = [double]$Matches.t; World = [double]$Matches.w; Gap = [double]$Matches.gap; Carry = [double]$Matches.c } })
+            Assert ($g.Count -gt 5) 'no gyro traces with gap/carry while A was held (old hook?)'
+            $first = [array]::FindIndex([object[]]$g, [Predicate[object]] { param($x) $x.Carry -gt 0 })
+            Assert ($first -ge 0) ('the legs never carried the torso (first gap {0:N4})' -f $g[0].Gap)
+            $start = $g[$first]
+            $met = [array]::FindIndex([object[]]$g, $first, [Predicate[object]] { param($x) $x.Gap -lt 0.01 })
+            Assert ($met -gt $first) ('the torso did not reach the aim point (last gap {0:N4})' -f $g[-1].Gap)
+            $end = $g[$met]
+            $carried = ($g[$first..$met] | Measure-Object Carry -Sum).Sum
+            $minGap = ($g[$first..($g.Count - 1)] | Measure-Object Gap -Minimum).Minimum
+            # The torso's own twist rate, learned by the hook (aim trace rate=<yaw>,<pitch>).
+            $twist = @($script:carryLines | Where-Object { $_ -match '^aim: t=.* rate=([\d.]+),' } |
+                ForEach-Object { [double]([regex]::Match($_, ' rate=([\d.]+),').Groups[1].Value) }) | Select-Object -Last 1
+            Assert ($twist -gt 0) 'no learned twist rate in the aim traces'
+            $closing = ($start.Gap - $end.Gap) / [math]::Max(0.001, $end.T - $start.T)
+            # Owner 2026-11-28 (#57): carrying must beat twisting alone, which
+            # cannot close faster than the twist rate; never pass the aim point.
+            Assert ($carried -gt 0.02) ('the legs carried only {0:N4} rad' -f $carried)
+            Assert ($closing -gt 1.1 * $twist) ('closed at {0:N2} rad/s, twist rate {1:N2} (no faster than twisting alone)' -f $closing, $twist)
+            Assert ($minGap -gt -0.01) ('the torso passed the aim point by {0:N4} rad' -f (-$minGap))
+            $after = @($g | Where-Object { $_.T -gt $end.T + 0.1 })
+            $hold = 'A released before it met'
+            if ($after.Count -gt 3) {
+                $spread = (($after | ForEach-Object { [math]::Abs((Get-AngleDiff $_.World $after[0].World)) }) | Measure-Object -Maximum).Maximum
+                Assert ($spread -le 0.02) ('after meeting the aim point the torso moved {0:N4} rad in the world' -f $spread)
+                $hold = 'then held ({0:N4} rad over {1} frames)' -f $spread, $after.Count
+            }
+            'gap {0:N3} rad closed at {1:N2} rad/s (twist {2:N2}); legs carried {3:N3}; min gap {4:N4}; {5}' -f $start.Gap, $closing, $twist, $carried, $minGap, $hold
         } | Out-Null
         Test-Scenario 'AIM-5' {
             $on = $script:gyroOn | Where-Object { $_.Gyro -eq 1 }

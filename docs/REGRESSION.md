@@ -79,6 +79,7 @@ The hook writes the test traces only with `[debug] automation=1`
 | AIM-7 | Vulture (#37) | twist limit 2 pi (`full_turn`); 30000 counts left twist the torso more than 90 degrees |
 | AIM-5 | Gyro Aim (#17) | off: D turns the legs and the aim with them; on (mission B): A turns the legs, the world aim holds (< 0.02 rad or a quarter of the legs' turn) |
 | AIM-6 | no shake (#33) | Gyro on, A held: the drawn world aim (`gyro:` trace) moves <= 0.02 rad (the #33 shake was 0.032) |
+| AIM-8 | carry to the aim (#57) | Gyro on, 400 counts left then A held: the legs carry the torso (> 0.02 rad, `carry=`), the gap closes faster than 1.1x the twist rate, the torso never passes the aim point (gap > -0.01), then holds (<= 0.02 rad) |
 | AIM-4 | torso sound (#32) | settled yaw command exactly 0 (`cmd0=1`), Gyro off and on |
 | CTRL-1 | controllers (#40, #42) | a controller listed and opened (`dinput:` lines), Controls page frame; gamepad layout if it is a gamepad; **skipped** when none is plugged in. Stick input itself cannot be scripted |
 | OPT-1 | Options > Game | Throttle Decay and Gyro Aim on; `controls: throttle decay on`, `aim: gyro aim on`, saved in `mw4hook.ini` |

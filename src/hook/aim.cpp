@@ -457,16 +457,29 @@ void AimAfterDrive(char* self, double now) {
         }
         const float correction = legs_turn - g.predicted + predict;
         g.predicted = predict;
+        // Issue #57: when the legs turn the way the aim point lies from the
+        // torso, let that turn carry the torso toward it instead of taking it
+        // off, so the torso closes on the aim point at legs + twist rate (the
+        // top speed it has with Gyro Aim off). Capped at the remaining gap:
+        // the torso never passes the aim point, and once on it the torso is
+        // held in the world again. The aim point itself still holds its
+        // world direction (moved by the full correction below).
+        const float gap = limits.full_turn ? WrapAngle(g.yaw.target - yaw) : g.yaw.target - yaw;
+        float carry = 0.0f;
+        if (GetConfig().aim_gyro_carry && correction * gap > 0.0f) {
+            carry = gap > 0.0f ? std::fmin(correction, gap) : std::fmax(correction, gap);
+        }
+        const float take_off = correction - carry;
         if (GetConfig().debug_automation && (legs_turn != 0.0f || correction != 0.0f)) {
             // drawn_world: the torso's world direction in the frame just drawn.
             Log("gyro: t=%.4f dt=%.4f turn=%+.5f legs_cmd=%+.3f drawn_world=%+.5f correction=%+.5f "
-                "predict=%+.5f rate=%.3f\n",
+                "predict=%+.5f rate=%.3f gap=%+.5f carry=%+.5f\n",
                 now, dt, legs_turn, legs_cmd, WrapAngle(heading + yaw), correction, predict,
-                g.legs_rate);
+                g.legs_rate, gap, carry);
         }
-        if (correction != 0.0f) {
-            steer_yaw = limits.full_turn ? WrapAngle(yaw - correction)
-                                         : Clamp(yaw - correction, -twist_limit, twist_limit);
+        if (take_off != 0.0f) {
+            steer_yaw = limits.full_turn ? WrapAngle(yaw - take_off)
+                                         : Clamp(yaw - take_off, -twist_limit, twist_limit);
             At<float>(torso, kTorsoYaw) = steer_yaw;
             // Keep the twist-rate learning to the torso's own motion.
             g.yaw.last_angle += WrapAngle(steer_yaw - yaw);

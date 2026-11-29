@@ -196,6 +196,13 @@ AIM-5 is reported twice (mission A partial, then mission B): the second result i
 **Intent values:** > 5 frames; max deviation from the second frame <= 0.02 rad
 (runs: 0.00001; the #33 shake slid the aim 0.032 rad).
 
+## AIM-8
+**Intent:** with Gyro Aim on, legs turning the way the aim point lies carry the torso to it (legs + twist rate, issue #57); the torso never passes the aim point and holds once on it.
+**Proof:** `gyro: ... drawn_world=<rad> ... gap=<rad> carry=<rad>` per frame while A is held after 400 counts of mouse left; the learned twist rate from `aim: ... rate=<yaw>,<pitch>`.
+**Intent values:** carry sum > 0.02 rad; gap closing rate > 1.1 x twist rate (twisting alone cannot beat 1.0); min gap > -0.01; after meeting, drawn world aim within 0.02 rad.
+**Mechanics:** the 400-count flick, the 2.5 s A hold, the 1 s settle wait before.
+**Pitfalls:** a gap closed in a frame or two gives a noisy rate; lengthen the flick, not the threshold.
+
 ## AIM-7
 **Intent:** a 'Mech with a 360-degree torso (Vulture) can twist past 90 degrees with the aim point (issue #37).
 **Proof:** `aim:` `limit=<yaw>,<pitch> full_turn`; accumulated torso yaw while 30000 counts of mouse left are applied.
