@@ -978,6 +978,14 @@ function Invoke-MissionA {
         $mark = Get-LogMark
         Send-Game @('key 88 100', 'wait 800') | Out-Null
         $stop = @(Get-Throttle (Get-LogSince $mark)) | Select-Object -Last 1
+        if (-not $stop) {
+            # Retried: run 20261128-185609 lost the 100 ms X press (no
+            # controls: line at all; the same press worked a moment before).
+            Write-Step '  X: no throttle line, pressing again'
+            $mark = Get-LogMark
+            Send-Game @('key 88 100', 'wait 800') | Out-Null
+            $stop = @(Get-Throttle (Get-LogSince $mark)) | Select-Object -Last 1
+        }
         Assert ($stop -and [math]::Abs($stop.Value) -lt 0.01) 'X did not stop the throttle'
         # The 100 % preset (MW5 layout: Numpad 0) that mission B drives with.
         $mark = Get-LogMark
