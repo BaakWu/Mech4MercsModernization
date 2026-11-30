@@ -1,6 +1,7 @@
 // Campaign co-op (#16): the host's campaign save, shared with joiners.
 //
-// Development only: [debug] coop_share=host | join.
+// Development only: [debug] coop_share=host | join, or [debug] coop_ui=1
+// (the Co-op Campaign screen, coopui.cpp, starts hosting or joining).
 //
 // The host's campaign is its pilot's newest save (RESOURCE\Pilots\<pilot>\
 // Games\*.mw4): the Campaign button resumes the newest save, and MechLab's
@@ -12,7 +13,9 @@
 //
 // Transport, on the LAN:
 // - The host broadcasts a beacon every 2 s on UDP port kPort:
-//     "MW4COOP1 <tcp port> <size> <fnv1a> <pid> <pilot>"
+//     "MW4COOP2 <tcp port> <size> <fnv1a> <pid> <pilot>\t<save title>"
+//   Every co-op game listens and keeps the hosts it heard in the last 6 s
+//   (the Co-op Campaign screen's Join list).
 //   and serves the file on TCP port kPort: one connection gets
 //     "MW4COOPSAVE <size> <fnv1a> <pilot>\n" followed by the file.
 // - A joiner listens for beacons. For a save it has not stored yet it
@@ -55,11 +58,25 @@ constexpr DWORD kBeaconMs = 2000;
 constexpr size_t kMaxSave = 16 * 1024 * 1024;
 
 bool g_started = false;
-bool g_host = false;
+bool g_host_threads = false;      // the host's server and beacon threads run
+volatile bool g_hosting = false;  // beacon on, saves served (Host, or coop_share=host)
+volatile bool g_joining = false;  // take the chosen host's saves and notices
+volatile unsigned long g_join_pid = 0;  // the chosen host (0: any, coop_share=join)
+
+// Hosts heard on the LAN (under g_lock).
+struct HostEntry {
+    char pilot[64];
+    char title[96];
+    char ip[32];
+    unsigned long pid;
+    DWORD seen;
+};
+HostEntry g_hosts[8] = {};
 // The last end notice a joiner received (game thread takes it).
 volatile LONG g_end_pending = 0;  // 0 none, 1 lost, 2 won
 volatile LONG g_end_delay_ms = 0;
 volatile LONG g_end_tick = 0;
+CRITICAL_SECTION g_lock;
 // The mission the host last started (joiner).
 char g_start_mission[64] = {};
 
@@ -153,7 +170,6 @@ bool NewestSave(const char* pilot, std::wstring& path) {
 // ---------------------------------------------------------------------------
 // Host
 // ---------------------------------------------------------------------------
-CRITICAL_SECTION g_lock;
 std::vector<unsigned char> g_save;  // the save being offered (under g_lock)
 unsigned g_save_hash = 0;
 char g_save_pilot[64] = {};
@@ -225,8 +241,12 @@ DWORD WINAPI HostThread(LPVOID) {
     Log("coop share: host on TCP/UDP %u\n", kPort);
     std::wstring last_path;
     FILETIME last_time = {};
+    char title[96] = {};
     for (;;) {
         Sleep(kBeaconMs);
+        if (!g_hosting) {
+            continue;
+        }
         const char* pilot = CurrentPilotName();
         std::wstring path;
         if (!pilot[0] || !NewestSave(pilot, path)) {
@@ -254,12 +274,22 @@ DWORD WINAPI HostThread(LPVOID) {
                                 MAX_PATH, nullptr, nullptr);
             Log("coop share: offering %s's save \"%s\" (%u bytes, %08X)\n", pilot, name,
                 static_cast<unsigned>(g_save.size()), hash);
+            // The title shown in the Join list: the save's name without .mw4.
+            strncpy_s(title, name, _TRUNCATE);
+            if (char* dot = strrchr(title, '.')) {
+                *dot = '\0';
+            }
+            for (char* c = title; *c; ++c) {
+                if (*c == '\t' || *c == '\n') {
+                    *c = ' ';
+                }
+            }
         }
-        char msg[160];
+        char msg[256];
         EnterCriticalSection(&g_lock);
-        const int n = sprintf_s(msg, "MW4COOP1 %u %u %08X %lu %s", kPort,
+        const int n = sprintf_s(msg, "MW4COOP2 %u %u %08X %lu %s\t%s", kPort,
                                 static_cast<unsigned>(g_save.size()), g_save_hash,
-                                GetCurrentProcessId(), g_save_pilot);
+                                GetCurrentProcessId(), g_save_pilot, title);
         LeaveCriticalSection(&g_lock);
         sendto(beacon, msg, n, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
     }
@@ -396,7 +426,8 @@ DWORD WINAPI JoinThread(LPVOID) {
         char start[64] = {};
         if (sscanf_s(msg, "MW4COOPSTART %63s %lu", start, static_cast<unsigned>(sizeof(start)),
                      &pid) == 2) {
-            if (pid != GetCurrentProcessId() && strcmp(start, g_start_mission) != 0) {
+            if (g_joining && (!g_join_pid || pid == g_join_pid) && pid != GetCurrentProcessId() &&
+                strcmp(start, g_start_mission) != 0) {
                 EnterCriticalSection(&g_lock);
                 strcpy_s(g_start_mission, start);
                 LeaveCriticalSection(&g_lock);
@@ -405,7 +436,7 @@ DWORD WINAPI JoinThread(LPVOID) {
             continue;
         }
         if (sscanf_s(msg, "MW4COOPEND %d %u %lu", &won, &delay_ms, &pid) == 3) {
-            if (pid != GetCurrentProcessId() &&
+            if (g_joining && (!g_join_pid || pid == g_join_pid) && pid != GetCurrentProcessId() &&
                 (!g_end_pending || GetTickCount() - static_cast<DWORD>(g_end_tick) > 5000)) {
                 g_end_delay_ms = static_cast<LONG>(delay_ms);
                 g_end_tick = static_cast<LONG>(GetTickCount());
@@ -416,9 +447,40 @@ DWORD WINAPI JoinThread(LPVOID) {
             continue;
         }
         char host_pilot[64] = {};
-        if (sscanf_s(msg, "MW4COOP1 %u %u %X %lu %63[^\n]", &port, &size, &hash, &pid,
-                     host_pilot, static_cast<unsigned>(sizeof(host_pilot))) != 5 ||
-            pid == GetCurrentProcessId() || size == 0) {
+        char host_title[96] = {};
+        const int fields = sscanf_s(msg, "MW4COOP2 %u %u %X %lu %63[^\t]\t%95[^\n]", &port, &size,
+                                    &hash, &pid, host_pilot,
+                                    static_cast<unsigned>(sizeof(host_pilot)), host_title,
+                                    static_cast<unsigned>(sizeof(host_title)));
+        if (fields < 5 || pid == GetCurrentProcessId() || size == 0) {
+            continue;
+        }
+        {
+            char ip[32];
+            inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+            EnterCriticalSection(&g_lock);
+            int slot = -1;
+            for (int i = 0; i < 8 && slot < 0; ++i) {
+                if (g_hosts[i].pid == pid && strcmp(g_hosts[i].ip, ip) == 0) {
+                    slot = i;
+                }
+            }
+            for (int i = 0; i < 8 && slot < 0; ++i) {
+                if (!g_hosts[i].pid || GetTickCount() - g_hosts[i].seen > 6000) {
+                    slot = i;
+                }
+            }
+            if (slot >= 0) {
+                HostEntry& e = g_hosts[slot];
+                e.pid = pid;
+                e.seen = GetTickCount();
+                strcpy_s(e.ip, ip);
+                strcpy_s(e.pilot, host_pilot);
+                strcpy_s(e.title, host_title);
+            }
+            LeaveCriticalSection(&g_lock);
+        }
+        if (!g_joining || (g_join_pid && pid != g_join_pid)) {
             continue;
         }
         if (!announced) {
@@ -459,7 +521,7 @@ DWORD WINAPI JoinThread(LPVOID) {
 }  // namespace
 
 void CoopShareAnnounceEnd(bool won, float delay) {
-    if (!g_started || !g_host) {
+    if (!g_started || !g_hosting) {
         return;
     }
     const unsigned ms = delay > 0 && delay < 3600 ? static_cast<unsigned>(delay * 1000) : 0;
@@ -470,7 +532,7 @@ void CoopShareAnnounceEnd(bool won, float delay) {
 }
 
 void CoopShareAnnounceStart(const char* mission) {
-    if (!g_started || !g_host || !mission || !mission[0]) {
+    if (!g_started || !g_hosting || !mission || !mission[0]) {
         return;
     }
     char msg[128];
@@ -480,7 +542,7 @@ void CoopShareAnnounceStart(const char* mission) {
 }
 
 bool CoopShareStartMission(char* out, size_t cch) {
-    if (!g_started || g_host) {
+    if (!g_started || !g_joining) {
         return false;
     }
     EnterCriticalSection(&g_lock);
@@ -499,11 +561,74 @@ bool CoopShareTakeEnd(bool* won, unsigned* delay_ms) {
     return true;
 }
 
+void CoopShareHost() {
+    if (!g_started) {
+        return;
+    }
+    g_joining = false;
+    g_join_pid = 0;
+    g_hosting = true;
+    if (!g_host_threads) {
+        g_host_threads = true;
+        if (HANDLE t = CreateThread(nullptr, 0, HostThread, nullptr, 0, nullptr)) {
+            CloseHandle(t);
+        }
+    }
+    Log("coop share: hosting\n");
+}
+
+bool CoopShareJoin(unsigned long pid) {
+    if (!g_started || !pid) {
+        return false;
+    }
+    g_hosting = false;
+    g_join_pid = pid;
+    g_joining = true;
+    Log("coop share: joining host pid %lu\n", pid);
+    return true;
+}
+
+void CoopShareLeave() {
+    g_hosting = false;
+    g_joining = false;
+    g_join_pid = 0;
+    Log("coop share: left\n");
+}
+
+int CoopShareRole() {
+    return g_hosting ? 1 : g_joining ? 2 : 0;
+}
+
+unsigned long CoopShareJoinedPid() {
+    return g_join_pid;
+}
+
+int CoopShareListHosts(CoopHostView* out, int max) {
+    if (!g_started) {
+        return 0;
+    }
+    int n = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < 8 && n < max; ++i) {
+        const HostEntry& e = g_hosts[i];
+        if (!e.pid || GetTickCount() - e.seen > 6000) {
+            continue;
+        }
+        CoopHostView& v = out[n++];
+        v.pid = e.pid;
+        strcpy_s(v.pilot, e.pilot);
+        strcpy_s(v.title, e.title);
+        strcpy_s(v.ip, e.ip);
+    }
+    LeaveCriticalSection(&g_lock);
+    return n;
+}
+
 void StartCoopShare() {
     const wchar_t* role = GetConfig().debug_coop_share;
     const bool host = _wcsicmp(role, L"host") == 0;
     const bool join = _wcsicmp(role, L"join") == 0;
-    if (!host && !join) {
+    if (!host && !join && !GetConfig().debug_coop_ui) {
         return;
     }
     WSADATA wsa;
@@ -513,9 +638,13 @@ void StartCoopShare() {
     }
     InitializeCriticalSection(&g_lock);
     g_started = true;
-    g_host = host;
-    if (HANDLE t = CreateThread(nullptr, 0, host ? HostThread : JoinThread, nullptr, 0, nullptr)) {
+    if (HANDLE t = CreateThread(nullptr, 0, JoinThread, nullptr, 0, nullptr)) {
         CloseHandle(t);
+    }
+    if (host) {
+        CoopShareHost();
+    } else if (join) {
+        g_joining = true;  // any host
     }
 }
 

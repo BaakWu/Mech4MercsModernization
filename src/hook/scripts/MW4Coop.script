@@ -1,0 +1,253 @@
+// MechWarrior 4 Mercenaries Modernization Patch: Co-op Campaign screen (issue #16).
+//
+// Installed as Content\MercsShellScripts\MW4Coop.script. The hook runs it in
+// the shell's unused MODEM_SCREEN slot (Shell.script's Modem.script, which the
+// game does not have) and adds "Co-op Campaign" to the Main Menu; both only
+// with [debug] coop_ui=1. The data comes from the hook (coopui.cpp) through
+// Shell_CallbackHandler commands 900..904.
+
+#include "Content\\MercsShellScripts\\stddefs.h"
+#include "Content\\MercsShellScripts\\ScriptStrings.h"
+#include "Content\\MercsShellScripts\\ShellFunctionHeaders.hpp"
+#include "Content\\MercsShellScripts\\buttons.script"
+#include "Content\\MercsShellScripts\\common_shell.script"
+
+#define COOP_GETINFO	900
+#define COOP_GETHOSTS	901
+#define COOP_HOST	902
+#define COOP_JOIN	903
+#define COOP_LEAVE	904
+#define COOP_ROWS	6
+#define ROW_TOP		170
+#define ROW_STEP	42
+
+main
+{
+	GUI_CREATE
+	{
+		setresource("ScriptStrings_MERCS.dll")
+		object screen = o_CoopScreen
+		initialize(screen)
+		focus(screen)
+	}
+}
+
+o_CoopScreen
+{
+	GUI_CREATE
+	{
+		location = 0, 0, 100
+		region = 0, 0 to 800, 600
+		framerate = 10
+
+		font3d headfont = FPATH localize$(IDS_MICROSTYLE14BOLDEXT)
+		font3d textfont = FPATH localize$(IDS_MICROSTYLE10BOLDEXT)
+		font3d smallfont = FPATH localize$(IDS_MICROSTYLE8BOLDEXT)
+		sound btnSound = APATH "sfx_button5.wav"
+
+		object o_frame = frame
+		o_frame.type = 0
+		o_frame.location = 0, 0, 200	// in front of this screen's backdrop (higher z is in front)
+		o_frame.screen_name = "Co-op Campaign"
+		initialize(o_frame)
+
+		// Strings the hook writes into: each gets its own buffer, built at
+		// run time, and the hook keeps it within this length.
+		string pad = "                                                            "
+		string info[3]
+		string hostName[COOP_ROWS]
+		string hostDetail[COOP_ROWS]
+		int i
+		for i = 0; i < 3; i++
+		{
+			info[i] = pad pad
+		}
+		for i = 0; i < COOP_ROWS; i++
+		{
+			hostName[i] = pad " "
+			hostDetail[i] = pad pad
+		}
+		int role = 0
+		int hostCount = 0
+		int selected = -1
+		int tick = 0
+
+		object rowButton[COOP_ROWS]
+		for i = 0; i < COOP_ROWS; i++
+		{
+			rowButton[i] = s_invisiblebutton
+			rowButton[i].location = 420, ROW_TOP + (i * ROW_STEP), 120
+			rowButton[i].width = 340
+			rowButton[i].height = ROW_STEP - 4
+			rowButton[i].id = 100 + i
+			initialize(rowButton[i])
+		}
+
+		object hostButton = s_multistatepane
+		hostButton.file = WPATH "button_reg_138x23_3state.tga"
+		hostButton.total_states = 3
+		hostButton.text = "Host"
+		hostButton.location = 146, 450, 120
+		initialize(hostButton)
+
+		object joinButton = s_multistatepane
+		joinButton.file = WPATH "button_reg_138x23_3state.tga"
+		joinButton.total_states = 3
+		joinButton.text = "Join"
+		joinButton.location = 521, 450, 120
+		initialize(joinButton)
+
+		object leaveButton = s_multistatepane
+		leaveButton.file = WPATH "button_reg_138x23_3state.tga"
+		leaveButton.total_states = 3
+		leaveButton.text = "Leave"
+		leaveButton.location = 331, 525, 120
+		initialize(leaveButton)
+
+		object backButton = s_multistatepane
+		backButton.file = WPATH "button_reg_138x23_3state.tga"
+		backButton.total_states = 3
+		backButton.text = "Main Menu"
+		backButton.location = 620, 525, 120
+		initialize(backButton)
+
+		callback($$Shell_CallbackHandler$$, COOP_GETINFO, info[], role, hostCount)
+		callback($$Shell_CallbackHandler$$, COOP_GETHOSTS, hostName[], hostDetail[], hostCount)
+	}
+
+	GUI_EXECUTE
+	{
+		tick++
+		if (tick >= 10)
+		{
+			tick = 0
+			callback($$Shell_CallbackHandler$$, COOP_GETINFO, info[], role, hostCount)
+			callback($$Shell_CallbackHandler$$, COOP_GETHOSTS, hostName[], hostDetail[], hostCount)
+			if (selected >= hostCount)
+			{
+				selected = -1
+			}
+		}
+	}
+
+	GUI_DRAW
+	{
+		setpencolor(0, 0, 0, 255)
+		drawrect 0, 0 to 800, 600
+
+		// Panels: a dark fill with a 1-pixel green border (drawrect fills)
+		setpencolor(40, 160, 70, 255)
+		drawrect 39, 69 to 391, 491
+		drawrect 409, 69 to 761, 491
+		setpencolor(8, 30, 14, 255)
+		drawrect 40, 70 to 390, 490
+		drawrect 410, 70 to 760, 490
+
+		// Host panel
+		print3d_attributes = headfont, 0xffff7200, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 55, 82 to 380, 110
+		print3d_position = 55, 82
+		print3d "HOST"
+
+		print3d_attributes = smallfont, 0xff8cc63f, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 55, 130 to 380, 150
+		print3d_position = 55, 130
+		print3d "PILOT"
+		print3d_margins = 55, 190 to 380, 210
+		print3d_position = 55, 190
+		print3d "CAMPAIGN"
+
+		print3d_attributes = textfont, 0xffffffff, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 55, 148 to 380, 170
+		print3d_position = 55, 148
+		print3d info[0]
+		print3d_margins = 55, 208 to 380, 250
+		print3d_position = 55, 208
+		print3d info[1]
+
+		print3d_attributes = smallfont, 0xffc4c4c4, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 55, 280 to 380, 420
+		print3d_position = 55, 280
+		print3d "Host your campaign: friends on your network join as lancemates. Your save stays the campaign; their MechLab changes come to you."
+
+		// Join panel
+		print3d_attributes = headfont, 0xffff7200, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 425, 82 to 750, 110
+		print3d_position = 425, 82
+		print3d "JOIN (LAN)"
+
+		int r
+		if (hostCount == 0)
+		{
+			print3d_attributes = smallfont, 0xffc4c4c4, 1, 1, 1, 0, 0, just_left
+			print3d_margins = 425, ROW_TOP to 750, ROW_TOP + 40
+			print3d_position = 425, ROW_TOP
+			print3d "Looking for co-op games on your network..."
+		}
+		for r = 0; r < hostCount; r++
+		{
+			if (r == selected)
+			{
+				setpencolor(30, 110, 50, 255)
+				drawrect 420, ROW_TOP + (r * ROW_STEP) - 2 to 760, ROW_TOP + (r * ROW_STEP) + ROW_STEP - 6
+			}
+			print3d_attributes = textfont, 0xffffffff, 1, 1, 1, 0, 0, just_left
+			print3d_margins = 425, ROW_TOP + (r * ROW_STEP) to 750, ROW_TOP + (r * ROW_STEP) + 18
+			print3d_position = 425, ROW_TOP + (r * ROW_STEP)
+			print3d hostName[r]
+			print3d_attributes = smallfont, 0xffc4c4c4, 1, 1, 1, 0, 0, just_left
+			print3d_margins = 425, ROW_TOP + (r * ROW_STEP) + 18 to 750, ROW_TOP + (r * ROW_STEP) + 34
+			print3d_position = 425, ROW_TOP + (r * ROW_STEP) + 18
+			print3d hostDetail[r]
+		}
+
+		// Status
+		print3d_attributes = textfont, 0xffd8a424, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 45, 498 to 760, 518
+		print3d_position = 45, 498
+		print3d info[2]
+	}
+
+	GUI_MAILBOX
+	{
+		int k
+		for k = 0; k < COOP_ROWS; k++
+		{
+			if (sender == rowButton[k])
+			{
+				if (k < hostCount)
+				{
+					selected = k
+				}
+			}
+		}
+		if (sender == hostButton)
+		{
+			play btnSound, 1
+			callback($$Shell_CallbackHandler$$, COOP_HOST)
+			tick = 10
+		}
+		if (sender == joinButton)
+		{
+			play btnSound, 1
+			if (selected >= 0)
+			{
+				callback($$Shell_CallbackHandler$$, COOP_JOIN, selected)
+			}
+			tick = 10
+		}
+		if (sender == leaveButton)
+		{
+			play btnSound, 1
+			callback($$Shell_CallbackHandler$$, COOP_LEAVE)
+			tick = 10
+		}
+		if (sender == backButton)
+		{
+			play btnSound, 1
+			unfocus
+			@SHELL@currentScreen = @SHELL@lastScreen[@SHELL@lastScreenDepth]
+			@SHELL@lastScreenDepth--
+		}
+	}
+}

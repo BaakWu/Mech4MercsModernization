@@ -35,6 +35,7 @@ $sources = @(
     'campaign.cpp',
     'coop.cpp',
     'coopshare.cpp',
+    'coopui.cpp',
     'hudtex.cpp',
     'hudlayout.cpp',
     'movies.cpp',

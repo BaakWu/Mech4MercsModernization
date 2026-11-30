@@ -589,6 +589,10 @@ int __stdcall Hook_ShellCallback(DWORD a1, DWORD a2, int* args) {
 
 int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
     const int cmd = args ? args[0] : -1;
+    // The Co-op Campaign screen's own commands (coopui.cpp, issue #16).
+    if (cmd >= 900 && cmd <= 949 && GetConfig().debug_coop_ui) {
+        return CoopShellCommand(args);
+    }
     // Joystick list (issue #40 follow-up): the script adds a "None" item at
     // index = device count. Remember the count, show None when selected, and
     // stop passing input when None is picked.

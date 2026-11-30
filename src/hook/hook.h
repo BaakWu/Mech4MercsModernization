@@ -82,6 +82,7 @@ struct Config {
     bool debug_coop_lance = false;     // [debug] coop_lance: add the campaign lance to a co-op mission
     wchar_t debug_coop_share[8] = {};  // [debug] coop_share=host|join: share the host's save
     bool debug_coop_mech = false;      // [debug] coop_mech: the host plays its campaign 'Mech
+    bool debug_coop_ui = false;        // [debug] coop_ui: the Co-op Campaign menu (#16)
     int debug_coop_win = 0;            // [debug] coop_win=<s>: test aid, the host wins after s seconds
     bool controls_mw5 = false;  // [controls] mw5: MW5-style driving (opt-in)
     bool throttle_decay = false;  // [controls] decay: initial Throttle Decay setting
@@ -173,6 +174,19 @@ void CoopShareAnnounceEnd(bool won, float delay);  // host: a co-op mission ende
 bool CoopShareTakeEnd(bool* won, unsigned* delay_ms);  // joiner: the host's mission ended
 void CoopShareAnnounceStart(const char* mission);  // host: a co-op mission starts
 bool CoopShareStartMission(char* out, size_t cch);  // joiner: the host's mission
+struct CoopHostView {  // a co-op host heard on the LAN
+    unsigned long pid;
+    char pilot[64];
+    char title[96];
+    char ip[32];
+};
+void CoopShareHost();                     // start hosting (beacon, save, notices)
+bool CoopShareJoin(unsigned long pid);    // follow this host
+void CoopShareLeave();                    // stop hosting / joining
+int CoopShareRole();                      // 0 none, 1 hosting, 2 joined
+unsigned long CoopShareJoinedPid();
+int CoopShareListHosts(CoopHostView* out, int max);
+int CoopShellCommand(int* args);  // the Co-op Campaign screen's callbacks (coopui.cpp)
 
 // Sharper HUD images (hudtex.cpp, issue #27): the archive member hook passes
 // each fetched entry; textures\hud\*.tga are replaced by a 4x copy.

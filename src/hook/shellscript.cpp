@@ -36,6 +36,7 @@ constexpr char kMainMenuTarget[] = "mercsshellscripts\\MainMenu.script";
 constexpr char kListBoxSuffix[] = "\\cm_listboxes.script";
 constexpr char kChassisSuffix[] = "\\chassis.script";
 constexpr char kMarketTarget[] = "mercsshellscripts\\mechbay\\FreeMarket.script";
+constexpr char kShellTarget[] = "mercsshellscripts\\Shell.script";
 constexpr char kMarker[] = "MW4HOOK_WINDOWED";
 
 // Entry layout (3.1c, matches the retail oracle's FUN_00413480/00413830).
@@ -508,9 +509,83 @@ std::string InstalledVersion() {
 // two s_Text labels in the menus' own MicroStyle fonts (font 55 =
 // microstyle8bold, the smallest), over the straight part of the plate, in front of the frame
 // (depth 100; the plate is mt_unk_button at 10,475; higher depth is in front).
+int ReplaceAll(std::string* text, const std::string& from, const std::string& to);
+
+// Replaces the whole line holding `anchor` with `line` (no line end).
+bool ReplaceLine(std::string* text, const char* anchor, const std::string& line) {
+    size_t at = text->find(anchor);
+    if (at == std::string::npos) {
+        return false;
+    }
+    size_t bol = text->rfind('\n', at);
+    bol = bol == std::string::npos ? 0 : bol + 1;
+    size_t eol = text->find('\n', at);
+    if (eol == std::string::npos) {
+        eol = text->size();
+    } else if (eol > bol && (*text)[eol - 1] == '\r') {
+        --eol;
+    }
+    text->replace(bol, eol - bol, line);
+    return true;
+}
+
+// Campaign co-op (#16, [debug] coop_ui=1): "Co-op Campaign" between Campaign
+// and Credits (mbutton[7], placed sixth; Credits moves down one and the
+// spacing tightens from 30 to 27 so the list keeps its height). It opens the
+// shell's unused MODEM_SCREEN, which runs MW4Coop.script (InjectCoopScreen).
+bool AddCoopMenuItem(std::string* text) {
+    return ReplaceAll(text, "num_of_buttons = 7", "num_of_buttons = 8") == 1 &&
+           InsertAfterLine(text, "mbutton[6].text", "mbutton[7].text = \"Co-op Campaign\"\r\n") &&
+           ReplaceLine(text, "int mi_offset", "int mi_offset = 27") &&
+           ReplaceLine(text, "mbutton[6].location",
+                       "mbutton[7].location = button_center - (getprint3dwidth(mbutton[7].text) / "
+                       "2), menuitems_center + (mi_offset*6), 50\r\n"
+                       "mbutton[6].location = button_center - (getprint3dwidth(mbutton[6].text) / "
+                       "2), menuitems_center + (mi_offset*7), 50") &&
+           InsertBeforeLine(text, "if (sender == mbutton[6])", 0,
+                            "if (sender == mbutton[7])\r\n"
+                            "{\r\n"
+                            "play mbtnTriggeredSound,1\r\n"
+                            "unfocus\r\n"
+                            "@SHELL@lastScreenDepth++\r\n"
+                            "@SHELL@lastScreen[@SHELL@lastScreenDepth] = MAINMENU\r\n"
+                            "@SHELL@currentScreen = MODEM_SCREEN\r\n"
+                            "}\r\n");
+}
+
+// The shell's MODEM_SCREEN block runs Modem.script, which this game does not
+// have; with coop_ui it runs the Co-op Campaign screen instead.
+void InjectCoopScreen(char* data, size_t size) {
+    std::string text(data, size);
+    if (text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0) {
+        return;
+    }
+    if (ReplaceAll(&text, "Modem.script", "MW4Coop.script") != 2) {
+        Log("script: Shell.script Modem block not as expected; no co-op screen\n");
+        return;
+    }
+    WriteBack(data, size, text, "Shell.script", "Co-op Campaign screen");
+}
+
 void InjectMainMenuBadge(char* data, size_t size) {
     std::string text(data, size);
     if (text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0) {
+        return;
+    }
+    bool coop = false;
+    if (GetConfig().debug_coop_ui) {
+        std::string with = text;
+        coop = AddCoopMenuItem(&with);
+        if (coop) {
+            text.swap(with);
+        } else {
+            Log("script: MainMenu.script anchors for Co-op Campaign not found\n");
+        }
+    }
+    if (!GetConfig().menu_badge) {
+        if (coop) {
+            WriteBack(data, size, text, "MainMenu.script", "Co-op Campaign");
+        }
         return;
     }
     const std::string version = InstalledVersion();
@@ -541,7 +616,8 @@ void InjectMainMenuBadge(char* data, size_t size) {
         Log("script: MainMenu.script anchor not found; badge not added\n");
         return;
     }
-    WriteBack(data, size, text, "MainMenu.script", "Modernization badge");
+    WriteBack(data, size, text, "MainMenu.script",
+              coop ? "Modernization badge and Co-op Campaign" : "Modernization badge");
 }
 
 // ---------------------------------------------------------------------------
@@ -930,13 +1006,17 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             len == sizeof(kControlsTarget) - 1 && _stricmp(name, kControlsTarget) == 0;
         const bool game = len == sizeof(kGameTarget) - 1 && _stricmp(name, kGameTarget) == 0;
         const bool join = len == sizeof(kJoinTarget) - 1 && _stricmp(name, kJoinTarget) == 0;
-        const bool menu = GetConfig().menu_badge && len == sizeof(kMainMenuTarget) - 1 &&
+        const bool menu = (GetConfig().menu_badge || GetConfig().debug_coop_ui) &&
+                          len == sizeof(kMainMenuTarget) - 1 &&
                           _stricmp(name, kMainMenuTarget) == 0;
+        const bool shell = GetConfig().debug_coop_ui && len == sizeof(kShellTarget) - 1 &&
+                           _stricmp(name, kShellTarget) == 0;
         const bool list = GetConfig().mechlab_filter && EndsWithI(name, len, kListBoxSuffix);
         const bool chassis = GetConfig().mechlab_filter && EndsWithI(name, len, kChassisSuffix);
         const bool market = GetConfig().vanilla_campaign && len == sizeof(kMarketTarget) - 1 &&
                             _stricmp(name, kMarketTarget) == 0;
-        if (!video && !controls && !game && !join && !menu && !list && !chassis && !market) {
+        if (!video && !controls && !game && !join && !menu && !list && !chassis && !market &&
+            !shell) {
             return;
         }
         const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
@@ -961,6 +1041,8 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             InjectListFilter(data, size);
         } else if (market) {
             InjectVanillaMarket(data, size);
+        } else if (shell) {
+            InjectCoopScreen(data, size);
         } else {
             InjectClassChoice(data, size);
         }
