@@ -82,6 +82,7 @@ struct Config {
     bool debug_coop_lance = false;     // [debug] coop_lance: add the campaign lance to a co-op mission
     wchar_t debug_coop_share[8] = {};  // [debug] coop_share=host|join: share the host's save
     bool debug_coop_mech = false;      // [debug] coop_mech: the host plays its campaign 'Mech
+    int debug_coop_win = 0;            // [debug] coop_win=<s>: test aid, the host wins after s seconds
     bool controls_mw5 = false;  // [controls] mw5: MW5-style driving (opt-in)
     bool throttle_decay = false;  // [controls] decay: initial Throttle Decay setting
     bool aim_track_pointer = false;  // [aim] track_pointer: mouse moves an aim point (opt-in)
@@ -168,6 +169,8 @@ bool InstallCampaignHooks();
 // Campaign co-op recon (coop.cpp, issue #16; debug only).
 bool InstallCoopHooks();
 void StartCoopShare();  // [debug] coop_share (coopshare.cpp)
+void CoopShareAnnounceEnd(bool won, float delay);  // host: a co-op mission ended
+bool CoopShareTakeEnd(bool* won, unsigned* delay_ms);  // joiner: the host's mission ended
 
 // Sharper HUD images (hudtex.cpp, issue #27): the archive member hook passes
 // each fetched entry; textures\hud\*.tga are replaced by a 4x copy.

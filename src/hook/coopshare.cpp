@@ -23,6 +23,15 @@
 //
 // The joiner's own changes are not sent back yet: a newer host save replaces
 // the joiner's copy.
+//
+// The same UDP port carries the end of a co-op mission. The host leaves the
+// network session when its mission ends (it stops like a single-player game
+// and opens the campaign's debriefing), which a joiner would see as a lost
+// connection ("The connection to the server has been lost"). When the host's
+// mission gets its result, it broadcasts
+//     "MW4COOPEND <won 0/1> <end delay ms> <pid>"
+// (three times); the joiner ends its own mission a little before the host's
+// end delay runs out, leaves the session itself and returns to the menus.
 #include "hook.h"
 
 #include <winsock2.h>
@@ -42,6 +51,13 @@ namespace {
 constexpr unsigned short kPort = 28779;
 constexpr DWORD kBeaconMs = 2000;
 constexpr size_t kMaxSave = 16 * 1024 * 1024;
+
+bool g_started = false;
+bool g_host = false;
+// The last end notice a joiner received (game thread takes it).
+volatile LONG g_end_pending = 0;  // 0 none, 1 lost, 2 won
+volatile LONG g_end_delay_ms = 0;
+volatile LONG g_end_tick = 0;
 
 unsigned Fnv1a(const std::vector<unsigned char>& data) {
     unsigned h = 2166136261u;
@@ -354,6 +370,19 @@ DWORD WINAPI JoinThread(LPVOID) {
         msg[n] = '\0';
         unsigned port = 0, size = 0, hash = 0;
         unsigned long pid = 0;
+        int won = 0;
+        unsigned delay_ms = 0;
+        if (sscanf_s(msg, "MW4COOPEND %d %u %lu", &won, &delay_ms, &pid) == 3) {
+            if (pid != GetCurrentProcessId() &&
+                (!g_end_pending || GetTickCount() - static_cast<DWORD>(g_end_tick) > 5000)) {
+                g_end_delay_ms = static_cast<LONG>(delay_ms);
+                g_end_tick = static_cast<LONG>(GetTickCount());
+                InterlockedExchange(&g_end_pending, won ? 2 : 1);
+                Log("coop share: host ended the mission (%s, %u ms)\n", won ? "won" : "lost",
+                    delay_ms);
+            }
+            continue;
+        }
         char host_pilot[64] = {};
         if (sscanf_s(msg, "MW4COOP1 %u %u %X %lu %63[^\n]", &port, &size, &hash, &pid,
                      host_pilot, static_cast<unsigned>(sizeof(host_pilot))) != 5 ||
@@ -397,6 +426,40 @@ DWORD WINAPI JoinThread(LPVOID) {
 
 }  // namespace
 
+void CoopShareAnnounceEnd(bool won, float delay) {
+    if (!g_started || !g_host) {
+        return;
+    }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        return;
+    }
+    BOOL yes = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&yes), sizeof(yes));
+    sockaddr_in to = {};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(kPort);
+    to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    const unsigned ms = delay > 0 && delay < 3600 ? static_cast<unsigned>(delay * 1000) : 0;
+    char msg[64];
+    const int n = sprintf_s(msg, "MW4COOPEND %d %u %lu", won ? 1 : 0, ms, GetCurrentProcessId());
+    for (int i = 0; i < 3; ++i) {
+        sendto(s, msg, n, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    }
+    closesocket(s);
+    Log("coop share: mission end sent to joiners (%s, %u ms)\n", won ? "won" : "lost", ms);
+}
+
+bool CoopShareTakeEnd(bool* won, unsigned* delay_ms) {
+    const LONG pending = InterlockedExchange(&g_end_pending, 0);
+    if (!pending || GetTickCount() - static_cast<DWORD>(g_end_tick) > 10000) {
+        return false;  // none, or a stale one (the mission it was for is over)
+    }
+    *won = pending == 2;
+    *delay_ms = static_cast<unsigned>(g_end_delay_ms);
+    return true;
+}
+
 void StartCoopShare() {
     const wchar_t* role = GetConfig().debug_coop_share;
     const bool host = _wcsicmp(role, L"host") == 0;
@@ -410,6 +473,8 @@ void StartCoopShare() {
         return;
     }
     InitializeCriticalSection(&g_lock);
+    g_started = true;
+    g_host = host;
     if (HANDLE t = CreateThread(nullptr, 0, host ? HostThread : JoinThread, nullptr, 0, nullptr)) {
         CloseHandle(t);
     }

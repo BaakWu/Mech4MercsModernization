@@ -983,7 +983,7 @@ void InstallKeepCampaign() {
 void* g_rules_continue = nullptr;
 void* g_rules_skip = nullptr;
 
-void __cdecl CoopRoundStart(unsigned char* game, unsigned char* mission) {
+void __cdecl CoopRoundStart(unsigned char* game, unsigned char* mission /* game+0x50 */) {
     static unsigned char* s_mission = nullptr;
     static DWORD s_seen = 0;
     static bool s_started = false;
@@ -1024,8 +1024,86 @@ void __cdecl CoopRoundStart(unsigned char* game, unsigned char* mission) {
     Log("coop: round started; mission+0x60 now %d\n", *reinterpret_cast<int*>(mission + 0x60));
 }
 
+// [debug] coop_win=<s> (test aid): the host ends the co-op mission as won
+// s seconds after it starts, as the script's EndMission(1, 3) would: the
+// script ops (0x005724F5) call mission->SetEndDelay(delay) and then
+// mission->SetResult(result == 1). The update's ebx is the mission (this);
+// esi is the game's network settings (game+0x50).
+//
+// A joiner leaves when the host's co-op mission ends (the host's end notice,
+// coopshare.cpp). A client's mission never runs its end delay (the countdown
+// at 0x0060B033 is the host's only), and its mission start does not go
+// through SetMissionPath, so this runs for every networked mission. It
+// requests the stop the host uses (app vtable slot 11, RequestStop(1):
+// stop like a single-player game) 2 s before the host's end delay runs out
+// (at least 0.5 s after the notice), so the joiner leaves the session first
+// and returns to the main menu instead of getting "connection lost".
+void __cdecl CoopMissionTick(unsigned char* game, unsigned char* mission) {
+    if (!game || !mission) {
+        return;
+    }
+    if (!game[0x16]) {
+        static DWORD s_leave_at = 0;
+        static unsigned char* s_joined = nullptr;
+        if (mission != s_joined) {
+            s_joined = mission;  // a new mission: no leave pending from the last one
+            s_leave_at = 0;
+        }
+        bool won = false;
+        unsigned ms = 0;
+        if (CoopShareTakeEnd(&won, &ms)) {
+            const DWORD wait = ms > 2500 ? ms - 2000 : 500;
+            s_leave_at = GetTickCount() + wait;
+            if (!s_leave_at) {
+                s_leave_at = 1;
+            }
+            Log("coop: the host's mission ended (%s): leaving in %.1f s\n", won ? "won" : "lost",
+                wait / 1000.0);
+        }
+        if (s_leave_at && static_cast<int>(GetTickCount() - s_leave_at) >= 0) {
+            s_leave_at = 0;
+            Log("coop: joiner leaves the co-op mission: RequestStop(1)\n");
+            using RequestStop_t = void(__thiscall*)(void* app, int arg);
+            void** vt = *reinterpret_cast<void***>(game);
+            reinterpret_cast<RequestStop_t>(vt[11])(game, 1);
+        }
+        return;
+    }
+    static unsigned char* s_mission = nullptr;
+    static DWORD s_start = 0;
+    static bool s_done = false;
+    const int seconds = GetConfig().debug_coop_win;
+    if (seconds <= 0 || !g_own_script) {
+        return;  // forced win off, or not a co-op mission
+    }
+    if (mission != s_mission) {
+        s_mission = mission;
+        s_start = GetTickCount();
+        s_done = false;
+        Log("coop: forced win (debug) in %d s\n", seconds);
+    }
+    if (s_done || GetTickCount() - s_start < static_cast<DWORD>(seconds) * 1000) {
+        return;
+    }
+    s_done = true;
+    Log("coop: forced win (debug): EndMission(won, 3 s)\n");
+    using SetEndDelay_t = void(__thiscall*)(void* mission, float seconds);
+    using SetResult_t = void(__thiscall*)(void* mission, bool won);
+    // Through the hooks when they are installed (they log).
+    SetEndDelay_t delay = reinterpret_cast<SetEndDelay_t>(0x0060F370);
+    SetResult_t result = reinterpret_cast<SetResult_t>(0x0060EBD0);
+    delay(mission, 3.0f);
+    result(mission, true);
+}
+
 __declspec(naked) void StubNetworkRules() {
     __asm {
+        pushad
+        push ebx
+        push edi
+        call CoopMissionTick
+        add esp, 8
+        popad
         cmp byte ptr [g_own_script], 0
         jne own
         cmp byte ptr [edi+17h], 1
@@ -1086,7 +1164,10 @@ using SetResult_t = void(__thiscall*)(void* mission, bool won);
 SetEndDelay_t g_set_end_delay = nullptr;
 SetResult_t g_set_result = nullptr;
 
+float g_last_end_delay = 0;  // the latest SetEndDelay (the script's EndMission delay)
+
 void __fastcall Hook_SetEndDelay(void* mission, void*, float seconds) {
+    g_last_end_delay = seconds;
     Log("coop: mission end delay %.1f s from %p\n", seconds, _ReturnAddress());
     g_set_end_delay(mission, seconds);
 }
@@ -1124,6 +1205,11 @@ void __fastcall Hook_SetResult(void* mission, void*, bool won) {
     Log("coop: mission result %s from %p (campaign %p)\n", won ? "won" : "lost",
         _ReturnAddress(), Campaign());
     g_set_result(mission, won);
+    // A co-op host tells its joiners (they end their missions and leave the
+    // session before the host does).
+    if (g_own_script && Campaign()) {
+        CoopShareAnnounceEnd(won, g_last_end_delay);
+    }
 }
 
 // MWApplication::EnterStoppingGameState (vtable slot 20) and
@@ -1183,8 +1269,10 @@ void __fastcall Hook_RequestStop(void* app, void*, int arg) {
         // menus then open GetStartScreen's pick (0x00502900): with the shell's
         // mode (shell+0x24; 0 campaign, 2 Instant Action, 3 network) set to
         // campaign, that is the post-mission screen.
+        // Without a campaign the shell mode stays and GetStartScreen picks
+        // MAINMENU (a joiner leaves through CoopMissionTick instead).
         unsigned char* shell = *reinterpret_cast<unsigned char**>(0x0103D850);
-        if (shell) {
+        if (shell && Campaign()) {
             Log("coop: co-op mission end: stop (not recycle), shell mode %d -> 0\n",
                 *reinterpret_cast<int*>(shell + 0x24));
             *reinterpret_cast<int*>(shell + 0x24) = 0;
@@ -1664,6 +1752,11 @@ void InstallEndTrace() {
         }
         Log("coop: free trace %s\n", g_free ? "ok" : "skipped");
     }
+}
+
+// The mission end (SetEndDelay, SetResult) and the application state hooks:
+// the co-op stop (Hook_RequestStop) and the host's end notice depend on them.
+void InstallEndHooks() {
     InstallStateTrace();
     // push esi; mov esi,ecx; mov al,[esi+21E8h]; test al,al; jne; lea ecx,[esi+21BCh]
     unsigned char* delay = FindUnique("mission_end_delay",
@@ -1726,6 +1819,9 @@ bool InstallCoopHooks() {
         g_set_path ? "ok" : "FAILED", site ? "found" : "missing", g_mission);
     if (config.debug_coop_trace) {
         InstallEndTrace();
+    }
+    if (config.debug_coop_trace || g_mission[0]) {
+        InstallEndHooks();
     }
     if (g_mission[0]) {
         InstallScriptChoice();

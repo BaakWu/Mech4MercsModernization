@@ -61,6 +61,7 @@ void LoadConfig() {
     GetPrivateProfileStringW(L"debug", L"coop_mission", L"", g_config.debug_coop_mission, 64, path);
     g_config.debug_coop_lance = GetPrivateProfileIntW(L"debug", L"coop_lance", 0, path) != 0;
     g_config.debug_coop_mech = GetPrivateProfileIntW(L"debug", L"coop_mech", 0, path) != 0;
+    g_config.debug_coop_win = GetPrivateProfileIntW(L"debug", L"coop_win", 0, path);
     GetPrivateProfileStringW(L"debug", L"coop_share", L"", g_config.debug_coop_share, 8, path);
     g_config.controls_mw5 = GetPrivateProfileIntW(L"controls", L"mw5", 0, path) != 0;
     g_config.throttle_decay = GetPrivateProfileIntW(L"controls", L"decay", 0, path) != 0;
