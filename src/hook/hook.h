@@ -186,6 +186,23 @@ void CoopShareLeave();                    // stop hosting / joining
 int CoopShareRole();                      // 0 none, 1 hosting, 2 joined
 unsigned long CoopShareJoinedPid();
 int CoopShareListHosts(CoopHostView* out, int max);
+struct CoopPlayerView {  // a player in the co-op lobby (the host first)
+    char pilot[64];
+    bool ready;
+    bool host;
+};
+struct CoopLobbyState {
+    int role;            // 0 none, 1 hosting, 2 joined
+    bool connected;      // joiner: the session is up
+    bool host_campaign;  // the host went on into its campaign
+    bool save_stored;    // joiner: the host's current save is stored
+    char host[64];       // the host's pilot
+    char title[96];      // host: its save's title
+    char lost[128];      // why the last session ended
+};
+int CoopShareLobby(CoopPlayerView* out, int max, CoopLobbyState* state);
+void CoopShareSetReady(bool ready);       // joiner
+void CoopShareEnterCampaign();            // host: joiners follow into the campaign
 int CoopShellCommand(int* args);  // the Co-op Campaign screen's callbacks (coopui.cpp)
 
 // Sharper HUD images (hudtex.cpp, issue #27): the archive member hook passes

@@ -1,9 +1,12 @@
 // Campaign co-op (#16): the Co-op Campaign screen's callbacks.
 //
 // Development only: [debug] coop_ui=1 adds "Co-op Campaign" to the Main Menu
-// (shellscript.cpp). The screen is Content\MercsShellScripts\MW4Coop.script,
-// run in the shell's unused MODEM_SCREEN slot. It talks to the hook through
-// Shell_CallbackHandler commands the game does not use (900..):
+// (shellscript.cpp). Two screens, new script files in
+// Content\MercsShellScripts, run in the shell's unused screen slots:
+//   MW4Coop.script       MODEM_SCREEN   host or join
+//   MW4CoopLobby.script  DIRECT_SCREEN  the players, Ready, Enter Campaign
+// They talk to the hook through Shell_CallbackHandler commands the game does
+// not use (900..):
 //
 //   900 CoopGetInfo(string info[3], int role, int hosts)
 //       info[0] own pilot, info[1] own campaign (newest save), info[2] status
@@ -12,6 +15,13 @@
 //   902 CoopHost()
 //   903 CoopJoin(int row)       a row of the last CoopGetHosts list
 //   904 CoopLeave()
+//   905 CoopGetLobby(string name[8], string detail[8], int count, int role,
+//                    int go, string info[2])
+//       role 0 none (session ended), 1 host, 2 joiner; go 1: a joiner
+//       follows the host into the campaign (the host went on and the host's
+//       save is stored); info[0] the campaign, info[1] the status
+//   906 CoopSetReady(int ready)   joiner
+//   907 CoopEnterCampaign()       host: joiners follow
 //
 // Strings are written into the script's own buffers, never past the length
 // the script gave them (the script fills them with spaces first).
@@ -28,6 +38,10 @@ constexpr int kCoopGetHosts = 901;
 constexpr int kCoopHost = 902;
 constexpr int kCoopJoin = 903;
 constexpr int kCoopLeave = 904;
+constexpr int kCoopGetLobby = 905;
+constexpr int kCoopSetReady = 906;
+constexpr int kCoopEnterCampaign = 907;
+constexpr int kLobbyRows = 8;
 constexpr int kRows = 6;
 
 CoopHostView g_rows[kRows] = {};  // the list the screen shows
@@ -178,6 +192,76 @@ int CoopShellCommand(int* args) {
         }
         case kCoopLeave:
             CoopShareLeave();
+            return 1;
+        case kCoopGetLobby: {
+            CoopPlayerView players[kLobbyRows];
+            CoopLobbyState st = {};
+            const int n = CoopShareLobby(players, kLobbyRows, &st);
+            for (int i = 0; i < kLobbyRows; ++i) {
+                char name[96] = "";
+                char detail[96] = "";
+                if (i < n) {
+                    sprintf_s(name, "%s%s", players[i].pilot, players[i].host ? "  (host)" : "");
+                    if (players[i].host) {
+                        strcpy_s(detail, "Lance Commander");
+                    } else {
+                        sprintf_s(detail, "Lancemate %d - %s", i,
+                                  players[i].ready ? "READY" : "not ready");
+                    }
+                }
+                PutString(args[1], i, name);
+                PutString(args[2], i, detail);
+            }
+            char title[160];
+            char status[160];
+            if (st.role == 1) {
+                char campaign[96];
+                CampaignTitle(campaign, sizeof(campaign));
+                sprintf_s(title, "%s's campaign: %s", st.host, campaign[0] ? campaign : "-");
+                int waiting = 0;
+                for (int i = 1; i < n; ++i) {
+                    waiting += players[i].ready ? 0 : 1;
+                }
+                if (n <= 1) {
+                    strcpy_s(status, "Waiting for players to join...");
+                } else if (waiting) {
+                    sprintf_s(status, "%d player%s not ready yet", waiting, waiting == 1 ? "" : "s");
+                } else {
+                    strcpy_s(status, "Everyone is ready");
+                }
+            } else if (st.role == 2) {
+                sprintf_s(title, "%s's campaign", st.host[0] ? st.host : "the host");
+                if (!st.connected) {
+                    strcpy_s(status, "Connecting to the host...");
+                } else if (st.host_campaign && !st.save_stored) {
+                    strcpy_s(status, "The host is in the campaign - receiving the save...");
+                } else if (st.host_campaign) {
+                    strcpy_s(status, "Following the host into the campaign...");
+                } else {
+                    strcpy_s(status, "Waiting for the host to enter the campaign");
+                }
+            } else {
+                strcpy_s(title, "Co-op session ended");
+                strcpy_s(status, st.lost[0] ? st.lost : "You left the co-op session.");
+            }
+            if (int* p = IntRef(args[3])) {
+                *p = n;
+            }
+            if (int* p = IntRef(args[4])) {
+                *p = st.role;
+            }
+            if (int* p = IntRef(args[5])) {
+                *p = st.role == 2 && st.connected && st.host_campaign && st.save_stored ? 1 : 0;
+            }
+            PutString(args[6], 0, title);
+            PutString(args[6], 1, status);
+            return 1;
+        }
+        case kCoopSetReady:
+            CoopShareSetReady(IntValue(args[1]) != 0);
+            return 1;
+        case kCoopEnterCampaign:
+            CoopShareEnterCampaign();
             return 1;
         default:
             Log("coop ui: unknown command %d\n", cmd);

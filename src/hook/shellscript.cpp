@@ -553,18 +553,20 @@ bool AddCoopMenuItem(std::string* text) {
                             "}\r\n");
 }
 
-// The shell's MODEM_SCREEN block runs Modem.script, which this game does not
-// have; with coop_ui it runs the Co-op Campaign screen instead.
+// The shell's MODEM_SCREEN and DIRECT_SCREEN blocks run Modem.script and
+// Direct.script, which this game does not have; with coop_ui they run the
+// Co-op Campaign screen and the co-op lobby (coopui.cpp).
 void InjectCoopScreen(char* data, size_t size) {
     std::string text(data, size);
     if (text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0) {
         return;
     }
-    if (ReplaceAll(&text, "Modem.script", "MW4Coop.script") != 2) {
-        Log("script: Shell.script Modem block not as expected; no co-op screen\n");
+    if (ReplaceAll(&text, "Modem.script", "MW4Coop.script") != 2 ||
+        ReplaceAll(&text, "Direct.script", "MW4CoopLobby.script") != 2) {
+        Log("script: Shell.script Modem/Direct blocks not as expected; no co-op screens\n");
         return;
     }
-    WriteBack(data, size, text, "Shell.script", "Co-op Campaign screen");
+    WriteBack(data, size, text, "Shell.script", "Co-op Campaign screens");
 }
 
 void InjectMainMenuBadge(char* data, size_t size) {

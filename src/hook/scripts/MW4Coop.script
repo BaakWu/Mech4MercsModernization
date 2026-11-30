@@ -4,7 +4,8 @@
 // the shell's unused MODEM_SCREEN slot (Shell.script's Modem.script, which the
 // game does not have) and adds "Co-op Campaign" to the Main Menu; both only
 // with [debug] coop_ui=1. The data comes from the hook (coopui.cpp) through
-// Shell_CallbackHandler commands 900..904.
+// Shell_CallbackHandler commands 900..904. Host and Join go on to the co-op
+// lobby (MW4CoopLobby.script, DIRECT_SCREEN).
 
 #include "Content\\MercsShellScripts\\stddefs.h"
 #include "Content\\MercsShellScripts\\ScriptStrings.h"
@@ -221,21 +222,30 @@ o_CoopScreen
 				}
 			}
 		}
+		int ok = 0
 		if (sender == hostButton)
 		{
 			play btnSound, 1
 			callback($$Shell_CallbackHandler$$, COOP_HOST)
-			tick = 10
+			ok = 1
 		}
 		if (sender == joinButton)
 		{
 			play btnSound, 1
 			if (selected >= 0)
 			{
-				callback($$Shell_CallbackHandler$$, COOP_JOIN, selected)
+				ok = callback($$Shell_CallbackHandler$$, COOP_JOIN, selected)
 			}
-			tick = 10
 		}
+		if (ok)
+		{
+			// On to the co-op lobby (MW4CoopLobby.script)
+			unfocus
+			@SHELL@lastScreenDepth++
+			@SHELL@lastScreen[@SHELL@lastScreenDepth] = MODEM_SCREEN
+			@SHELL@currentScreen = DIRECT_SCREEN
+		}
+		tick = 10
 		if (sender == leaveButton)
 		{
 			play btnSound, 1

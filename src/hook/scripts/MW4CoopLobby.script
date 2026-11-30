@@ -1,0 +1,196 @@
+// MechWarrior 4 Mercenaries Modernization Patch: co-op lobby (issue #16).
+//
+// Installed as Content\MercsShellScripts\MW4CoopLobby.script. The hook runs it
+// in the shell's unused DIRECT_SCREEN slot (Shell.script's Direct.script,
+// which the game does not have); the Co-op Campaign screen (MW4Coop.script)
+// opens it after Host or Join. Only with [debug] coop_ui=1.
+//
+// The host sees who joined and whether they are ready, and enters its
+// campaign; the joiners follow on their own into their Command Center, on the
+// host's save. A joiner that arrives after the host went on follows at once.
+// Data from the hook (coopui.cpp): Shell_CallbackHandler commands 904..907.
+
+#include "Content\\MercsShellScripts\\stddefs.h"
+#include "Content\\MercsShellScripts\\ScriptStrings.h"
+#include "Content\\MercsShellScripts\\ShellFunctionHeaders.hpp"
+#include "Content\\MercsShellScripts\\buttons.script"
+#include "Content\\MercsShellScripts\\common_shell.script"
+
+#define COOP_LEAVE		904
+#define COOP_GETLOBBY		905
+#define COOP_SETREADY		906
+#define COOP_ENTERCAMPAIGN	907
+#define LOBBY_ROWS		8
+#define ROW_TOP			150
+#define ROW_STEP		38
+
+main
+{
+	GUI_CREATE
+	{
+		setresource("ScriptStrings_MERCS.dll")
+		object screen = o_CoopLobby
+		initialize(screen)
+		focus(screen)
+	}
+}
+
+o_CoopLobby
+{
+	GUI_CREATE
+	{
+		location = 0, 0, 100
+		region = 0, 0 to 800, 600
+		framerate = 10
+
+		font3d headfont = FPATH localize$(IDS_MICROSTYLE14BOLDEXT)
+		font3d textfont = FPATH localize$(IDS_MICROSTYLE10BOLDEXT)
+		font3d smallfont = FPATH localize$(IDS_MICROSTYLE8BOLDEXT)
+		sound btnSound = APATH "sfx_button5.wav"
+
+		object o_frame = frame
+		o_frame.type = 0
+		o_frame.location = 0, 0, 200
+		o_frame.screen_name = "Co-op Lobby"
+		initialize(o_frame)
+
+		// Strings the hook writes into (each its own buffer, see MW4Coop.script).
+		string pad = "                                                            "
+		string playerName[LOBBY_ROWS]
+		string playerDetail[LOBBY_ROWS]
+		string info[2]
+		int i
+		for i = 0; i < LOBBY_ROWS; i++
+		{
+			playerName[i] = pad " "
+			playerDetail[i] = pad " "
+		}
+		info[0] = pad pad
+		info[1] = pad pad
+		int count = 0
+		int role = 0
+		int go = 0
+		int ready = 0
+		int tick = 0
+		int leaving = 0
+
+		callback($$Shell_CallbackHandler$$, COOP_GETLOBBY, playerName[], playerDetail[], count, role, go, info[])
+		int startRole = role
+
+		object actionButton = s_multistatepane
+		actionButton.file = WPATH "button_reg_138x23_3state.tga"
+		actionButton.total_states = 3
+		if (startRole == 1)
+		{
+			actionButton.text = "Enter Campaign"
+		}
+		else
+		{
+			actionButton.text = "Ready"
+		}
+		actionButton.location = 521, 525, 120
+		initialize(actionButton)
+
+		object leaveButton = s_multistatepane
+		leaveButton.file = WPATH "button_reg_138x23_3state.tga"
+		leaveButton.total_states = 3
+		leaveButton.text = "Leave"
+		leaveButton.location = 141, 525, 120
+		initialize(leaveButton)
+	}
+
+	GUI_EXECUTE
+	{
+		tick++
+		if (tick >= 5)
+		{
+			tick = 0
+			callback($$Shell_CallbackHandler$$, COOP_GETLOBBY, playerName[], playerDetail[], count, role, go, info[])
+			if (go == 1 && leaving == 0)
+			{
+				// The host is in its campaign: follow into the Command Center,
+				// as the Main Menu's Campaign button does.
+				leaving = 1
+				callback($$Mektek_SetSingleplayer$$)
+				unfocus
+				@SHELL@lastScreenDepth = 1
+				@SHELL@lastScreen[1] = MAINMENU
+				@SHELL@currentScreen = COMMAND_CENTER
+			}
+		}
+	}
+
+	GUI_DRAW
+	{
+		setpencolor(0, 0, 0, 255)
+		drawrect 0, 0 to 800, 600
+
+		setpencolor(40, 160, 70, 255)
+		drawrect 99, 69 to 701, 491
+		setpencolor(8, 30, 14, 255)
+		drawrect 100, 70 to 700, 490
+
+		print3d_attributes = headfont, 0xffff7200, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 115, 82 to 690, 110
+		print3d_position = 115, 82
+		print3d "LANCE"
+
+		print3d_attributes = textfont, 0xffffffff, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 115, 112 to 690, 132
+		print3d_position = 115, 112
+		print3d info[0]
+
+		int r
+		for r = 0; r < count; r++
+		{
+			setpencolor(16, 56, 26, 255)
+			drawrect 110, ROW_TOP + (r * ROW_STEP) - 3 to 690, ROW_TOP + (r * ROW_STEP) + ROW_STEP - 7
+			print3d_attributes = textfont, 0xffffffff, 1, 1, 1, 0, 0, just_left
+			print3d_margins = 120, ROW_TOP + (r * ROW_STEP) to 420, ROW_TOP + (r * ROW_STEP) + 18
+			print3d_position = 120, ROW_TOP + (r * ROW_STEP)
+			print3d playerName[r]
+			print3d_attributes = smallfont, 0xff8cc63f, 1, 1, 1, 0, 0, just_left
+			print3d_margins = 430, ROW_TOP + (r * ROW_STEP) + 2 to 690, ROW_TOP + (r * ROW_STEP) + 18
+			print3d_position = 430, ROW_TOP + (r * ROW_STEP) + 2
+			print3d playerDetail[r]
+		}
+
+		print3d_attributes = textfont, 0xffd8a424, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 105, 498 to 700, 518
+		print3d_position = 105, 498
+		print3d info[1]
+	}
+
+	GUI_MAILBOX
+	{
+		if (sender == actionButton)
+		{
+			play btnSound, 1
+			if (role == 1)
+			{
+				callback($$Shell_CallbackHandler$$, COOP_ENTERCAMPAIGN)
+				leaving = 1
+				callback($$Mektek_SetSingleplayer$$)
+				unfocus
+				@SHELL@lastScreenDepth = 1
+				@SHELL@lastScreen[1] = MAINMENU
+				@SHELL@currentScreen = COMMAND_CENTER
+			}
+			if (role == 2)
+			{
+				ready = !ready
+				callback($$Shell_CallbackHandler$$, COOP_SETREADY, ready)
+			}
+			tick = 5
+		}
+		if (sender == leaveButton)
+		{
+			play btnSound, 1
+			callback($$Shell_CallbackHandler$$, COOP_LEAVE)
+			leaving = 1
+			unfocus
+			@SHELL@currentScreen = @SHELL@lastScreen[@SHELL@lastScreenDepth]
+			@SHELL@lastScreenDepth--
+		}
+	}
+}
