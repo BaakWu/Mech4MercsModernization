@@ -651,6 +651,39 @@ void LogDbEntry(unsigned key) {
     }
 }
 
+// The campaign launch's mission setup (shell method 0x00511260, called by the
+// campaign start 0x0052B220 with 0): the campaign's begin-mission
+// (0x00624CA0), the mission record's data, the drop fee and the pre-mission
+// save. Without it the mission end reads a garbage size from the record
+// ("Invalid allocation"). It looks the mission up by the shell's selected
+// mission name (shell+0x40970, a game string; the lobby sets it to its map),
+// so for the call it gets the co-op mission's name: a string built by the
+// game's own constructor (0x00417D90) and destroyed by its destructor
+// (0x004149D0).
+bool RunCampaignSetup(const char* mission) {
+    static const unsigned char kPrologue[] = {0x6A, 0xFF, 0x68, 0x8F, 0x60, 0x76, 0x00,
+                                              0x64, 0xA1, 0x00, 0x00, 0x00, 0x00};
+    void* setup = reinterpret_cast<void*>(0x00511260);
+    void* shell = *reinterpret_cast<void**>(0x0103D850);
+    if (!shell || !mission || !Campaign() || memcmp(setup, kPrologue, sizeof(kPrologue)) != 0) {
+        return false;
+    }
+    using CampaignSetup_t = void(__thiscall*)(void* shell, int arg);
+    using StrCtor_t = void(__thiscall*)(void** self, const char* text);
+    using StrDtor_t = void(__thiscall*)(void** self);
+    void* name = nullptr;
+    reinterpret_cast<StrCtor_t>(0x00417D90)(&name, mission);
+    void** slot = reinterpret_cast<void**>(static_cast<unsigned char*>(shell) + 0x40970);
+    void* saved = *slot;
+    *slot = name;
+    Log("coop: campaign mission setup (0x00511260) for \"%s\" ...\n", mission);
+    reinterpret_cast<CampaignSetup_t>(setup)(shell, 0);
+    Log("coop: campaign mission setup done\n");
+    *slot = saved;
+    reinterpret_cast<StrDtor_t>(0x004149D0)(&name);
+    return true;
+}
+
 void __fastcall Hook_SetMissionPath(void* game, void* /*edx*/, const char* path) {
     void* ret = _ReturnAddress();
     const bool network = ret == g_net_return;
@@ -668,34 +701,12 @@ void __fastcall Hook_SetMissionPath(void* game, void* /*edx*/, const char* path)
     g_set_path(game, use);
     // After the path is set (the setup below looks the mission up by it).
     if (g_own_script && Campaign()) {
-        // A co-op host's campaign: run the campaign launch's mission setup
-        // (shell method 0x00511260, called by the campaign start 0x0052B220
-        // with 0): the campaign's begin-mission (0x00624CA0), the mission
-        // record's data and the drop fee. Without it the mission end reads a
-        // garbage size from the record ("Invalid allocation").
-        static const unsigned char kPrologue[] = {0x6A, 0xFF, 0x68, 0x8F, 0x60, 0x76, 0x00,
-                                                  0x64, 0xA1, 0x00, 0x00, 0x00, 0x00};
-        void* setup = reinterpret_cast<void*>(0x00511260);
+        // A co-op host's campaign: the campaign launch's mission setup, and
+        // the mission's name for the joiners (they run the same setup in
+        // their copy of the campaign).
         void* shell = *reinterpret_cast<void**>(0x0103D850);
-        if (shell && memcmp(setup, kPrologue, sizeof(kPrologue)) == 0) {
-            using CampaignSetup_t = void(__thiscall*)(void* shell, int arg);
-            // The setup looks the mission up by the shell's selected mission
-            // name (shell+0x40970, a game string; the lobby set it to its map).
-            // Give it the co-op mission's name for the call: a string built
-            // by the game's own constructor (0x00417D90) and destroyed by its
-            // destructor (0x004149D0).
-            using StrCtor_t = void(__thiscall*)(void** self, const char* text);
-            using StrDtor_t = void(__thiscall*)(void** self);
-            void* name = nullptr;
-            reinterpret_cast<StrCtor_t>(0x00417D90)(&name, mission);
-            void** slot = reinterpret_cast<void**>(static_cast<unsigned char*>(shell) + 0x40970);
-            void* saved = *slot;
-            *slot = name;
-            Log("coop: campaign mission setup (0x00511260) for \"%s\" ...\n", mission);
-            reinterpret_cast<CampaignSetup_t>(setup)(shell, 0);
-            Log("coop: campaign mission setup done\n");
-            *slot = saved;
-            reinterpret_cast<StrDtor_t>(0x004149D0)(&name);
+        CoopShareAnnounceStart(mission);
+        if (RunCampaignSetup(mission)) {
             // The lancemates: the campaign start adds one vehicle per
             // lancemate in the campaign's lance (campaign+0x40) with
             // game->0x00529A60(); the network start only sends the player's.
@@ -1030,42 +1041,52 @@ void __cdecl CoopRoundStart(unsigned char* game, unsigned char* mission /* game+
 // mission->SetResult(result == 1). The update's ebx is the mission (this);
 // esi is the game's network settings (game+0x50).
 //
-// A joiner leaves when the host's co-op mission ends (the host's end notice,
-// coopshare.cpp). A client's mission never runs its end delay (the countdown
-// at 0x0060B033 is the host's only), and its mission start does not go
-// through SetMissionPath, so this runs for every networked mission. It
-// requests the stop the host uses (app vtable slot 11, RequestStop(1):
-// stop like a single-player game) 2 s before the host's end delay runs out
-// (at least 0.5 s after the notice), so the joiner leaves the session first
-// and returns to the main menu instead of getting "connection lost".
+// The joiner (a client: its mission start does not go through
+// SetMissionPath, so this runs for every networked mission):
+// - On its first mission frame, with a campaign loaded (its copy of the
+//   host's), it runs the campaign mission setup for the mission the host
+//   announced, as the host did before loading.
+// - When the host's mission ends (the host's end notice, coopshare.cpp), it
+//   ends its own as the script's EndMission would, with the host's delay
+//   less 2 s (at least 0.5 s), so it leaves the session before the host
+//   does. A client's mission never runs the end countdown (the check at
+//   0x0060B033 is the host's only); g_joiner_end lets it through, so the
+//   joiner's mission end hands the result to its campaign (0x00623FD0) and
+//   stops at 0x0060B2A8 like the host's: its own debriefing, or the main
+//   menu without a campaign.
+volatile bool g_joiner_end = false;
+
 void __cdecl CoopMissionTick(unsigned char* game, unsigned char* mission) {
     if (!game || !mission) {
         return;
     }
+    using SetEndDelay_t = void(__thiscall*)(void* mission, float seconds);
+    using SetResult_t = void(__thiscall*)(void* mission, bool won);
+    // Through the hooks when they are installed (they log).
+    SetEndDelay_t delay = reinterpret_cast<SetEndDelay_t>(0x0060F370);
+    SetResult_t result = reinterpret_cast<SetResult_t>(0x0060EBD0);
     if (!game[0x16]) {
-        static DWORD s_leave_at = 0;
         static unsigned char* s_joined = nullptr;
         if (mission != s_joined) {
-            s_joined = mission;  // a new mission: no leave pending from the last one
-            s_leave_at = 0;
+            s_joined = mission;
+            g_joiner_end = false;
+            char name[64] = {};
+            const char* path = reinterpret_cast<const char*>(game + 0x20ACB8);
+            Log("coop: joiner mission start: path \"%.80s\", campaign %p\n",
+                IsBadReadPtr(path, 1) ? "?" : path, Campaign());
+            if (Campaign() && CoopShareStartMission(name, sizeof(name))) {
+                RunCampaignSetup(name);
+            }
         }
         bool won = false;
         unsigned ms = 0;
-        if (CoopShareTakeEnd(&won, &ms)) {
-            const DWORD wait = ms > 2500 ? ms - 2000 : 500;
-            s_leave_at = GetTickCount() + wait;
-            if (!s_leave_at) {
-                s_leave_at = 1;
-            }
-            Log("coop: the host's mission ended (%s): leaving in %.1f s\n", won ? "won" : "lost",
-                wait / 1000.0);
-        }
-        if (s_leave_at && static_cast<int>(GetTickCount() - s_leave_at) >= 0) {
-            s_leave_at = 0;
-            Log("coop: joiner leaves the co-op mission: RequestStop(1)\n");
-            using RequestStop_t = void(__thiscall*)(void* app, int arg);
-            void** vt = *reinterpret_cast<void***>(game);
-            reinterpret_cast<RequestStop_t>(vt[11])(game, 1);
+        if (!g_joiner_end && CoopShareTakeEnd(&won, &ms)) {
+            const float seconds = ms > 2500 ? (ms - 2000) / 1000.0f : 0.5f;
+            Log("coop: the host's mission ended (%s): ending this one in %.1f s\n",
+                won ? "won" : "lost", seconds);
+            g_joiner_end = true;
+            delay(mission, seconds);
+            result(mission, won);
         }
         return;
     }
@@ -1087,11 +1108,6 @@ void __cdecl CoopMissionTick(unsigned char* game, unsigned char* mission) {
     }
     s_done = true;
     Log("coop: forced win (debug): EndMission(won, 3 s)\n");
-    using SetEndDelay_t = void(__thiscall*)(void* mission, float seconds);
-    using SetResult_t = void(__thiscall*)(void* mission, bool won);
-    // Through the hooks when they are installed (they log).
-    SetEndDelay_t delay = reinterpret_cast<SetEndDelay_t>(0x0060F370);
-    SetResult_t result = reinterpret_cast<SetResult_t>(0x0060EBD0);
     delay(mission, 3.0f);
     result(mission, true);
 }
@@ -1119,6 +1135,44 @@ __declspec(naked) void StubNetworkRules() {
     skip:
         jmp dword ptr [g_rules_skip]
     }
+}
+
+// The mission end countdown runs on the host only:
+//   mov edx,[eax+0Ch]; xor edx,85739531h; mov al,[edx+16h]; test al,al; je <skip>
+// The stub also lets a co-op joiner's mission through once it has the host's
+// result (g_joiner_end).
+void* g_end_continue = nullptr;
+void* g_end_skip = nullptr;
+
+__declspec(naked) void StubEndGate() {
+    __asm {
+        cmp byte ptr [g_joiner_end], 0
+        jne go
+        cmp byte ptr [edx+16h], 0
+        je skip
+    go:
+        jmp dword ptr [g_end_continue]
+    skip:
+        jmp dword ptr [g_end_skip]
+    }
+}
+
+void InstallEndGate() {
+    unsigned char* site = FindUnique(
+        "mission_end_gate",
+        "8A 83 E8 21 00 00 84 C0 0F 84 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 8B 15 ?? ?? ?? ?? 8B 01 "
+        "33 C2 8B 50 0C 81 F2 31 95 73 85 8A 42 16 84 C0 0F 84");
+    if (!site) {
+        return;
+    }
+    unsigned char* gate = site + 39;  // mov al,[edx+16h] (3) test al,al (2) je rel32 (6)
+    g_end_continue = gate + 11;
+    g_end_skip = gate + 11 + *reinterpret_cast<int*>(gate + 7);
+    unsigned char code[11] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    const int rel = static_cast<int>(reinterpret_cast<unsigned char*>(&StubEndGate) - (gate + 5));
+    memcpy(code + 1, &rel, 4);
+    const bool ok = WriteCode(gate, code, sizeof(code));
+    Log("coop: mission end gate %s (skip %p)\n", ok ? "patched" : "FAILED", g_end_skip);
 }
 
 void InstallNetworkRulesGate() {
@@ -1261,7 +1315,7 @@ void __fastcall Hook_RequestStop(void* app, void*, int arg) {
         return;
     }
     LogStack("RequestStop");
-    if (g_own_script && reinterpret_cast<uintptr_t>(ret) == 0x0060B2AB) {
+    if ((g_own_script || g_joiner_end) && reinterpret_cast<uintptr_t>(ret) == 0x0060B2AB) {
         // The mission's own result ended it (0x0060B2A8, after the campaign
         // got the result). The end-game handler (slot 6, 0x0052F260) recycles
         // a network game to the scoreboard unless the stop argument
@@ -1269,8 +1323,8 @@ void __fastcall Hook_RequestStop(void* app, void*, int arg) {
         // menus then open GetStartScreen's pick (0x00502900): with the shell's
         // mode (shell+0x24; 0 campaign, 2 Instant Action, 3 network) set to
         // campaign, that is the post-mission screen.
-        // Without a campaign the shell mode stays and GetStartScreen picks
-        // MAINMENU (a joiner leaves through CoopMissionTick instead).
+        // Without a campaign (a joiner that did not open one) the shell mode
+        // stays and GetStartScreen picks MAINMENU.
         unsigned char* shell = *reinterpret_cast<unsigned char**>(0x0103D850);
         if (shell && Campaign()) {
             Log("coop: co-op mission end: stop (not recycle), shell mode %d -> 0\n",
@@ -1828,6 +1882,7 @@ bool InstallCoopHooks() {
         InstallAiGate();
         InstallKeepCampaign();
         InstallNetworkRulesGate();
+        InstallEndGate();
         InstallSlotRequestHook();
     }
     return true;

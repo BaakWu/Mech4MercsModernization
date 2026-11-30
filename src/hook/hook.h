@@ -171,6 +171,8 @@ bool InstallCoopHooks();
 void StartCoopShare();  // [debug] coop_share (coopshare.cpp)
 void CoopShareAnnounceEnd(bool won, float delay);  // host: a co-op mission ended
 bool CoopShareTakeEnd(bool* won, unsigned* delay_ms);  // joiner: the host's mission ended
+void CoopShareAnnounceStart(const char* mission);  // host: a co-op mission starts
+bool CoopShareStartMission(char* out, size_t cch);  // joiner: the host's mission
 
 // Sharper HUD images (hudtex.cpp, issue #27): the archive member hook passes
 // each fetched entry; textures\hud\*.tga are replaced by a 4x copy.

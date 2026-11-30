@@ -24,14 +24,16 @@
 // The joiner's own changes are not sent back yet: a newer host save replaces
 // the joiner's copy.
 //
-// The same UDP port carries the end of a co-op mission. The host leaves the
-// network session when its mission ends (it stops like a single-player game
-// and opens the campaign's debriefing), which a joiner would see as a lost
-// connection ("The connection to the server has been lost"). When the host's
-// mission gets its result, it broadcasts
-//     "MW4COOPEND <won 0/1> <end delay ms> <pid>"
-// (three times); the joiner ends its own mission a little before the host's
-// end delay runs out, leaves the session itself and returns to the menus.
+// The same UDP port carries the start and the end of a co-op mission:
+// - "MW4COOPSTART <mission> <pid>" when the host starts one: a joiner with
+//   the host's campaign loaded runs the campaign mission setup for it.
+// - "MW4COOPEND <won 0/1> <end delay ms> <pid>" when the host's mission gets
+//   its result. The host leaves the network session when its mission ends
+//   (it stops like a single-player game and opens the campaign's
+//   debriefing), which a joiner would see as a lost connection; the joiner
+//   ends its own mission a little before the host's end delay runs out and
+//   leaves the session first.
+// Each is broadcast three times.
 #include "hook.h"
 
 #include <winsock2.h>
@@ -58,6 +60,25 @@ bool g_host = false;
 volatile LONG g_end_pending = 0;  // 0 none, 1 lost, 2 won
 volatile LONG g_end_delay_ms = 0;
 volatile LONG g_end_tick = 0;
+// The mission the host last started (joiner).
+char g_start_mission[64] = {};
+
+void Broadcast(const char* msg, int n) {
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        return;
+    }
+    BOOL yes = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&yes), sizeof(yes));
+    sockaddr_in to = {};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(kPort);
+    to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    for (int i = 0; i < 3; ++i) {
+        sendto(s, msg, n, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    }
+    closesocket(s);
+}
 
 unsigned Fnv1a(const std::vector<unsigned char>& data) {
     unsigned h = 2166136261u;
@@ -372,6 +393,17 @@ DWORD WINAPI JoinThread(LPVOID) {
         unsigned long pid = 0;
         int won = 0;
         unsigned delay_ms = 0;
+        char start[64] = {};
+        if (sscanf_s(msg, "MW4COOPSTART %63s %lu", start, static_cast<unsigned>(sizeof(start)),
+                     &pid) == 2) {
+            if (pid != GetCurrentProcessId() && strcmp(start, g_start_mission) != 0) {
+                EnterCriticalSection(&g_lock);
+                strcpy_s(g_start_mission, start);
+                LeaveCriticalSection(&g_lock);
+                Log("coop share: host started mission %s\n", start);
+            }
+            continue;
+        }
         if (sscanf_s(msg, "MW4COOPEND %d %u %lu", &won, &delay_ms, &pid) == 3) {
             if (pid != GetCurrentProcessId() &&
                 (!g_end_pending || GetTickCount() - static_cast<DWORD>(g_end_tick) > 5000)) {
@@ -430,24 +462,31 @@ void CoopShareAnnounceEnd(bool won, float delay) {
     if (!g_started || !g_host) {
         return;
     }
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) {
-        return;
-    }
-    BOOL yes = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&yes), sizeof(yes));
-    sockaddr_in to = {};
-    to.sin_family = AF_INET;
-    to.sin_port = htons(kPort);
-    to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
     const unsigned ms = delay > 0 && delay < 3600 ? static_cast<unsigned>(delay * 1000) : 0;
     char msg[64];
     const int n = sprintf_s(msg, "MW4COOPEND %d %u %lu", won ? 1 : 0, ms, GetCurrentProcessId());
-    for (int i = 0; i < 3; ++i) {
-        sendto(s, msg, n, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
-    }
-    closesocket(s);
+    Broadcast(msg, n);
     Log("coop share: mission end sent to joiners (%s, %u ms)\n", won ? "won" : "lost", ms);
+}
+
+void CoopShareAnnounceStart(const char* mission) {
+    if (!g_started || !g_host || !mission || !mission[0]) {
+        return;
+    }
+    char msg[128];
+    const int n = sprintf_s(msg, "MW4COOPSTART %.63s %lu", mission, GetCurrentProcessId());
+    Broadcast(msg, n);
+    Log("coop share: mission start sent to joiners (%s)\n", mission);
+}
+
+bool CoopShareStartMission(char* out, size_t cch) {
+    if (!g_started || g_host) {
+        return false;
+    }
+    EnterCriticalSection(&g_lock);
+    const bool ok = g_start_mission[0] && strcpy_s(out, cch, g_start_mission) == 0;
+    LeaveCriticalSection(&g_lock);
+    return ok;
 }
 
 bool CoopShareTakeEnd(bool* won, unsigned* delay_ms) {
