@@ -42,6 +42,7 @@ constexpr char kConsoleTarget[] = "mercsshellscripts\\multiplayer\\MultiplayerCo
 constexpr char kHostGameTarget[] = "mercsshellscripts\\multiplayer\\HostGame1.script";
 constexpr char kGamesTarget[] = "mercsshellscripts\\multiplayer\\ListofGames.script";
 constexpr char kLobbyTarget[] = "mercsshellscripts\\NetLobby.script";
+constexpr char kCommandCenterTarget[] = "mercsshellscripts\\CommandCenter.script";
 constexpr char kMarker[] = "MW4HOOK_WINDOWED";
 
 // Entry layout (3.1c, matches the retail oracle's FUN_00413480/00413830).
@@ -601,10 +602,49 @@ bool AlreadyRewritten(const std::string& text) {
     return text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0;
 }
 
+// A co-op joiner's MechLab and Free Market: the host's save is the campaign,
+// and a joiner's refits, purchases and sales would not reach it (the host's
+// next save replaces them). Until they are sent to the host, the joiner is
+// told that the host manages the company instead of the screen opening.
+// Replaces the line that opens `screen` with that choice; `dialog` is an
+// o_ErrorScreen object of the script, and the line before it raised
+// @SHELL@lastScreenDepth.
+bool BlockForJoiner(std::string* text, const char* screen, const char* dialog) {
+    const std::string open = std::string("@SHELL@currentScreen = ") + screen;
+    const std::string d = dialog;
+    return ReplaceAll(text, open,
+                      "if (callback($$Shell_CallbackHandler$$, 914) == 1)\r\n{\r\n"
+                      "@SHELL@lastScreenDepth--\r\n" + d + " = o_ErrorScreen\r\n" + d +
+                          ".location = 0,0,250\r\n" + d + ".button_mode = ONE_BUTTON_MODE\r\n" +
+                          d + ".error_header = \"Co-op\"\r\n" + d +
+                          ".error_message = \"In co-op the host manages the company. Ask the "
+                          "host to refit your 'Mech, or to buy and sell: changes made here "
+                          "would not reach the host's campaign.\"\r\n"
+                          "initialize(" + d + ")\r\nactivate(" + d + ")\r\n}\r\nelse\r\n{\r\n" +
+                          open + "\r\n}") == 1;
+}
+
+void InjectCoopCommandCenter(char* data, size_t size) {
+    std::string text(data, size);
+    if (AlreadyRewritten(text)) {
+        return;
+    }
+    if (!InsertAfterLine(&text, "object o_MechLab_button_BIG", "object oCoopErr\r\n") ||
+        !BlockForJoiner(&text, "BLACK_MARKET", "oCoopErr") ||
+        !BlockForJoiner(&text, "MECHBAY_SCREEN", "oCoopErr")) {
+        Log("script: CommandCenter.script not as expected; co-op joiner screens not limited\n");
+        return;
+    }
+    WriteBack(data, size, text, "CommandCenter.script", "co-op joiner limits");
+}
+
 void InjectCoopLaunch(char* data, size_t size) {
     std::string text(data, size);
     if (AlreadyRewritten(text)) {
         return;
+    }
+    if (!BlockForJoiner(&text, "MECHBAY_SCREEN", "oError")) {
+        Log("script: preMission.script MechLab not as expected; joiner's MechLab open\n");
     }
     if (ReplaceAll(&text, "callback($$SetShellCommand$$, START_CAMPAIGN_GAME_COMMAND)",
                    "if (callback($$Shell_CallbackHandler$$, 908) == 1)\r\n{\r\n"
@@ -702,6 +742,13 @@ void InjectCoopGames(char* data, size_t size) {
         "coopHold++\r\n"
         "o_list_of_servers.nSelected = coopFound\r\ncallback($$Select$$, coopFound)\r\n"
         "if (coopHold > 20)\r\n{\r\ncoopTried = 1\r\nmail(-1000, this)\r\n}\r\n}\r\n"
+        // The join is synchronous: on success this screen ends. Still here a
+        // few seconds later means it failed (an error is showing): start
+        // over with a fresh list, up to 3 times.
+        "if (coopNet == 2 && coopTried == 1 && coopRetry < 3)\r\n{\r\ncoopAfter++\r\n"
+        "if (coopAfter > 60)\r\n{\r\ncoopRetry++\r\ncoopAfter = 0\r\ncoopTried = 0\r\n"
+        "coopFound = -1\r\ncoopHold = 0\r\ncoopPhase = 0\r\n"
+        "callback($$Shell_CallbackHandler$$, 917, coopRetry)\r\n}\r\n}\r\n"
         "if (coopNet == 2 && coopPhase == 2 && coopTried == 0 && coopFound < 0)\r\n{\r\n"
         "coopWait++\r\n"
         "for (coopRow = 0; coopRow < $$NumberOfGames$$; coopRow++)\r\n{\r\n"
@@ -718,7 +765,8 @@ void InjectCoopGames(char* data, size_t size) {
     if (!InsertAfterLine(&text, "int InitialUpdateCalled = 0",
                          "int coopNet = -1\r\nint coopTried = 0\r\nint coopWait = 0\r\n"
                          "int coopRow = 0\r\nint coopFound = -1\r\nint coopHold = 0\r\n"
-                         "int coopPhase = 0\r\nstring coopName[2]\r\n") ||
+                         "int coopPhase = 0\r\nint coopAfter = 0\r\nint coopRetry = 0\r\n"
+                         "string coopName[2]\r\n") ||
         !InsertAfterLine(&text, "o_list_of_servers.list_size = $$NumberOfGames$$", block) ||
         // The join compares the row's version with the game's; the row's is
         // often still empty (read as "older"). The co-op host runs the same
@@ -1209,7 +1257,8 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         const bool hostgame = is(kHostGameTarget);
         const bool games = is(kGamesTarget);
         const bool lobby = is(kLobbyTarget);
-        const bool coop_net = premission || console || hostgame || games || lobby;
+        const bool command = is(kCommandCenterTarget);
+        const bool coop_net = premission || console || hostgame || games || lobby || command;
         const bool list = GetConfig().mechlab_filter && EndsWithI(name, len, kListBoxSuffix);
         const bool chassis = GetConfig().mechlab_filter && EndsWithI(name, len, kChassisSuffix);
         const bool market = GetConfig().vanilla_campaign && len == sizeof(kMarketTarget) - 1 &&
@@ -1252,6 +1301,8 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             InjectCoopGames(data, size);
         } else if (lobby) {
             InjectCoopLobby(data, size);
+        } else if (command) {
+            InjectCoopCommandCenter(data, size);
         } else {
             InjectClassChoice(data, size);
         }

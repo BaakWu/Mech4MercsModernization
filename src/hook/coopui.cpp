@@ -67,6 +67,7 @@ constexpr int kCoopGameName = 913;
 constexpr int kCoopIsJoiner = 914;  // -> 1: this game joined a co-op session (its Launch waits)
 constexpr int kCoopLaunchStatus = 915;  // (string status[2]): the launch overlay's lines
 constexpr int kCoopCancelLaunch = 916;  // the overlay's Cancel
+constexpr int kCoopJoinRetry = 917;     // (int n): the browser retries a failed join (log)
 constexpr int kLobbyRows = 8;
 constexpr int kRows = 6;
 
@@ -420,6 +421,9 @@ int CoopShellCommand(int* args) {
         case kCoopCancelLaunch:
             CoopShareCancelLaunch();
             return 1;
+        case kCoopJoinRetry:
+            Log("coop ui: joining the host's game failed; retry %d\n", IntValue(args[1]));
+            return 1;
         case kCoopGameName: {
             // The co-op game's name, "<host pilot> co-op" (at most 24, the
             // host screen's limit), written without padding.
@@ -450,7 +454,9 @@ int CoopShellCommand(int* args) {
                 last = ready;
                 Log("coop ui: lobby: %d of %d joiner(s) ready\n", ready, want);
             }
-            return want > 0 && ready >= want ? 1 : 0;
+            // Every joiner of the session ready - or none left (they quit
+            // during the launch): the host then plays with its AI lance.
+            return ready >= want ? 1 : 0;
         }
         default:
             Log("coop ui: unknown command %d\n", cmd);
