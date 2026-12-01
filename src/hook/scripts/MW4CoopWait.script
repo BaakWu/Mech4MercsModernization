@@ -5,7 +5,9 @@
 // presses their buttons; shellscript.cpp), this covers them with a short
 // status. It ends itself when the launch is over (the mission starts, or it is
 // cancelled). Cancel stops the automatic launch and shows the network screens.
-// Data from the hook (coopui.cpp): Shell_CallbackHandler 910, 915, 916.
+// It also shows notices for the player (the host left the session; opened by
+// Shell.script's co-op watcher), with an OK button.
+// Data from the hook (coopui.cpp): Shell_CallbackHandler 910, 915, 916, 918.
 
 #include "Content\\MercsShellScripts\\stddefs.h"
 #include "Content\\MercsShellScripts\\ScriptStrings.h"
@@ -15,6 +17,7 @@
 #define COOP_NETROLE		910
 #define COOP_LAUNCHSTATUS	915
 #define COOP_CANCELLAUNCH	916
+#define COOP_TAKENOTICE		918
 
 main
 {
@@ -41,48 +44,67 @@ o_CoopWait
 		string pad = "                                                            "
 		string status[2]
 		status[0] = pad pad
-		status[1] = pad pad
+		status[1] = pad pad pad
 		int role = 0
 		int tick = 0
 		int seconds = 0
 		int frames = 0
 
+		// A notice (the host left) instead of the launch status.
+		int notice = callback($$Shell_CallbackHandler$$, COOP_TAKENOTICE, status[])
+
 		object cancelButton = s_multistatepane
 		cancelButton.file = WPATH "button_reg_138x23_3state.tga"
 		cancelButton.total_states = 3
-		cancelButton.text = "Cancel"
+		if (notice == 1)
+		{
+			cancelButton.text = "OK"
+		}
+		else
+		{
+			cancelButton.text = "Cancel"
+		}
 		cancelButton.location = 331, 380, 250
 		initialize(cancelButton)
 
-		callback($$Shell_CallbackHandler$$, COOP_LAUNCHSTATUS, status[])
+		if (notice == 0)
+		{
+			callback($$Shell_CallbackHandler$$, COOP_LAUNCHSTATUS, status[])
+		}
 	}
 
 	GUI_EXECUTE
 	{
-		frames++
-		if (frames >= 10)
+		if (notice == 0)
 		{
-			frames = 0
-			seconds++
-		}
-		tick++
-		if (tick >= 5)
-		{
-			tick = 0
-			role = 0
-			callback($$Shell_CallbackHandler$$, COOP_NETROLE, role)
-			if (role == 0)
+			frames++
+			if (frames >= 10)
 			{
-				script_end
+				frames = 0
+				seconds++
 			}
-			callback($$Shell_CallbackHandler$$, COOP_LAUNCHSTATUS, status[])
+			tick++
+			if (tick >= 5)
+			{
+				tick = 0
+				role = 0
+				callback($$Shell_CallbackHandler$$, COOP_NETROLE, role)
+				if (role == 0)
+				{
+					script_end
+				}
+				callback($$Shell_CallbackHandler$$, COOP_LAUNCHSTATUS, status[])
+			}
 		}
 	}
 
 	GUI_DRAW
 	{
-		setpencolor(0, 0, 0, 255)
-		drawrect 0, 0 to 800, 600
+		if (notice == 0)
+		{
+			setpencolor(0, 0, 0, 255)
+			drawrect 0, 0 to 800, 600
+		}
 
 		setpencolor(40, 160, 70, 255)
 		drawrect 199, 199 to 601, 421
@@ -92,7 +114,14 @@ o_CoopWait
 		print3d_attributes = headfont, 0xffff7200, 1, 1, 1, 0, 0, just_left
 		print3d_margins = 220, 215 to 590, 245
 		print3d_position = 220, 215
-		print3d "STARTING CO-OP MISSION"
+		if (notice == 1)
+		{
+			print3d "CO-OP"
+		}
+		else
+		{
+			print3d "STARTING CO-OP MISSION"
+		}
 
 		print3d_attributes = textfont, 0xffffffff, 1, 1, 1, 0, 0, just_left
 		print3d_margins = 220, 265 to 590, 290
@@ -103,7 +132,7 @@ o_CoopWait
 		print3d_margins = 220, 295 to 590, 360
 		print3d_position = 220, 295
 		print3d status[1]
-		if (seconds > 60)
+		if (notice == 0 && seconds > 60)
 		{
 			print3d_margins = 220, 335 to 590, 370
 			print3d_position = 220, 335
@@ -115,7 +144,10 @@ o_CoopWait
 	{
 		if (sender == cancelButton)
 		{
-			callback($$Shell_CallbackHandler$$, COOP_CANCELLAUNCH)
+			if (notice == 0)
+			{
+				callback($$Shell_CallbackHandler$$, COOP_CANCELLAUNCH)
+			}
 			script_end
 		}
 	}

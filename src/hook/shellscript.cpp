@@ -586,7 +586,13 @@ void InjectCoopScreen(char* data, size_t size) {
             "callback($$Mektek_ShellCheck$$)\r\ncallback($$Mektek_SetMixtech$$)\r\n"
             "callback($$Mektek_SetMultiplayer$$)\r\ncallback($$Mektek_GetCrcs$$)\r\n"
             "callback($$SetShellCommand$$, START_NETWORK_SHELLS_COMMAND)\r\n"
-            "currentScreen = LAUNCHGAME\r\n}\r\n}\r\n}\r\n}\r\n}\r\n";
+            "currentScreen = LAUNCHGAME\r\n}\r\n"
+            // A notice for the player (the host left): the overlay script
+            // shows it (919 pending, 918 takes it).
+            "if (callback($$Shell_CallbackHandler$$, 919) == 1)\r\n{\r\n"
+            "if (!exists(@MW4CoopWait@))\r\n{\r\n"
+            "script_run \"Content\\\\MercsShellScripts\\\\MW4CoopWait.script\", 0x1600\r\n}\r\n}\r\n"
+            "}\r\n}\r\n}\r\n}\r\n";
     WriteBack(data, size, text, "Shell.script", "Co-op Campaign screens");
 }
 

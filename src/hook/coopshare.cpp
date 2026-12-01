@@ -83,6 +83,7 @@ volatile LONG g_ready_request = 0;  // joiner: 1 not ready, 2 ready, sent by the
 // LAUNCH arrived), from the campaign's Launch until the mission ends.
 volatile bool g_launch = false;
 volatile LONG g_launch_follow = 0;  // joiner: the shell has not followed yet
+volatile bool g_lost_notice = false;  // joiner: tell the player the host left
 
 // The lobby as the joiner last heard it, or as the host has it.
 struct Player {
@@ -714,6 +715,7 @@ DWORD WINAPI ClientThread(LPVOID param) {
     if (g_session == args.session) {
         Log("coop session: the host closed the session\n");
         SetLost("The host has left.");
+        g_lost_notice = true;  // the joiner is told (CoopShareTakeNotice)
         g_joining = false;
         g_host_campaign = false;
     } else {
@@ -883,6 +885,7 @@ bool CoopShareJoin(unsigned long pid) {
     LeaveCriticalSection(&g_lock);
     g_join_pid = pid;
     g_save_stored = false;
+    g_lost_notice = false;
     g_host_campaign = false;
     g_joining = true;
     ClientArgs* args = new ClientArgs{};
@@ -965,6 +968,25 @@ void CoopShareCancelLaunch() {
     Log("coop session: launch cancelled\n");
     g_launch = false;
     g_launch_follow = 0;
+}
+
+bool CoopShareNoticePending() {
+    return g_lost_notice;
+}
+
+bool CoopShareTakeNotice(char* line1, size_t cch1, char* line2, size_t cch2) {
+    if (!g_lost_notice) {
+        return false;
+    }
+    g_lost_notice = false;
+    EnterCriticalSection(&g_lock);
+    sprintf_s(line1, cch1, "%s has left the co-op session.",
+              g_join_host[0] ? g_join_host : "The host");
+    LeaveCriticalSection(&g_lock);
+    strcpy_s(line2, cch2,
+             "You are back in your own copy of the campaign. Co-op Campaign on the Main Menu "
+             "joins again.");
+    return true;
 }
 
 bool CoopShareTakeFollow() {

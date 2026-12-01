@@ -208,6 +208,8 @@ bool CoopShareLaunch();                   // host: launch a co-op mission (tells
 bool CoopShareLaunchActive();             // a co-op mission launch is under way
 void CoopShareLaunchDone();               // the co-op mission is over
 void CoopShareCancelLaunch();             // stop the automatic launch (host: joiners too)
+bool CoopShareNoticePending();            // joiner: a notice for the player (the host left)
+bool CoopShareTakeNotice(char* line1, size_t cch1, char* line2, size_t cch2);
 bool CoopShareTakeFollow();               // joiner: once, when the host launched
 bool CoopShareIsHostGame(const char* name, const char* address);  // joiner: browser row
 void CoopSetCampaignMission(const char* name);  // coop.cpp: the mission the host launches

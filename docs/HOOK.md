@@ -1361,12 +1361,11 @@ each joiner flies one of the host's campaign lancemates in that lancemate's
   game, so each shows its own debriefing.
 
 Leaving: a joiner that quits during a launch is dropped and the host plays
-with its AI lance; when the host quits, a joiner's session ends and its game
-is a single-player campaign on its copy of the save. A failed join is retried
+with its AI lance; when the host quits, a joiner is told so (a notice over its current screen)
+and its game is a single-player campaign on its copy of the save. A failed join is retried
 up to 3 times with a fresh game list.
 
 **Limits (experimental)**: LAN only; joiners cannot refit or trade (above);
-a joiner is not told when the host leaves;
 the joiner's debriefing is worked out from its own copy of the campaign and
 the host's save wins afterwards; solo missions stay solo; the co-op game's
 name is saved as the host's default server name.

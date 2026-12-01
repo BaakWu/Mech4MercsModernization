@@ -68,6 +68,8 @@ constexpr int kCoopIsJoiner = 914;  // -> 1: this game joined a co-op session (i
 constexpr int kCoopLaunchStatus = 915;  // (string status[2]): the launch overlay's lines
 constexpr int kCoopCancelLaunch = 916;  // the overlay's Cancel
 constexpr int kCoopJoinRetry = 917;     // (int n): the browser retries a failed join (log)
+constexpr int kCoopTakeNotice = 918;    // (string text[2]) -> 1: a notice for the overlay
+constexpr int kCoopNoticePending = 919;  // -> 1: Shell.script's watcher opens the overlay
 constexpr int kLobbyRows = 8;
 constexpr int kRows = 6;
 
@@ -421,6 +423,19 @@ int CoopShellCommand(int* args) {
         case kCoopCancelLaunch:
             CoopShareCancelLaunch();
             return 1;
+        case kCoopNoticePending:
+            return CoopShareNoticePending() ? 1 : 0;
+        case kCoopTakeNotice: {
+            char line1[128];
+            char line2[192];
+            if (!CoopShareTakeNotice(line1, sizeof(line1), line2, sizeof(line2))) {
+                return 0;
+            }
+            PutString(args[1], 0, line1);
+            PutString(args[1], 1, line2);
+            Log("coop ui: notice: %s\n", line1);
+            return 1;
+        }
         case kCoopJoinRetry:
             Log("coop ui: joining the host's game failed; retry %d\n", IntValue(args[1]));
             return 1;
