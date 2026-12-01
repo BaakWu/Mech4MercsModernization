@@ -44,11 +44,27 @@ char g_campaign_mission[64] = {};
 
 void* Campaign();
 
+// The Co-op Campaign menus ([debug] coop_ui): a co-op launch by this game as
+// the host (its campaign's Launch; coopui.cpp). Then the network start plays
+// the campaign's mission with the lance and the campaign 'Mechs, as the
+// debug keys coop_mission=campaign, coop_lance and coop_mech do.
+bool CoopLaunchHost() {
+    return GetConfig().debug_coop_ui && CoopShareRole() == 1 && CoopShareLaunchActive();
+}
+
 const char* CoopMission() {
-    if (_stricmp(g_mission, "campaign") == 0) {
+    if (_stricmp(g_mission, "campaign") == 0 || (!g_mission[0] && CoopLaunchHost())) {
         return g_campaign_mission[0] ? g_campaign_mission : nullptr;
     }
     return g_mission[0] ? g_mission : nullptr;
+}
+
+bool CoopLance() {
+    return GetConfig().debug_coop_lance || CoopLaunchHost();
+}
+
+bool CoopMech() {
+    return GetConfig().debug_coop_mech || CoopLaunchHost();
 }
 
 // coop_trace: a vehicle request in a player slot is a game stream (data at
@@ -713,7 +729,7 @@ void __fastcall Hook_SetMissionPath(void* game, void* /*edx*/, const char* path)
             static const unsigned char kLance[] = {0x6A, 0xFF, 0x68, 0xA0, 0x76, 0x76, 0x00,
                                                    0x64, 0xA1, 0x00, 0x00, 0x00, 0x00};
             void* lance = reinterpret_cast<void*>(0x00529A60);
-            if (GetConfig().debug_coop_lance && memcmp(lance, kLance, sizeof(kLance)) == 0) {
+            if (CoopLance() && memcmp(lance, kLance, sizeof(kLance)) == 0) {
                 using AddLance_t = void(__thiscall*)(void* game);
                 // The local player's index (the campaign start reads it from
                 // [0x0103B60C]+0x28 / [0x0103B608]+0x28); the lance add uses
@@ -819,7 +835,7 @@ void __fastcall Hook_SetMissionPath(void* game, void* /*edx*/, const char* path)
             static const unsigned char kPlayer[] = {0x6A, 0xFF, 0x68, 0x80, 0x76, 0x76, 0x00,
                                                     0x64, 0xA1, 0x00, 0x00, 0x00, 0x00};
             void* player = reinterpret_cast<void*>(0x00529700);
-            if (GetConfig().debug_coop_mech && memcmp(player, kPlayer, sizeof(kPlayer)) == 0) {
+            if (CoopMech() && memcmp(player, kPlayer, sizeof(kPlayer)) == 0) {
                 unsigned char* sh = static_cast<unsigned char*>(shell);
                 Log("coop: lobby 'Mech key (shell+0x4097C) %08X\n",
                     *reinterpret_cast<unsigned*>(sh + 0x4097C));
@@ -943,8 +959,35 @@ __declspec(naked) void StubAiGate() {
 // screens open, deletes the loaded campaign (globals+0x44):
 //   mov [esi+409A0h],eax; mov eax,[..]; mov edx,[..]; mov ecx,[eax]; xor ecx,edx;
 //   mov eax,[ecx+44h]; mov edx,eax; xor edx,85739531h; je <keep>; ... delete
-// A co-op host keeps its campaign (the mission result goes to it at the end),
-// so with coop_mission set the je becomes jmp.
+// A co-op game keeps its campaign (the mission result goes to it at the end).
+// The teardown's first instruction (mov eax,[imm32]) jumps to a stub that
+// skips the teardown while KeepSinglePlayer() holds: coop_mission set, or a
+// co-op launch under way. Other network games tear down as before.
+bool __cdecl KeepSinglePlayer() {
+    return g_mission[0] != 0 || CoopShareLaunchActive();
+}
+
+void* g_keep_addr = nullptr;      // the original instruction's operand
+void* g_keep_continue = nullptr;  // after it
+void* g_keep_end = nullptr;       // the function's end
+unsigned char g_keep_now = 0;
+
+__declspec(naked) void StubKeepCampaign() {
+    __asm {
+        pushad
+        call KeepSinglePlayer
+        mov byte ptr [g_keep_now], al
+        popad
+        cmp byte ptr [g_keep_now], 0
+        jne keep
+        mov eax, dword ptr [g_keep_addr]
+        mov eax, dword ptr [eax]
+        jmp dword ptr [g_keep_continue]
+    keep:
+        jmp dword ptr [g_keep_end]
+    }
+}
+
 void InstallKeepCampaign() {
     unsigned char* site = FindUnique(
         "mp_screen_campaign_delete",
@@ -970,12 +1013,20 @@ void InstallKeepCampaign() {
         Log("coop: network screens keep the campaign: end not found\n");
         return;
     }
+    if (start[0] != 0xA1) {
+        Log("coop: network screens keep the campaign: unexpected instruction\n");
+        return;
+    }
+    memcpy(&g_keep_addr, start + 1, 4);
+    g_keep_continue = start + 5;
+    g_keep_end = end;
     unsigned char code[5] = {0xE9};
-    const int rel = static_cast<int>(end - (start + 5));
+    const int rel = static_cast<int>(reinterpret_cast<unsigned char*>(&StubKeepCampaign) -
+                                     (start + 5));
     memcpy(code + 1, &rel, 4);
     const bool ok = WriteCode(start, code, sizeof(code));
-    Log("coop: network screens keep the single-player state (%p -> %p): %s\n", start, end,
-        ok ? "patched" : "FAILED");
+    Log("coop: network screens keep the single-player state in co-op (%p -> %p): %s\n", start,
+        end, ok ? "patched" : "FAILED");
 }
 
 // MWMission's update (0x0060AA90) runs the host's network rules when the game
@@ -1331,6 +1382,7 @@ void __fastcall Hook_RequestStop(void* app, void*, int arg) {
                 *reinterpret_cast<int*>(shell + 0x24));
             *reinterpret_cast<int*>(shell + 0x24) = 0;
         }
+        CoopShareLaunchDone();
         g_request_stop(app, 1);
         return;
     }
@@ -1832,6 +1884,48 @@ void InstallEndHooks() {
 
 }  // namespace
 
+void CoopSetCampaignMission(const char* name) {
+    char clean[64] = {};
+    for (int i = 0; name && i < 63 && name[i]; ++i) {
+        const char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '_')) {
+            Log("coop: campaign mission name \"%.63s\" not usable\n", name);
+            return;
+        }
+        clean[i] = c;
+    }
+    strcpy_s(g_campaign_mission, clean);
+    Log("coop: co-op launch of campaign mission %s\n", g_campaign_mission);
+}
+
+// Joined players ready in the network lobby: connection records game+0x3530
+// + i*0x2098 (byte +0 connected, +2 ready), the host's own excluded.
+int CoopReadyJoiners() {
+    const uintptr_t holder = *reinterpret_cast<uintptr_t*>(0x0103B0BC);
+    if (!holder) {
+        return 0;
+    }
+    const uintptr_t globals =
+        *reinterpret_cast<uintptr_t*>(holder) ^ *reinterpret_cast<uintptr_t*>(0x0103B0B8);
+    if (!globals || IsBadReadPtr(reinterpret_cast<void*>(globals + 0x0C), 4)) {
+        return 0;
+    }
+    const unsigned char* game = reinterpret_cast<unsigned char*>(
+        *reinterpret_cast<uintptr_t*>(globals + 0x0C) ^ 0x85739531u);
+    const unsigned char* local = *reinterpret_cast<unsigned char**>(0x0103B60C);
+    if (!game || IsBadReadPtr(game + 0x3530, 16 * 0x2098) || !local) {
+        return 0;
+    }
+    const int host = local[0x28];
+    int n = 0;
+    for (int i = 0; i < 16; ++i) {
+        const unsigned char* c = game + 0x3530 + i * 0x2098;
+        n += i != host && c[0] && c[2] ? 1 : 0;
+    }
+    return n;
+}
+
 bool InstallCoopHooks() {
     if (g_installed) {
         return true;
@@ -1847,7 +1941,7 @@ bool InstallCoopHooks() {
         }
         g_mission[i] = static_cast<char>(c);
     }
-    if (!config.debug_coop_trace && !g_mission[0]) {
+    if (!config.debug_coop_trace && !g_mission[0] && !config.debug_coop_ui) {
         g_installed = true;
         return true;
     }
@@ -1874,10 +1968,10 @@ bool InstallCoopHooks() {
     if (config.debug_coop_trace) {
         InstallEndTrace();
     }
-    if (config.debug_coop_trace || g_mission[0]) {
+    if (config.debug_coop_trace || g_mission[0] || config.debug_coop_ui) {
         InstallEndHooks();
     }
-    if (g_mission[0]) {
+    if (g_mission[0] || config.debug_coop_ui) {
         InstallScriptChoice();
         InstallAiGate();
         InstallKeepCampaign();

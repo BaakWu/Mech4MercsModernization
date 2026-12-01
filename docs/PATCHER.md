@@ -28,6 +28,13 @@ One window:
   - *Full company in campaign missions* (optional, experimental; writes
     `[campaign] full_company=1`): campaign missions that allow lancemates
     allow 7, including the Secondary Lance (issue #21).
+  - *Co-op campaign over the LAN* (optional, experimental; issue #16;
+    writes `[coop] enabled=1`): installs the three co-op screens
+    (`MW4Coop.script`, `MW4CoopLobby.script`, `MW4CoopWait.script`, new
+    files) into `Content\MercsShellScripts`, recorded as `coop.<name>` with
+    their hashes; uninstall and an update with the box unticked remove them
+    (a changed file is left alone). Every player needs it. See
+    `docs/HOOK.md`, "Co-op campaign".
   - *Upscaled movies* (optional, ticked by default; issue #52): the 21
     AI-upscaled movies (`tools/hdmovies/`, about 270 MB) into `mw4patch-hd\`,
     which the ddraw proxy shows in place of the game's movies
@@ -42,7 +49,7 @@ One window:
 Install/uninstall run on a worker thread; the result is shown in a message
 box. If the folder is not writable (Program Files), the installer offers to
 restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
-`--full-company` and `--hd-movies` / `--no-hd-movies`).
+`--full-company`, `--coop` and `--hd-movies` / `--no-hd-movies`).
 
 **Update** re-runs install over an existing install:
 
@@ -144,6 +151,7 @@ The console waits for Enter before closing so the result can be read.
 ```text
 mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]
                        [--full-company | --no-full-company]
+                       [--hd-movies | --no-hd-movies] [--coop | --no-coop]
 mw4patch.exe uninstall [install-dir] [--yes]
 mw4patch.exe verify    [install-dir]
 mw4patch.exe info      [install-dir]
@@ -151,7 +159,8 @@ mw4patch.exe info      [install-dir]
 
 If `install-dir` is omitted, the current directory is used. Without `--mw5` /
 `--no-mw5`, install keeps the installed MW5 setting (off on a first install);
-the same for `--full-company` / `--no-full-company`. A new `--mw5` /
+the same for `--full-company` / `--no-full-company` and `--coop` /
+`--no-coop` (off on a first install). A new `--mw5` /
 `--no-mw5` also sets `[aim] track_pointer` to match; otherwise an existing
 `track_pointer` is kept, so an update never turns off the aim point on its
 own.

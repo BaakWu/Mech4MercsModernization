@@ -1301,6 +1301,69 @@ the Secondary Lance column accepts a commander, and in the mission the HUD's
 lance roster lists the secondary lancemate under the divider (Rufus, Shredder
 | Hannibal).
 
+### Co-op campaign over the LAN (`[coop] enabled=1`; issue #16, experimental)
+
+Installer option. Two or more players play the host's campaign together: the
+host is Spectre (the lance commander, the one the mission scripts follow);
+each joiner flies one of the host's campaign lancemates in that lancemate's
+'Mech and loadout. Every player needs the patch with this option.
+
+**For the players**
+
+1. Main Menu > **Co-op Campaign** (between Campaign and Credits). The host
+   presses **Host** (its pilot's current campaign); a joiner picks the
+   host's game in the **Join (LAN)** list and presses **Join**.
+2. The **Co-op Lobby** lists the lance: the host as Lance Commander, joiners
+   as lancemates with **Ready**. The host presses **Enter Campaign**; every
+   joiner's game follows into its own Command Center on the host's save (a
+   joiner who arrives later follows at once).
+3. Between missions each player uses their own screens. Travel, contracts
+   and **Launch** are the host's: a joiner's Launch says that the host
+   launches.
+4. The host picks the mission and presses **Launch**. Every game shows
+   "Starting co-op mission" while it goes through the game's own network
+   screens by itself (Cancel shows them), then all load the mission. The
+   last lancemates in the host's lance make room for the joiners.
+5. When the mission ends, each player gets the campaign's Mission
+   Debriefing; **Continue** returns to the Command Center, still connected,
+   for the next mission. The host's save stays the campaign: it is sent to
+   the joiners whenever it changes.
+
+**How it works** (`coopshare.cpp`, `coopui.cpp`, `coop.cpp`,
+`shellscript.cpp`, `src/hook/scripts/`)
+
+- *Session*: hosts are found by a UDP beacon (port 28779); a joiner keeps one
+  TCP connection to the host (port 28779) for the whole session. It carries
+  the host's save (stored as `Co-op <host>.mw4` in the joiner's pilot, the
+  newest save, so the joiner's Campaign opens it), the lobby, and the
+  mission's launch, start and end.
+- *Screens*: two new script files run in the shell's unused screen slots
+  (`MODEM_SCREEN`, `DIRECT_SCREEN`; `Shell.script` names `Modem.script` and
+  `Direct.script`, which the game does not have), plus a launch overlay.
+  They talk to the hook through `Shell_CallbackHandler` commands 900-916.
+- *Launch*: `preMission.script`'s Launch starts the network screens
+  (`START_NETWORK_SHELLS_COMMAND`) instead of the single-player game when a
+  co-op host has joiners; a watcher added to `Shell.script` does the same
+  for the joiners when the host's `LAUNCH` arrives. Small additions to the
+  network screens do what their buttons would during a co-op launch: the
+  console's Host / Connect, the host settings' Start (the game is named
+  "<host pilot> co-op"), the browser's Update and Join on that game, the
+  lobby's Ready (joiner) and Launch (host, once every joiner is ready).
+- *Mission*: the network start plays the campaign's mission with its own
+  story script, the campaign lance and the host's campaign 'Mechs (sent as
+  signed variant archives; owner decision 2026-11-19), and runs the
+  campaign's mission setup on host and joiners. The network screens keep the
+  campaign loaded only while a co-op launch is under way (other network
+  games tear it down as before). At the end the host tells the joiners;
+  each game hands the result to its campaign and stops like a single-player
+  game, so each shows its own debriefing.
+
+**Limits (experimental)**: LAN only; the joiner's MechLab and Free Market
+changes are not sent to the host yet (the host's next save replaces them);
+the joiner's debriefing is worked out from its own copy of the campaign and
+the host's save wins afterwards; solo missions stay solo; the co-op game's
+name is saved as the host's default server name.
+
 ### Vanilla campaign pilots (`[campaign] vanilla=1`; issue #48)
 
 Roster > New (Join Regiment) has a **Vanilla Campaign** checkbox right of the

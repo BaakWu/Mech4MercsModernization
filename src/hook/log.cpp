@@ -62,7 +62,10 @@ void LoadConfig() {
     g_config.debug_coop_lance = GetPrivateProfileIntW(L"debug", L"coop_lance", 0, path) != 0;
     g_config.debug_coop_mech = GetPrivateProfileIntW(L"debug", L"coop_mech", 0, path) != 0;
     g_config.debug_coop_win = GetPrivateProfileIntW(L"debug", L"coop_win", 0, path);
-    g_config.debug_coop_ui = GetPrivateProfileIntW(L"debug", L"coop_ui", 0, path) != 0;
+    // The co-op campaign menus: [coop] enabled (installer option), or the
+    // older debug key.
+    g_config.debug_coop_ui = GetPrivateProfileIntW(L"coop", L"enabled", 0, path) != 0 ||
+                             GetPrivateProfileIntW(L"debug", L"coop_ui", 0, path) != 0;
     GetPrivateProfileStringW(L"debug", L"coop_share", L"", g_config.debug_coop_share, 8, path);
     g_config.controls_mw5 = GetPrivateProfileIntW(L"controls", L"mw5", 0, path) != 0;
     g_config.throttle_decay = GetPrivateProfileIntW(L"controls", L"decay", 0, path) != 0;

@@ -27,6 +27,7 @@
 //                    PLAYERS <n> <campaign 0|1>\t<pilot>|<ready>\t...
 //                        (the host first; campaign 1: the host has gone on
 //                        into its campaign, joiners follow)
+//                    LAUNCH            (the host launched a mission: follow)
 //                    START <mission>   END <won 0|1> <end delay ms>
 //
 // A joiner stores each save as "Co-op <host pilot>.mw4", or "Co-op <host> 2"
@@ -78,6 +79,10 @@ volatile LONG g_session = 0;  // bumped on every join/leave; a client thread
                               // whose number is old ends
 char g_lost[128] = {};        // why the last session ended ("" while fine)
 volatile LONG g_ready_request = 0;  // joiner: 1 not ready, 2 ready, sent by the client thread
+// A co-op mission launch is under way (host: it launched; joiner: the host's
+// LAUNCH arrived), from the campaign's Launch until the mission ends.
+volatile bool g_launch = false;
+volatile LONG g_launch_follow = 0;  // joiner: the shell has not followed yet
 
 // The lobby as the joiner last heard it, or as the host has it.
 struct Player {
@@ -683,6 +688,14 @@ DWORD WINAPI ClientThread(LPVOID param) {
             Log("coop session: welcomed by %s\n", text);
         } else if (line.compare(0, 8, "PLAYERS ") == 0) {
             ParsePlayers(line);
+        } else if (line == "CANCEL") {
+            g_launch = false;
+            g_launch_follow = 0;
+            Log("coop session: the host cancelled the launch\n");
+        } else if (line == "LAUNCH") {
+            g_launch = true;
+            InterlockedExchange(&g_launch_follow, 1);
+            Log("coop session: the host launched a mission\n");
         } else if (sscanf_s(line.c_str(), "START %63s", text, static_cast<unsigned>(sizeof(text))) ==
                    1) {
             EnterCriticalSection(&g_lock);
@@ -900,9 +913,86 @@ void CoopShareLeave() {
     }
     g_join_pid = 0;
     g_host_campaign = false;
+    g_launch = false;
+    g_launch_follow = 0;
     EnterCriticalSection(&g_lock);
     g_player_count = 0;
     LeaveCriticalSection(&g_lock);
+}
+
+int CoopShareJoinerCount() {
+    if (!g_started || !g_hosting) {
+        return 0;
+    }
+    int n = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < kMaxPeers; ++i) {
+        n += g_peer_used[i] && g_peers[i].hello ? 1 : 0;
+    }
+    LeaveCriticalSection(&g_lock);
+    return n;
+}
+
+bool CoopShareLaunch() {
+    if (!g_started || !g_hosting || CoopShareJoinerCount() == 0) {
+        return false;
+    }
+    g_launch = true;
+    SendToAll("LAUNCH");
+    Log("coop session: launch sent to %d joiner(s)\n", CoopShareJoinerCount());
+    return true;
+}
+
+bool CoopShareLaunchActive() {
+    return g_started && g_launch && (g_hosting || g_joining);
+}
+
+void CoopShareLaunchDone() {
+    if (g_launch) {
+        Log("coop session: launch over\n");
+    }
+    g_launch = false;
+    g_launch_follow = 0;
+}
+
+void CoopShareCancelLaunch() {
+    if (!g_launch) {
+        return;
+    }
+    if (g_hosting) {
+        SendToAll("CANCEL");
+    }
+    Log("coop session: launch cancelled\n");
+    g_launch = false;
+    g_launch_follow = 0;
+}
+
+bool CoopShareTakeFollow() {
+    return g_joining && g_launch && InterlockedExchange(&g_launch_follow, 0) != 0;
+}
+
+// Whether a game in the network browser is the co-op host's: its address
+// (DirectPlay may add a port), else its name holding the host's pilot.
+bool CoopShareIsHostGame(const char* name, const char* address) {
+    if (!g_started || !g_joining) {
+        return false;
+    }
+    char ip[32];
+    char pilot[64];
+    EnterCriticalSection(&g_lock);
+    strcpy_s(ip, g_join_ip);
+    strcpy_s(pilot, g_join_host);
+    LeaveCriticalSection(&g_lock);
+    if (address && ip[0]) {
+        const char* at = strstr(address, ip);
+        if (at) {
+            const char next = at[strlen(ip)];
+            if (!(next >= '0' && next <= '9')) {
+                return true;
+            }
+        }
+    }
+    return name && pilot[0] && strstr(name, pilot) != nullptr;
 }
 
 int CoopShareRole() {

@@ -82,7 +82,7 @@ struct Config {
     bool debug_coop_lance = false;     // [debug] coop_lance: add the campaign lance to a co-op mission
     wchar_t debug_coop_share[8] = {};  // [debug] coop_share=host|join: share the host's save
     bool debug_coop_mech = false;      // [debug] coop_mech: the host plays its campaign 'Mech
-    bool debug_coop_ui = false;        // [debug] coop_ui: the Co-op Campaign menu (#16)
+    bool debug_coop_ui = false;        // [coop] enabled (or [debug] coop_ui): co-op menus (#16)
     int debug_coop_win = 0;            // [debug] coop_win=<s>: test aid, the host wins after s seconds
     bool controls_mw5 = false;  // [controls] mw5: MW5-style driving (opt-in)
     bool throttle_decay = false;  // [controls] decay: initial Throttle Decay setting
@@ -203,6 +203,15 @@ struct CoopLobbyState {
 int CoopShareLobby(CoopPlayerView* out, int max, CoopLobbyState* state);
 void CoopShareSetReady(bool ready);       // joiner
 void CoopShareEnterCampaign();            // host: joiners follow into the campaign
+int CoopShareJoinerCount();               // host: joiners in the session
+bool CoopShareLaunch();                   // host: launch a co-op mission (tells joiners)
+bool CoopShareLaunchActive();             // a co-op mission launch is under way
+void CoopShareLaunchDone();               // the co-op mission is over
+void CoopShareCancelLaunch();             // stop the automatic launch (host: joiners too)
+bool CoopShareTakeFollow();               // joiner: once, when the host launched
+bool CoopShareIsHostGame(const char* name, const char* address);  // joiner: browser row
+void CoopSetCampaignMission(const char* name);  // coop.cpp: the mission the host launches
+int CoopReadyJoiners();                   // coop.cpp: joined players ready in the lobby
 int CoopShellCommand(int* args);  // the Co-op Campaign screen's callbacks (coopui.cpp)
 
 // Sharper HUD images (hudtex.cpp, issue #27): the archive member hook passes

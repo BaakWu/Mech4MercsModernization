@@ -37,6 +37,11 @@ constexpr char kListBoxSuffix[] = "\\cm_listboxes.script";
 constexpr char kChassisSuffix[] = "\\chassis.script";
 constexpr char kMarketTarget[] = "mercsshellscripts\\mechbay\\FreeMarket.script";
 constexpr char kShellTarget[] = "mercsshellscripts\\Shell.script";
+constexpr char kPreMissionTarget[] = "mercsshellscripts\\preMission.script";
+constexpr char kConsoleTarget[] = "mercsshellscripts\\multiplayer\\MultiplayerConsole.script";
+constexpr char kHostGameTarget[] = "mercsshellscripts\\multiplayer\\HostGame1.script";
+constexpr char kGamesTarget[] = "mercsshellscripts\\multiplayer\\ListofGames.script";
+constexpr char kLobbyTarget[] = "mercsshellscripts\\NetLobby.script";
 constexpr char kMarker[] = "MW4HOOK_WINDOWED";
 
 // Entry layout (3.1c, matches the retail oracle's FUN_00413480/00413830).
@@ -510,6 +515,8 @@ std::string InstalledVersion() {
 // microstyle8bold, the smallest), over the straight part of the plate, in front of the frame
 // (depth 100; the plate is mt_unk_button at 10,475; higher depth is in front).
 int ReplaceAll(std::string* text, const std::string& from, const std::string& to);
+bool InsertInsideBlock(std::string* text, const char* anchor, const std::string& block,
+                       size_t from);
 
 // Replaces the whole line holding `anchor` with `line` (no line end).
 bool ReplaceLine(std::string* text, const char* anchor, const std::string& line) {
@@ -561,12 +568,192 @@ void InjectCoopScreen(char* data, size_t size) {
     if (text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0) {
         return;
     }
+    // A watcher takes a joiner into the network screens when the host
+    // launches a co-op mission (coopui.cpp 909), wherever in the campaign
+    // screens the joiner is.
     if (ReplaceAll(&text, "Modem.script", "MW4Coop.script") != 2 ||
-        ReplaceAll(&text, "Direct.script", "MW4CoopLobby.script") != 2) {
+        ReplaceAll(&text, "Direct.script", "MW4CoopLobby.script") != 2 ||
+        !InsertAfterLine(&text, "object shellManager = manager",
+                         "object coopWatch = coop_watch\r\n")) {
         Log("script: Shell.script Modem/Direct blocks not as expected; no co-op screens\n");
         return;
     }
+    text += "\r\ncoop_watch\r\n{\r\nGUI_CREATE\r\n{\r\nint coopT = 0\r\n}\r\n"
+            "GUI_EXECUTE\r\n{\r\ncoopT++\r\nif (coopT > 15)\r\n{\r\ncoopT = 0\r\n"
+            "if (currentScreen != LAUNCHGAME)\r\n{\r\n"
+            "if (callback($$Shell_CallbackHandler$$, 909) == 1)\r\n{\r\n"
+            "callback($$Mektek_ShellCheck$$)\r\ncallback($$Mektek_SetMixtech$$)\r\n"
+            "callback($$Mektek_SetMultiplayer$$)\r\ncallback($$Mektek_GetCrcs$$)\r\n"
+            "callback($$SetShellCommand$$, START_NETWORK_SHELLS_COMMAND)\r\n"
+            "currentScreen = LAUNCHGAME\r\n}\r\n}\r\n}\r\n}\r\n}\r\n";
     WriteBack(data, size, text, "Shell.script", "Co-op Campaign screens");
+}
+
+// ---------------------------------------------------------------------------
+// Co-op launch (#16, [debug] coop_ui=1). The host's campaign Launch starts the
+// game's network screens instead of the single-player game, and each network
+// screen does what its button would while a co-op launch is under way
+// (coopui.cpp 908-912): console Host / Connect, host settings Start, browser
+// selects the co-op host's game and joins, lobby Ready (joiner) and Launch
+// (host, once every joiner is ready).
+// ---------------------------------------------------------------------------
+bool AlreadyRewritten(const std::string& text) {
+    return text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0;
+}
+
+void InjectCoopLaunch(char* data, size_t size) {
+    std::string text(data, size);
+    if (AlreadyRewritten(text)) {
+        return;
+    }
+    if (ReplaceAll(&text, "callback($$SetShellCommand$$, START_CAMPAIGN_GAME_COMMAND)",
+                   "if (callback($$Shell_CallbackHandler$$, 908) == 1)\r\n{\r\n"
+                   "callback($$Mektek_ShellCheck$$)\r\ncallback($$Mektek_SetMixtech$$)\r\n"
+                   "callback($$Mektek_SetMultiplayer$$)\r\ncallback($$Mektek_GetCrcs$$)\r\n"
+                   "callback($$SetShellCommand$$, START_NETWORK_SHELLS_COMMAND)\r\n}\r\n"
+                   "else\r\n{\r\n"
+                   "callback($$SetShellCommand$$, START_CAMPAIGN_GAME_COMMAND)\r\n}") != 1 ||
+        // A joiner does not launch: the host does (914), and the joiner's
+        // game follows. Its Launch explains that instead.
+        !InsertBeforeLine(
+            &text, "if (nErrorCode == 1)", 0,
+            "if (callback($$Shell_CallbackHandler$$, 914) == 1)\r\n{\r\nnErrorCode = 0\r\n"
+            "play btnTriggeredSound,1\r\nunfocus\r\noError = o_ErrorScreen\r\n"
+            "oError.location = 0,0,250\r\noError.button_mode = ONE_BUTTON_MODE\r\n"
+            "oError.error_header = \"Co-op\"\r\n"
+            "oError.error_message = \"The host launches co-op missions. Your game follows "
+            "when the host presses Launch.\"\r\n"
+            "initialize(oError)\r\nactivate(oError)\r\n}\r\n")) {
+        Log("script: preMission.script launch not as expected; no co-op launch\n");
+        return;
+    }
+    WriteBack(data, size, text, "preMission.script", "co-op launch");
+}
+
+void InjectCoopConsole(char* data, size_t size) {
+    std::string text(data, size);
+    if (AlreadyRewritten(text)) {
+        return;
+    }
+    const std::string block =
+        "if (coopAuto == 0)\r\n{\r\ncoopAuto = 1\r\nint coopNet = 0\r\n"
+        "callback($$Shell_CallbackHandler$$, 910, coopNet)\r\n"
+        "if (coopNet > 0)\r\n{\r\n"
+        // The overlay that covers the network screens while they run.
+        "if (!exists(@MW4CoopWait@))\r\n{\r\n"
+        "script_run \"Content\\\\MercsShellScripts\\\\MW4CoopWait.script\", 0x1600\r\n}\r\n"
+        "$$ConnectionIndex$$ = o_connections_droplist.nselected\r\n"
+        "callback($$PreConnect$$)\r\n"
+        "if (coopNet == 1)\r\n{\r\nhost_check_update = true\r\n}\r\n"
+        "if (coopNet == 2)\r\n{\r\nconnect_check_update = true\r\n}\r\n}\r\n}\r\n";
+    if (!InsertAfterLine(&text, "int host_check_update = false", "int coopAuto = 0\r\n") ||
+        !InsertBeforeLine(&text, "if (host_check_update)", 0, block)) {
+        Log("script: MultiplayerConsole.script anchors not found; no co-op launch\n");
+        return;
+    }
+    WriteBack(data, size, text, "MultiplayerConsole.script", "co-op launch");
+}
+
+void InjectCoopHostGame(char* data, size_t size) {
+    std::string text(data, size);
+    if (AlreadyRewritten(text)) {
+        return;
+    }
+    const std::string block =
+        "if (coopStep == 0)\r\n{\r\ncoopStep = 1\r\nint coopNet = 0\r\n"
+        "callback($$Shell_CallbackHandler$$, 910, coopNet)\r\n"
+        // The game is named "<host pilot> co-op" (913), which the joiner's
+        // browser looks for; Start copies the box into $$GameName$$.
+        "if (coopNet == 1)\r\n{\r\nstring coopGame[1]\r\n"
+        "coopGame[0] = left$(\"                        \", 24)\r\n"
+        "callback($$Shell_CallbackHandler$$, 913, coopGame[])\r\n"
+        "o_server_name.boxValue = coopGame[0]\r\ninitialize(o_server_name)\r\n"
+        "mail(-777, this)\r\n}\r\n}\r\n";
+    if (!InsertInsideBlock(&text, "GUI_CREATE", "int coopStep = 0\r\n", 0) ||
+        !InsertInsideBlock(&text, "GUI_EXECUTE", block, 0) ||
+        ReplaceAll(&text, "if sender == o_Start", "if sender == o_Start or getmessage() == -777") !=
+            1) {
+        Log("script: HostGame1.script anchors not found; no co-op launch\n");
+        return;
+    }
+    WriteBack(data, size, text, "HostGame1.script", "co-op launch");
+}
+
+void InjectCoopGames(char* data, size_t size) {
+    std::string text(data, size);
+    if (AlreadyRewritten(text)) {
+        return;
+    }
+    const std::string block =
+        "if (coopNet == -1)\r\n{\r\ncoopNet = 0\r\n"
+        "callback($$Shell_CallbackHandler$$, 910, coopNet)\r\n}\r\n"
+        // A fresh list first: on a later visit the browser only refreshes
+        // the list it had, which still holds the host's previous session
+        // (joining that fails). Phase 0: wait for the browser's own refresh,
+        // then Update; 1: wait for the update; 2: look for the host's game.
+        "if (coopNet == 2 && coopPhase < 2)\r\n{\r\n"
+        "if (callback($$IsGameListUpdating$$) == 0)\r\n{\r\n"
+        "if (coopPhase == 0)\r\n{\r\ncallback($$UpdateGameList$$)\r\nGameListActive = 1\r\n}\r\n"
+        "coopPhase++\r\n}\r\n}\r\n"
+        // Once the host's game is found it is selected, and joined ~2 s later:
+        // the join reads the version from the list's row, which is filled
+        // when the row has been drawn.
+        "if (coopNet == 2 && coopPhase == 2 && coopTried == 0 && coopFound >= 0)\r\n{\r\n"
+        "coopHold++\r\n"
+        "o_list_of_servers.nSelected = coopFound\r\ncallback($$Select$$, coopFound)\r\n"
+        "if (coopHold > 20)\r\n{\r\ncoopTried = 1\r\nmail(-1000, this)\r\n}\r\n}\r\n"
+        "if (coopNet == 2 && coopPhase == 2 && coopTried == 0 && coopFound < 0)\r\n{\r\n"
+        "coopWait++\r\n"
+        "for (coopRow = 0; coopRow < $$NumberOfGames$$; coopRow++)\r\n{\r\n"
+        "if (coopFound < 0)\r\n{\r\n"
+        "if (callback($$GetGameData$$, coopRow) == 1)\r\n{\r\n"
+        // The engine variables are copied into script strings first: passed
+        // directly they do not arrive as text.
+        "coopName[0] = $$ServerName$$\r\ncoopName[1] = $$ServerIPAddress$$\r\n"
+        "if (callback($$Shell_CallbackHandler$$, 911, coopName[]) == 1)"
+        "\r\n{\r\ncoopFound = coopRow\r\n}\r\n}\r\n}\r\n}\r\n"
+        "if (coopFound < 0 && coopWait > 60)\r\n{\r\ncoopWait = 0\r\n"
+        "if (callback($$IsGameListUpdating$$) == 0)\r\n{\r\n"
+        "callback($$UpdateGameList$$)\r\nGameListActive = 1\r\n}\r\n}\r\n}\r\n";
+    if (!InsertAfterLine(&text, "int InitialUpdateCalled = 0",
+                         "int coopNet = -1\r\nint coopTried = 0\r\nint coopWait = 0\r\n"
+                         "int coopRow = 0\r\nint coopFound = -1\r\nint coopHold = 0\r\n"
+                         "int coopPhase = 0\r\nstring coopName[2]\r\n") ||
+        !InsertAfterLine(&text, "o_list_of_servers.list_size = $$NumberOfGames$$", block) ||
+        // The join compares the row's version with the game's; the row's is
+        // often still empty (read as "older"). The co-op host runs the same
+        // patched 3.1c, so a co-op join checks against its own version.
+        !InsertAfterLine(&text, "string local_version = $$LocalGameVersion$$",
+                         "if (coopNet == 2)\r\n{\r\nversion = local_version\r\n}\r\n")) {
+        Log("script: ListofGames.script anchors not found; no co-op launch\n");
+        return;
+    }
+    WriteBack(data, size, text, "ListofGames.script", "co-op launch");
+}
+
+void InjectCoopLobby(char* data, size_t size) {
+    std::string text(data, size);
+    if (AlreadyRewritten(text)) {
+        return;
+    }
+    const std::string block =
+        "if (coopNet > 0 && coopFired == 0)\r\n{\r\ncoopTick++\r\n"
+        "if (coopTick > 40)\r\n{\r\n"
+        "if (callback($$Shell_CallbackHandler$$, 912) == 1)\r\n{\r\ncoopFired = 1\r\n"
+        "if (coopNet == 1)\r\n{\r\nmail(-778, this)\r\n}\r\n"
+        "if (coopNet == 2)\r\n{\r\nmail(-779, this)\r\n}\r\n}\r\n}\r\n}\r\n";
+    if (!InsertAfterLine(&text, "callback($$Shell_CallbackHandler$$, ShellInitMPScreen)",
+                         "int coopNet = 0\r\nint coopFired = 0\r\nint coopTick = 0\r\n"
+                         "callback($$Shell_CallbackHandler$$, 910, coopNet)\r\n") ||
+        !InsertBeforeLine(&text, "if (equal$(Left$($$m_serverName$$, 4), \"+PT+\"))", 0, block) ||
+        ReplaceAll(&text, "if (sender == o_launch_button)",
+                   "if (sender == o_launch_button) or (getmessage() == -778)") != 1 ||
+        ReplaceAll(&text, "if sender == o_ready_button",
+                   "if sender == o_ready_button or getmessage() == -779") != 1) {
+        Log("script: NetLobby.script anchors not found; no co-op launch\n");
+        return;
+    }
+    WriteBack(data, size, text, "NetLobby.script", "co-op launch");
 }
 
 void InjectMainMenuBadge(char* data, size_t size) {
@@ -1013,12 +1200,22 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
                           _stricmp(name, kMainMenuTarget) == 0;
         const bool shell = GetConfig().debug_coop_ui && len == sizeof(kShellTarget) - 1 &&
                            _stricmp(name, kShellTarget) == 0;
+        auto is = [&](const char* target) {
+            return GetConfig().debug_coop_ui && len == strlen(target) &&
+                   _strnicmp(name, target, len) == 0;
+        };
+        const bool premission = is(kPreMissionTarget);
+        const bool console = is(kConsoleTarget);
+        const bool hostgame = is(kHostGameTarget);
+        const bool games = is(kGamesTarget);
+        const bool lobby = is(kLobbyTarget);
+        const bool coop_net = premission || console || hostgame || games || lobby;
         const bool list = GetConfig().mechlab_filter && EndsWithI(name, len, kListBoxSuffix);
         const bool chassis = GetConfig().mechlab_filter && EndsWithI(name, len, kChassisSuffix);
         const bool market = GetConfig().vanilla_campaign && len == sizeof(kMarketTarget) - 1 &&
                             _stricmp(name, kMarketTarget) == 0;
         if (!video && !controls && !game && !join && !menu && !list && !chassis && !market &&
-            !shell) {
+            !shell && !coop_net) {
             return;
         }
         const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
@@ -1045,6 +1242,16 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             InjectVanillaMarket(data, size);
         } else if (shell) {
             InjectCoopScreen(data, size);
+        } else if (premission) {
+            InjectCoopLaunch(data, size);
+        } else if (console) {
+            InjectCoopConsole(data, size);
+        } else if (hostgame) {
+            InjectCoopHostGame(data, size);
+        } else if (games) {
+            InjectCoopGames(data, size);
+        } else if (lobby) {
+            InjectCoopLobby(data, size);
         } else {
             InjectClassChoice(data, size);
         }

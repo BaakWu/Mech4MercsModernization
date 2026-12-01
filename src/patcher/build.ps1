@@ -71,6 +71,12 @@ $rc = @(
     ('IDR_CORE_MANIFEST RCDATA "{0}"' -f (To-RcPath (Join-Path $payload 'core.sha256'))),
     ('IDR_OPTIONS_TEMPLATE RCDATA "{0}"' -f (To-RcPath (Join-Path $payload 'options.ini')))
 ) -join "`r`n"
+# Co-op campaign screens (issue #16), in the order of kCoopScripts (main.cpp).
+$coopId = 1900
+foreach ($name in 'MW4Coop.script', 'MW4CoopLobby.script', 'MW4CoopWait.script') {
+    $rc += "`r`n" + ('{0} RCDATA "{1}"' -f $coopId, (To-RcPath (Join-Path $repo "src\hook\scripts\$name")))
+    $coopId++
+}
 $movies = @()
 if ($HdMovies -and (Test-Path -LiteralPath $HdMovies -PathType Container)) {
     $movies = @(Get-ChildItem -LiteralPath $HdMovies -Filter '*.mp4' -File | Sort-Object Name)

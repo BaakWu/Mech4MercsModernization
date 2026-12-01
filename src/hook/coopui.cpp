@@ -23,6 +23,23 @@
 //   906 CoopSetReady(int ready)   joiner
 //   907 CoopEnterCampaign()       host: joiners follow
 //
+// The co-op launch: the campaign's Launch (preMission.script) and the game's
+// own network screens get small in-memory additions (shellscript.cpp) that
+// do what their buttons do while a co-op launch is under way:
+//   908 CoopLaunch() -> 1        host's Launch: arm the launch, tell the
+//                                joiners; the screen then starts the network
+//                                screens instead of the single-player game
+//   909 CoopFollow() -> 1        Shell.script watcher, joiner: once, when the
+//                                host launched (start the network screens)
+//   910 CoopNetRole(int role)    1 host / 2 joiner while a launch is under way
+//   911 CoopIsHostGame(name, address) -> 1   browser row is the host's game
+//   912 CoopLobbyGo() -> 1       lobby: host - every joiner is in and ready;
+//                                joiner - always (it readies at once)
+//   913 CoopGameName(string name[1])  host settings: the game's name
+//   914 CoopIsJoiner() -> 1      a joiner's Launch explains that the host launches
+//   915 CoopLaunchStatus(string status[2])  MW4CoopWait.script's lines
+//   916 CoopCancelLaunch()       its Cancel
+//
 // Strings are written into the script's own buffers, never past the length
 // the script gave them (the script fills them with spaces first).
 #include "hook.h"
@@ -41,6 +58,15 @@ constexpr int kCoopLeave = 904;
 constexpr int kCoopGetLobby = 905;
 constexpr int kCoopSetReady = 906;
 constexpr int kCoopEnterCampaign = 907;
+constexpr int kCoopLaunch = 908;
+constexpr int kCoopFollow = 909;
+constexpr int kCoopNetRole = 910;
+constexpr int kCoopIsHostGame = 911;
+constexpr int kCoopLobbyGo = 912;
+constexpr int kCoopGameName = 913;
+constexpr int kCoopIsJoiner = 914;  // -> 1: this game joined a co-op session (its Launch waits)
+constexpr int kCoopLaunchStatus = 915;  // (string status[2]): the launch overlay's lines
+constexpr int kCoopCancelLaunch = 916;  // the overlay's Cancel
 constexpr int kLobbyRows = 8;
 constexpr int kRows = 6;
 
@@ -52,6 +78,56 @@ int g_row_count = 0;
 int* IntRef(int arg) {
     if (arg > 0x10000 && !IsBadWritePtr(reinterpret_cast<void*>(arg), sizeof(int))) {
         return reinterpret_cast<int*>(arg);
+    }
+    return nullptr;
+}
+
+// A script string argument: the characters, or a pointer to them.
+const char* ScriptText(int arg) {
+    auto ok = [](const char* p) {
+        if (!p || IsBadReadPtr(p, 1)) {
+            return false;
+        }
+        for (int i = 0; i < 128; ++i) {
+            if (IsBadReadPtr(p + i, 1)) {
+                return false;
+            }
+            if (!p[i]) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const char* direct = reinterpret_cast<const char*>(arg);
+    if (arg > 0x10000 && ok(direct) && static_cast<unsigned char>(direct[0]) >= 0x20) {
+        return direct;
+    }
+    if (arg > 0x10000 && !IsBadReadPtr(direct, 4)) {
+        const char* indirect = *reinterpret_cast<const char* const*>(direct);
+        if (ok(indirect)) {
+            return indirect;
+        }
+    }
+    return nullptr;
+}
+
+// Element i of a script string array (an array of char pointers).
+const char* ArrayText(int arg, int i) {
+    char* const* items = reinterpret_cast<char* const*>(arg);
+    if (!items || IsBadReadPtr(items + i, sizeof(char*))) {
+        return nullptr;
+    }
+    const char* p = items[i];
+    if (!p || IsBadReadPtr(p, 1)) {
+        return nullptr;
+    }
+    for (int k = 0; k < 128; ++k) {
+        if (IsBadReadPtr(p + k, 1)) {
+            return nullptr;
+        }
+        if (!p[k]) {
+            return p;
+        }
     }
     return nullptr;
 }
@@ -263,6 +339,119 @@ int CoopShellCommand(int* args) {
         case kCoopEnterCampaign:
             CoopShareEnterCampaign();
             return 1;
+        case kCoopLaunch: {
+            if (CoopShareRole() != 1 || CoopShareJoinerCount() == 0) {
+                return 0;  // not hosting, or nobody joined: a normal launch
+            }
+            // The campaign's selected mission (shell+0x40970, a game string
+            // whose first field is the text).
+            const unsigned char* shell = *reinterpret_cast<unsigned char**>(0x0103D850);
+            const char* name =
+                shell ? *reinterpret_cast<const char* const*>(shell + 0x40970) : nullptr;
+            if (!name || IsBadReadPtr(name, 1)) {
+                Log("coop ui: launch: no campaign mission selected\n");
+                return 0;
+            }
+            CoopSetCampaignMission(name);
+            return CoopShareLaunch() ? 1 : 0;
+        }
+        case kCoopFollow:
+            if (CoopShareTakeFollow()) {
+                Log("coop ui: following the host's launch into the network screens\n");
+                return 1;
+            }
+            return 0;
+        case kCoopNetRole: {
+            // 0 also once the mission runs (the game loop at 0x01240974 is the
+            // mission's, 0x0052EBA0): the launch overlay then ends itself
+            // instead of staying on screen in the mission.
+            const bool in_mission = *reinterpret_cast<const uintptr_t*>(0x01240974) == 0x0052EBA0;
+            const int role = CoopShareLaunchActive() && !in_mission ? CoopShareRole() : 0;
+            if (int* p = IntRef(args[1])) {
+                *p = role;
+            }
+            static int last = -1;
+            if (role != last) {
+                last = role;
+                Log("coop ui: network screens see co-op role %d\n", role);
+            }
+            return role;
+        }
+        case kCoopIsHostGame: {
+            // A string array: [0] the game's name, [1] its address.
+            const char* name = ArrayText(args[1], 0);
+            const char* address = ArrayText(args[1], 1);
+            const bool yes = CoopShareIsHostGame(name, address);
+            static int logged = 0;
+            if (logged < 20) {
+                ++logged;
+                Log("coop ui: browser game \"%s\" at \"%s\": %s\n", name ? name : "?",
+                    address ? address : "?", yes ? "the co-op host" : "other");
+            }
+            return yes ? 1 : 0;
+        }
+        case kCoopIsJoiner:
+            return CoopShareRole() == 2 ? 1 : 0;
+        case kCoopLaunchStatus: {
+            // The overlay's two lines (MW4CoopWait.script).
+            CoopPlayerView players[kLobbyRows];
+            CoopLobbyState st = {};
+            CoopShareLobby(players, kLobbyRows, &st);
+            char line1[128] = "";
+            char line2[160] = "";
+            if (st.role == 1) {
+                const int want = CoopShareJoinerCount();
+                const int ready = CoopReadyJoiners();
+                if (want > 0 && ready >= want) {
+                    strcpy_s(line1, "Starting the mission...");
+                } else {
+                    sprintf_s(line1, "Waiting for %d of %d player%s to connect", want - ready,
+                              want, want == 1 ? "" : "s");
+                }
+                strcpy_s(line2, "Your lancemates' games are joining yours on the network.");
+            } else {
+                sprintf_s(line1, "Joining %s's mission...", st.host[0] ? st.host : "the host");
+                strcpy_s(line2, "You fly a lancemate's 'Mech in the host's campaign mission.");
+            }
+            PutString(args[1], 0, line1);
+            PutString(args[1], 1, line2);
+            return 1;
+        }
+        case kCoopCancelLaunch:
+            CoopShareCancelLaunch();
+            return 1;
+        case kCoopGameName: {
+            // The co-op game's name, "<host pilot> co-op" (at most 24, the
+            // host screen's limit), written without padding.
+            char name[25];
+            sprintf_s(name, "%.17s co-op", CurrentPilotName());
+            char** items = reinterpret_cast<char**>(args[1]);
+            if (items && !IsBadReadPtr(items, sizeof(char*)) && items[0] &&
+                !IsBadReadPtr(items[0], 1)) {
+                const size_t room = strnlen(items[0], 256);
+                if (room && !IsBadWritePtr(items[0], room + 1)) {
+                    strncpy_s(items[0], room + 1, name, _TRUNCATE);
+                }
+            }
+            Log("coop ui: co-op game name \"%s\"\n", name);
+            return 1;
+        }
+        case kCoopLobbyGo: {
+            if (!CoopShareLaunchActive()) {
+                return 0;
+            }
+            if (CoopShareRole() == 2) {
+                return 1;
+            }
+            const int want = CoopShareJoinerCount();
+            const int ready = CoopReadyJoiners();
+            static int last = -1;
+            if (ready != last) {
+                last = ready;
+                Log("coop ui: lobby: %d of %d joiner(s) ready\n", ready, want);
+            }
+            return want > 0 && ready >= want ? 1 : 0;
+        }
         default:
             Log("coop ui: unknown command %d\n", cmd);
             return 0;

@@ -925,6 +925,39 @@ int InstalledFullCompany(const std::wstring& install) {
     return InstalledIniInt(install, L"campaign", L"full_company");
 }
 
+// [coop] enabled: the co-op campaign over the LAN (issue #16).
+int InstalledCoop(const std::wstring& install) {
+    return InstalledIniInt(install, L"coop", L"enabled");
+}
+
+// The co-op campaign's screens, new script files the game reads from
+// Content\MercsShellScripts (resources from IDR_COOP_SCRIPT_BASE, in order).
+constexpr const char* kCoopScripts[] = {"MW4Coop.script", "MW4CoopLobby.script",
+                                        "MW4CoopWait.script"};
+constexpr const wchar_t* kCoopDir = L"Content\\MercsShellScripts";
+
+// Removes the co-op screens an install record lists ("coop.<name>" = hash);
+// a file that was changed since is left alone.
+void RemoveRecordedCoop(const std::wstring& install,
+                        const std::map<std::string, std::string>& record) {
+    const std::wstring dir = Join(install, kCoopDir);
+    int removed = 0;
+    for (const auto& pair : record) {
+        if (pair.first.rfind("coop.", 0) != 0) {
+            continue;
+        }
+        const std::wstring path = Join(dir, Utf8ToWide(pair.first.substr(5)));
+        std::string actual;
+        if (FileExists(path) && Sha256File(path, actual) && actual == pair.second &&
+            DeleteFileW(path.c_str())) {
+            ++removed;
+        }
+    }
+    if (removed) {
+        Print(L"Removed %d co-op screen file(s)\n", removed);
+    }
+}
+
 // The upscaled movies component (issue #52): 1 / 0 from the install record,
 // -1 when the patch is not installed or the record predates the option.
 int InstalledHdMovies(const std::wstring& install) {
@@ -1002,8 +1035,10 @@ void SetIniValue(std::string& text, const std::string& section, const std::strin
 // (Options > Game, saved in mw4hook.ini) is kept across re-installs.
 // movies: the upscaled movies (issue #52); -1 = keep the installed choice
 // (on for a first install). Ignored by a build without movies.
+// coop: the co-op campaign (issue #16); -1 = keep the installed choice (off
+// on a first install).
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
-                   int movies = -1) {
+                   int movies = -1, int coop = -1) {
     Print(L"mw4patch %ls - install\n", kToolVersion);
     Print(L"Install: %ls\n\n", install.c_str());
 
@@ -1057,6 +1092,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         const bool use_mw5 = mw5 >= 0 ? mw5 != 0 : installed_mw5 == 1;
         const bool use_company =
             company >= 0 ? company != 0 : InstalledFullCompany(install) == 1;
+        const bool use_coop = coop >= 0 ? coop != 0 : InstalledCoop(install) == 1;
         const std::wstring existing = Join(install, kIniName);
         const int decay = FileExists(existing)
                               ? static_cast<int>(GetPrivateProfileIntW(L"controls", L"decay", 0,
@@ -1075,6 +1111,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
             mw5_unchanged && installed_track >= 0 ? installed_track != 0 : use_mw5;
         SetIniValue(text, "aim", "track_pointer", use_track ? "1" : "0");
         SetIniValue(text, "campaign", "full_company", use_company ? "1" : "0");
+        SetIniValue(text, "coop", "enabled", use_coop ? "1" : "0");
         // Player tuning kept from an existing install.
         if (FileExists(existing)) {
             for (const wchar_t* key : {L"sensitivity", L"marker", L"gyro", L"gyro_carry", L"auto_center"}) {
@@ -1093,7 +1130,9 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         Print(L"MechWarrior 5-style controls: %ls\n", use_mw5 ? L"on" : L"off");
         Print(L"Mouse aim point and Gyro Aim: %ls\n", use_track ? L"on" : L"off");
         Print(L"Full company in campaign missions: %ls\n", use_company ? L"on" : L"off");
+        Print(L"Co-op campaign (LAN): %ls\n", use_coop ? L"on" : L"off");
     }
+    const bool useCoop = coop >= 0 ? coop != 0 : InstalledCoop(install) == 1;
     std::string dinputHash;
     std::string ddrawHash;
     std::string iniHash;
@@ -1349,6 +1388,33 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         }
     }
 
+    // The co-op campaign's screens (issue #16).
+    std::map<std::string, std::string> coopRecord;
+    if (useCoop) {
+        const std::wstring dir = Join(install, kCoopDir);
+        for (size_t i = 0; i < sizeof(kCoopScripts) / sizeof(kCoopScripts[0]); ++i) {
+            const BYTE* data = nullptr;
+            DWORD size = 0;
+            std::string hash;
+            const std::wstring path = Join(dir, Utf8ToWide(kCoopScripts[i]));
+            const std::wstring temp = path + L".mw4patch-new";
+            if (!ResourceView(IDR_COOP_SCRIPT_BASE + static_cast<int>(i), &data, &size) ||
+                !Sha256Bytes(data, size, hash) || !WriteFileAll(temp, data, size) ||
+                !MoveFileExW(temp.c_str(), path.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW(temp.c_str());
+                PrintError(L"error: could not install %ls\\%hs\n", kCoopDir, kCoopScripts[i]);
+                Rollback(install, state);
+                return 1;
+            }
+            state.moviesWritten.push_back(path);  // removed again on a rollback
+            coopRecord[std::string("coop.") + kCoopScripts[i]] = hash;
+        }
+        Print(L"Co-op campaign screens installed in %ls\n", kCoopDir);
+    } else if (updating) {
+        RemoveRecordedCoop(install, oldRecord);
+    }
+
     if (!CreateWindowedShortcut(install, kShortcutName, error)) {
         PrintError(L"warning: %ls\n", error.c_str());
     } else {
@@ -1414,6 +1480,8 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         record["hd_dir_created"] = "1";
     }
     record.insert(movieRecord.begin(), movieRecord.end());
+    record["coop"] = useCoop ? "1" : "0";
+    record.insert(coopRecord.begin(), coopRecord.end());
     if (state.shortcutWritten) {
         record["file.shortcut"] = WideToUtf8(kShortcutName);
     }
@@ -1585,6 +1653,7 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     // Upscaled movies the patch installed (#52); the player's own are kept.
     if (haveRecord) {
         RemoveRecordedMovies(install, record);
+        RemoveRecordedCoop(install, record);  // the co-op screens (#16)
     }
     // The game's imagehlp.dll, set aside on install (#35).
     if (RestoreImagehlp(install)) {
@@ -1765,7 +1834,8 @@ void PrintUsage() {
     Print(L"Usage:\n");
     Print(L"  mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]\n"
           L"                         [--full-company | --no-full-company]\n"
-          L"                         [--hd-movies | --no-hd-movies]\n");
+          L"                         [--hd-movies | --no-hd-movies]\n"
+          L"                         [--coop | --no-coop]\n");
     Print(L"  mw4patch.exe uninstall [install-dir] [--yes]\n");
     Print(L"  mw4patch.exe verify    [install-dir]\n");
     Print(L"  mw4patch.exe info      [install-dir]\n");
@@ -1930,6 +2000,7 @@ enum : int {
     kIdClose,
     kIdMovies,  // after the others: the regression test uses the IDs above
     kIdPlay,
+    kIdCoop,
 };
 constexpr UINT kMsgLog = WM_APP + 1;   // lParam: heap string (free())
 constexpr UINT kMsgDone = WM_APP + 2;  // wParam: result, lParam: 1 install, 2 uninstall
@@ -1941,6 +2012,7 @@ HWND g_status = nullptr;
 HWND g_mw5 = nullptr;
 HWND g_company = nullptr;
 HWND g_movies = nullptr;
+HWND g_coop = nullptr;
 HWND g_play = nullptr;
 bool g_has_movies = false;  // this build embeds the upscaled movies
 // The folder the optional checkboxes were last set for: a different folder
@@ -2020,9 +2092,12 @@ void UpdateState() {
                      InstalledFullCompany(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK,
                      g_has_movies && InstalledHdMovies(dir) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_coop, BM_SETCHECK, InstalledCoop(dir) == 1 ? BST_CHECKED : BST_UNCHECKED,
+                     0);
     } else if (new_folder) {
         SendMessageW(g_mw5, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(g_coop, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK, g_has_movies ? BST_CHECKED : BST_UNCHECKED, 0);
     }
     g_choices_dir = dir;
@@ -2033,6 +2108,7 @@ void UpdateState() {
     EnableWindow(g_folder, !g_busy);
     EnableWindow(g_mw5, !g_busy);
     EnableWindow(g_company, !g_busy);
+    EnableWindow(g_coop, !g_busy);
     EnableWindow(g_movies, g_has_movies && !g_busy);
     EnableWindow(g_play, g_installed && !g_busy);
 }
@@ -2113,6 +2189,9 @@ bool RestartAsAdmin(const std::wstring& dir) {
     if (SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         params += L" --full-company";
     }
+    if (SendMessageW(g_coop, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        params += L" --coop";
+    }
     params += SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-movies"
                                                                        : L" --no-hd-movies";
     SHELLEXECUTEINFOW info{};
@@ -2146,13 +2225,14 @@ void Run(int action) {
     const bool mw5 = SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool company = SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool movies = SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool coop = SendMessageW(g_coop, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_busy = true;
     UpdateState();
     SetWindowTextW(g_log, L"");
-    std::thread([dir, mw5, company, movies, action]() {
+    std::thread([dir, mw5, company, movies, coop, action]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         const int result = action == 1 ? CommandInstall(dir, true, mw5 ? 1 : 0, company ? 1 : 0,
-                                                        movies ? 1 : 0)
+                                                        movies ? 1 : 0, coop ? 1 : 0)
                                        : CommandUninstall(dir, true);
         CoUninitialize();
         PostMessageW(g_wnd, kMsgDone, static_cast<WPARAM>(result), action);
@@ -2194,6 +2274,10 @@ void Finished(int result, int action) {
         text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
                 L"in high resolution";
     }
+    if (SendMessageW(g_coop, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        text += L"\n\x2022 Co-op campaign: Main Menu > Co-op Campaign; one player hosts their "
+                L"campaign, the others join over the LAN (all need the patch with co-op)";
+    }
     text += L"\n\nPress Play to start the game.";
     MessageBoxW(g_wnd, text.c_str(), L"Installed", MB_OK | MB_ICONINFORMATION);
 }
@@ -2208,7 +2292,7 @@ HWND Child(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, i
 }
 
 void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool initial_company,
-                    bool initial_movies) {
+                    bool initial_movies, bool initial_coop) {
     // The initial choices belong to the initial folder (passed on an
     // administrator restart, or read from its install).
     g_choices_dir = initial_dir;
@@ -2227,7 +2311,7 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                      kIdBrowse);
     g_status = Child(L"STATIC", L"", 0, 16, 126, 580, 20, kIdStatus);
 
-    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 318, 0);
+    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 376, 0);
     HWND windowed = Child(L"BUTTON", L"Windowed mode and display fixes (required)",
                           BS_AUTOCHECKBOX, 30, 176, 550, 20, kIdWindowed);
     SendMessageW(windowed, BM_SETCHECK, BST_CHECKED, 0);
@@ -2277,16 +2361,23 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
           L"The intros, campaign movies and menu loops in high resolution (AI-upscaled from "
           L"the originals). The game's own movies stay as they are.",
           0, 50, 433, 530, 32, 0);
+    g_coop = Child(L"BUTTON", L"Co-op campaign over the LAN (optional, experimental)",
+                   WS_TABSTOP | BS_AUTOCHECKBOX, 30, 470, 550, 20, kIdCoop);
+    SendMessageW(g_coop, BM_SETCHECK, initial_coop ? BST_CHECKED : BST_UNCHECKED, 0);
+    Child(L"STATIC",
+          L"Main Menu > Co-op Campaign: host your campaign, friends on your network join as "
+          L"lancemates and fly its missions with you. Every player needs it ticked.",
+          0, 50, 491, 530, 32, 0);
 
     g_log = Child(L"EDIT", L"",
-                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 484,
+                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 542,
                   580, 114, kIdLog, g_mono);
-    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 610, 96, 30, kIdPlay);
-    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 610, 96, 30,
+    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 668, 96, 30, kIdPlay);
+    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 668, 96, 30,
                       kIdInstall);
     g_uninstall =
-        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 610, 96, 30, kIdUninstall);
-    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 610, 96, 30, kIdClose);
+        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 668, 96, 30, kIdUninstall);
+    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 668, 96, 30, kIdClose);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -2367,6 +2458,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     std::wstring dir;
     bool mw5 = false;
     bool company = false;
+    bool coop = false;
     int movies = -1;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -2377,6 +2469,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             mw5 = true;
         } else if (_wcsicmp(argv[i], L"--full-company") == 0) {
             company = true;
+        } else if (_wcsicmp(argv[i], L"--coop") == 0) {
+            coop = true;
         } else if (_wcsicmp(argv[i], L"--hd-movies") == 0) {
             movies = 1;
         } else if (_wcsicmp(argv[i], L"--no-hd-movies") == 0) {
@@ -2391,6 +2485,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (!dir.empty()) {
             mw5 = InstalledMw5(dir) == 1;
             company = InstalledFullCompany(dir) == 1;
+            coop = InstalledCoop(dir) == 1;
         }
     }
     // Movies: on unless the install there has them switched off.
@@ -2424,7 +2519,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"MW4ModernizationPatchSetup";
     RegisterClassExW(&wc);
 
-    RECT rect = {0, 0, gui::S(612), gui::S(656)};
+    RECT rect = {0, 0, gui::S(612), gui::S(714)};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&rect, style, FALSE);
     const int width = rect.right - rect.left;
@@ -2434,7 +2529,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                  (GetSystemMetrics(SM_CYSCREEN) - height) / 2, width, height,
                                  nullptr, nullptr, instance, nullptr);
     g_output_sink = gui::Sink;
-    gui::CreateControls(dir, mw5, company, movies != 0);
+    gui::CreateControls(dir, mw5, company, movies != 0, coop);
     gui::UpdateState();
     ShowWindow(gui::g_wnd, show);
     UpdateWindow(gui::g_wnd);
@@ -2473,6 +2568,7 @@ int wmain(int argc, wchar_t** argv) {
     int mw5 = -1;
     int company = -1;
     int movies = -1;
+    int coop = -1;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -2486,6 +2582,10 @@ int wmain(int argc, wchar_t** argv) {
             company = 1;
         } else if (arg == L"--no-full-company") {
             company = 0;
+        } else if (arg == L"--coop") {
+            coop = 1;
+        } else if (arg == L"--no-coop") {
+            coop = 0;
         } else if (arg == L"--hd-movies") {
             movies = 1;
         } else if (arg == L"--no-hd-movies") {
@@ -2513,7 +2613,7 @@ int wmain(int argc, wchar_t** argv) {
     install = NormalizePath(install);
 
     if (command == L"install") {
-        int result = CommandInstall(install, assumeYes, mw5, company, movies);
+        int result = CommandInstall(install, assumeYes, mw5, company, movies, coop);
         CoUninitialize();
         return result;
     }

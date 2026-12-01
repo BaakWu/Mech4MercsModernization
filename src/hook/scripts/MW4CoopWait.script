@@ -1,0 +1,122 @@
+// MechWarrior 4 Mercenaries Modernization Patch: co-op launch overlay (issue #16).
+//
+// Installed as Content\MercsShellScripts\MW4CoopWait.script. While a co-op
+// mission launch runs through the game's own network screens (the hook
+// presses their buttons; shellscript.cpp), this covers them with a short
+// status. It ends itself when the launch is over (the mission starts, or it is
+// cancelled). Cancel stops the automatic launch and shows the network screens.
+// Data from the hook (coopui.cpp): Shell_CallbackHandler 910, 915, 916.
+
+#include "Content\\MercsShellScripts\\stddefs.h"
+#include "Content\\MercsShellScripts\\ScriptStrings.h"
+#include "Content\\MercsShellScripts\\ShellFunctionHeaders.hpp"
+#include "Content\\MercsShellScripts\\buttons.script"
+
+#define COOP_NETROLE		910
+#define COOP_LAUNCHSTATUS	915
+#define COOP_CANCELLAUNCH	916
+
+main
+{
+	GUI_CREATE
+	{
+		setresource("ScriptStrings_MERCS.dll")
+		object screen = o_CoopWait
+		initialize(screen)
+	}
+}
+
+o_CoopWait
+{
+	GUI_CREATE
+	{
+		location = 0, 0, 240
+		region = 0, 0 to 800, 600
+		framerate = 10
+
+		font3d headfont = FPATH localize$(IDS_MICROSTYLE14BOLDEXT)
+		font3d textfont = FPATH localize$(IDS_MICROSTYLE10BOLDEXT)
+		font3d smallfont = FPATH localize$(IDS_MICROSTYLE8BOLDEXT)
+
+		string pad = "                                                            "
+		string status[2]
+		status[0] = pad pad
+		status[1] = pad pad
+		int role = 0
+		int tick = 0
+		int seconds = 0
+		int frames = 0
+
+		object cancelButton = s_multistatepane
+		cancelButton.file = WPATH "button_reg_138x23_3state.tga"
+		cancelButton.total_states = 3
+		cancelButton.text = "Cancel"
+		cancelButton.location = 331, 380, 250
+		initialize(cancelButton)
+
+		callback($$Shell_CallbackHandler$$, COOP_LAUNCHSTATUS, status[])
+	}
+
+	GUI_EXECUTE
+	{
+		frames++
+		if (frames >= 10)
+		{
+			frames = 0
+			seconds++
+		}
+		tick++
+		if (tick >= 5)
+		{
+			tick = 0
+			role = 0
+			callback($$Shell_CallbackHandler$$, COOP_NETROLE, role)
+			if (role == 0)
+			{
+				script_end
+			}
+			callback($$Shell_CallbackHandler$$, COOP_LAUNCHSTATUS, status[])
+		}
+	}
+
+	GUI_DRAW
+	{
+		setpencolor(0, 0, 0, 255)
+		drawrect 0, 0 to 800, 600
+
+		setpencolor(40, 160, 70, 255)
+		drawrect 199, 199 to 601, 421
+		setpencolor(8, 30, 14, 255)
+		drawrect 200, 200 to 600, 420
+
+		print3d_attributes = headfont, 0xffff7200, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 220, 215 to 590, 245
+		print3d_position = 220, 215
+		print3d "STARTING CO-OP MISSION"
+
+		print3d_attributes = textfont, 0xffffffff, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 220, 265 to 590, 290
+		print3d_position = 220, 265
+		print3d status[0]
+
+		print3d_attributes = smallfont, 0xffc4c4c4, 1, 1, 1, 0, 0, just_left
+		print3d_margins = 220, 295 to 590, 360
+		print3d_position = 220, 295
+		print3d status[1]
+		if (seconds > 60)
+		{
+			print3d_margins = 220, 335 to 590, 370
+			print3d_position = 220, 335
+			print3d "This is taking a while. Cancel shows the network screens."
+		}
+	}
+
+	GUI_MAILBOX
+	{
+		if (sender == cancelButton)
+		{
+			callback($$Shell_CallbackHandler$$, COOP_CANCELLAUNCH)
+			script_end
+		}
+	}
+}
