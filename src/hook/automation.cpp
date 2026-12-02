@@ -146,6 +146,12 @@ void Execute(const std::string& line) {
             if (ShellToClient(x, y, &mapped)) {
                 x = mapped.x;
                 y = mapped.y;
+            } else if (Reforged() && ClientOrigin(&origin, &size)) {
+                // MW4Engine shows the 800x600 shell 4:3, centred in the client.
+                const int w = (std::min)(static_cast<int>(size.cx), MulDiv(size.cy, 4, 3));
+                const int h = MulDiv(w, 3, 4);
+                x = (size.cx - w) / 2 + MulDiv(x, w, 800);
+                y = (size.cy - h) / 2 + MulDiv(y, h, 600);
             } else if (ClientOrigin(&origin, &size)) {
                 x = MulDiv(x, size.cx, 800);
                 y = MulDiv(y, size.cy, 600);
@@ -376,11 +382,89 @@ DWORD WINAPI AutomationThread(LPVOID) {
 
 }  // namespace
 
+namespace {
+
+// Under Reforged the game's cursor imports lead into MW4Engine, which calls
+// the real functions through its own pointers, so our import patches
+// (cursor.cpp) never see a call. With automation on, user32's own
+// GetCursorPos / SetCursorPos are detoured instead: the virtual cursor feeds
+// MW4Engine's mapping and the real cursor is never moved (test only).
+using CursorGet_t = BOOL(WINAPI*)(LPPOINT);
+using CursorSet_t = BOOL(WINAPI*)(int, int);
+CursorGet_t g_real_get_cursor = nullptr;
+CursorSet_t g_real_set_cursor = nullptr;
+BOOL WINAPI Auto_GetCursorPos(LPPOINT point) {
+    POINT client{};
+    HWND hwnd = GameWindow();
+    if (point && hwnd && AutomationCursor(&client)) {
+        POINT origin = {0, 0};
+        ClientToScreen(hwnd, &origin);
+        point->x = origin.x + client.x;
+        point->y = origin.y + client.y;
+        return TRUE;
+    }
+    return g_real_get_cursor(point);
+}
+
+BOOL WINAPI Auto_SetCursorPos(int x, int y) {
+    HWND hwnd = GameWindow();
+    if (hwnd) {
+        POINT origin = {0, 0};
+        ClientToScreen(hwnd, &origin);
+        if (AutomationSetCursor({x - origin.x, y - origin.y})) {
+            return TRUE;
+        }
+    }
+    return g_real_set_cursor(x, y);
+}
+
+// Bytes that can be moved to a trampoline as they are: "mov edi,edi; push
+// ebp; mov ebp,esp" (5), "jmp dword ptr [absolute]" (6, Windows 11's
+// SetCursorPos), or another module's jmp rel32 (5, InstallDetour chains it).
+size_t MovablePrologue(const unsigned char* code) {
+    static const unsigned char kFrame[] = {0x8B, 0xFF, 0x55, 0x8B, 0xEC};
+    if (!code) {
+        return 0;
+    }
+    if (memcmp(code, kFrame, sizeof(kFrame)) == 0 || code[0] == 0xE9) {
+        return 5;
+    }
+    if (code[0] == 0xFF && code[1] == 0x25) {
+        return 6;
+    }
+    return 0;
+}
+
+void InstallReforgedCursor() {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    auto* get = user32 ? reinterpret_cast<unsigned char*>(GetProcAddress(user32, "GetCursorPos")) : nullptr;
+    auto* set = user32 ? reinterpret_cast<unsigned char*>(GetProcAddress(user32, "SetCursorPos")) : nullptr;
+    const size_t get_len = MovablePrologue(get);
+    const size_t set_len = MovablePrologue(set);
+    if (!get_len || !set_len) {
+        Log("auto: user32 cursor functions not recognised (%02x %02x / %02x %02x); "
+            "no virtual cursor under Reforged\n",
+            get ? get[0] : 0, get ? get[1] : 0, set ? set[0] : 0, set ? set[1] : 0);
+        return;
+    }
+    InstallDetour(get, get_len, reinterpret_cast<void*>(&Auto_GetCursorPos),
+                  reinterpret_cast<void**>(&g_real_get_cursor));
+    InstallDetour(set, set_len, reinterpret_cast<void*>(&Auto_SetCursorPos),
+                  reinterpret_cast<void**>(&g_real_set_cursor));
+    Log("auto: virtual cursor through user32 (Reforged) %s\n",
+        g_real_get_cursor && g_real_set_cursor ? "ok" : "FAILED");
+}
+
+}  // namespace
+
 void AutomationInit() {
     if (!GetConfig().debug_automation) {
         return;
     }
     InitializeCriticalSection(&g_lock);
+    if (Reforged()) {
+        InstallReforgedCursor();
+    }
     HANDLE thread = CreateThread(nullptr, 0, AutomationThread, nullptr, 0, nullptr);
     if (thread) {
         CloseHandle(thread);
