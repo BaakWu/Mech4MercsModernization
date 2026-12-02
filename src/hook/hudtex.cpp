@@ -312,10 +312,12 @@ int g_replaced = 0;
 
 constexpr int kChassis = 128;
 constexpr DWORD kD3fHeader = 1625;
-constexpr DWORD kD3fSize = kD3fHeader + 256 * 256;
 
 struct D3fFont {
     std::vector<unsigned char> data;  // the .d3f file
+    int k = 1;                        // glyph sheet = 256k x 256k texels; the
+                                      // tables stay in 256 units (MW4Engine's
+                                      // fonts are k = 4, issue #64)
     int cell = 0;                     // glyph cell height (rows)
     int cap_top = 0;                  // rows of a capital in the cell
     int cap_bottom = 0;
@@ -335,8 +337,19 @@ const unsigned char* D3fTable(const D3fFont& f, int which) {
     return f.data.data() + 0x155 + 256 * which;  // x, y, width, before, after
 }
 
+// 256k x 256k glyph sheet for a file of this size: k, or 0.
+int SheetScale(DWORD size) {
+    for (int k = 1; k <= 8; k *= 2) {
+        if (size == kD3fHeader + static_cast<DWORD>(256 * k) * (256 * k)) {
+            return k;
+        }
+    }
+    return 0;
+}
+
 void CaptureFont(const char* name, int len, const unsigned char* data, DWORD size) {
-    if (len < 16 || size != kD3fSize || memcmp(data, "D3F4", 4) != 0 ||
+    const int k = SheetScale(size);
+    if (len < 16 || !k || memcmp(data, "D3F4", 4) != 0 ||
         _strnicmp(name + len - 11, "boldext.d3f", 11) != 0) {
         return;
     }
@@ -348,6 +361,7 @@ void CaptureFont(const char* name, int len, const unsigned char* data, DWORD siz
         return;
     }
     D3fFont font;
+    font.k = k;
     font.data.assign(data, data + size);
     font.cell = *reinterpret_cast<const int*>(data + 0x50) >> 8;  // row spacing
     if (font.cell < 6 || font.cell > 64) {
@@ -362,7 +376,8 @@ void CaptureFont(const char* name, int len, const unsigned char* data, DWORD siz
     for (int r = 0; r < font.cell; ++r) {
         for (int c = 0; c < w['H']; ++c) {
             const int ty = y['H'] + r, tx = x['H'] + c;
-            if (ty < 256 && tx < 256 && tex[ty * 256 + tx] > 128) {
+            const int side = 256 * k;
+            if (ty < 256 && tx < 256 && tex[(ty * k + k / 2) * side + tx * k + k / 2] > 128) {
                 if (top < 0) top = r;
                 bottom = r + 1;
             }
@@ -379,7 +394,46 @@ void CaptureFont(const char* name, int len, const unsigned char* data, DWORD siz
         }
     }
     g_fonts.push_back(std::move(font));
-    Log("hud: font %.*s (capitals %d px)\n", len, name, bottom - top);
+    Log("hud: font %.*s (capitals %d px, sheet %d)\n", len, name, bottom - top, 256 * k);
+}
+
+// Under Reforged the game reads its fonts from MW4Engine's Content\Fonts
+// (MW4Engine's P12), not through the archive fetch this module watches, so
+// the MicroStyle Bold Extended sizes are read from there: MW4Engine's
+// stand-ins (Exo 2 ExtraBold, 1024x1024 sheets), the face its menus use.
+void LoadReforgedFonts() {
+    static bool done = false;
+    if (done || !Reforged()) {
+        return;
+    }
+    done = true;
+    wchar_t base[MAX_PATH];
+    const DWORD len = GetModuleFileNameW(nullptr, base, MAX_PATH);
+    wchar_t* slash = (len && len < MAX_PATH) ? wcsrchr(base, L'\\') : nullptr;
+    if (!slash) {
+        return;
+    }
+    slash[1] = L'\0';
+    for (int size : {8, 9, 10, 12, 14, 18}) {
+        wchar_t path[MAX_PATH];
+        swprintf_s(path, L"%lsContent\\Fonts\\MercsShellScripts\\Graphics\\Fonts\\microstyle%dboldext.d3f",
+                   base, size);
+        HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        std::vector<unsigned char> data(GetFileSize(file, nullptr));
+        DWORD read = 0;
+        const bool ok = !data.empty() &&
+                        ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr) &&
+                        read == data.size();
+        CloseHandle(file);
+        if (ok) {
+            char name[64];
+            sprintf_s(name, "microstyle%dboldext.d3f", size);
+            CaptureFont(name, static_cast<int>(strlen(name)), data.data(), read);
+        }
+    }
 }
 
 void FindNameRects() {
@@ -492,10 +546,18 @@ const D3fFont* PickFont(float cap_px) {
 }
 
 // Bilinear sample of the font sheet, limited to one glyph's cell.
-float SampleGlyph(const unsigned char* tex, int gx, int gy, int gw, int gh, float u, float v) {
+float SampleGlyph(const unsigned char* tex, int k, int gx, int gy, int gw, int gh, float u, float v) {
     if (u < 0.0f || v < 0.0f || u >= gw || v >= gh) {
         return 0.0f;
     }
+    // Sheet texels: the tables are in 256 units, the sheet k times finer.
+    const int side = 256 * k;
+    gx *= k;
+    gy *= k;
+    gw *= k;
+    gh *= k;
+    u *= k;
+    v *= k;
     const float fu = u - 0.5f, fv = v - 0.5f;
     const int u0 = static_cast<int>(std::floor(fu)), v0 = static_cast<int>(std::floor(fv));
     const float au = fu - u0, av = fv - v0;
@@ -503,11 +565,11 @@ float SampleGlyph(const unsigned char* tex, int gx, int gy, int gw, int gh, floa
     for (int dv = 0; dv < 2; ++dv) {
         for (int du = 0; du < 2; ++du) {
             const int cu = u0 + du, cv = v0 + dv;
-            if (cu < 0 || cv < 0 || cu >= gw || cv >= gh || gy + cv > 255 || gx + cu > 255) {
+            if (cu < 0 || cv < 0 || cu >= gw || cv >= gh || gy + cv >= side || gx + cu >= side) {
                 continue;
             }
             const float wgt = (du ? au : 1.0f - au) * (dv ? av : 1.0f - av);
-            acc += tex[(gy + cv) * 256 + gx + cu] * wgt;
+            acc += tex[(gy + cv) * side + gx + cu] * wgt;
         }
     }
     return acc / 255.0f;
@@ -560,7 +622,7 @@ void DrawName(const std::string& text, const D3fFont& font, float left, float ri
                 for (int sy = 0; sy < 4; ++sy) {
                     for (int sxs = 0; sxs < 4; ++sxs) {
                         const float px = x + (sxs + 0.5f) / 4.0f, py = y + (sy + 0.5f) / 4.0f;
-                        cov += SampleGlyph(tex, gx[ch], gy[ch], gw[ch], font.cell,
+                        cov += SampleGlyph(tex, font.k, gx[ch], gy[ch], gw[ch], font.cell,
                                            (px - pen) / (scale * sx), (py - cell_top) / scale);
                     }
                 }
@@ -581,6 +643,7 @@ void DrawName(const std::string& text, const D3fFont& font, float left, float ri
 void RedrawNames(bool hud6a, unsigned char* pixels, int W, int H, int factor, bool top_down) {
     FindNameRects();
     LoadNames();
+    LoadReforgedFonts();
     const float cap = 6.0f * factor;
     const D3fFont* font = PickFont(cap);
     if (!g_rects_ok || !font) {
@@ -740,6 +803,7 @@ std::string Decode(const unsigned char* src, int w, bool top_down, int y) {
 void Redraw(const unsigned char* src, int w, bool top_down, unsigned char* out, int W, int H,
             int factor, int rows, const char* atlas) {
     const float cap = 4.0f * factor;
+    LoadReforgedFonts();
     const D3fFont* font = PickFont(cap);
     if (!font) {
         Log("hud: %s weapon names not redrawn (no font yet)\n", atlas);
