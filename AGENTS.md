@@ -25,6 +25,13 @@ Rebirth. The product is a runtime patch that:
   (`mw4patch-hd\`, about 270 MB; the originals are untouched and still
   played for sound and timing). The copies are built locally
   (`tools/hdmovies/`, into the gitignored `hd-movies\`) and never committed.
+  Third owner decision (2026-12-01, issue #64): the one installer also
+  ships, as an optional component, **MW4Engine** (DIMOSUS.X's DirectX 11
+  renderer, `mw4hook.dll` plus its `Content\` files) and the **HD Map Pack**
+  (Cyber Lord's five high-resolution map archives). The owner confirmed
+  both may be redistributed. The source downloads live in the gitignored
+  `DX11HDFeatures\` and are never committed. Stock map files stay
+  untouched; the HD maps are kept beside them.
 - only acts on the supported build (every patch site is found by a unique
   byte pattern; anything else leaves the game untouched)
 
@@ -172,6 +179,18 @@ The windowed 1024x768 mode and working in-game resolution menu are
 compatibility requirements, not a visual overhaul. Keep the original 4:3
 presentation and original assets.
 
+Owner decision (2026-12-01, issue #64, "Reforged"): the rules above apply
+to **Classic**, the default. A player may choose **Reforged** instead:
+MW4Engine's DirectX 11 renderer and the HD maps, which bring exactly the
+changes listed above. Both are opt-in and selected by a setting
+(`mw4patch.ini` `[graphics] renderer=classic|reforged`), applied on the next
+start of the game; Classic must stay complete, unchanged and always one
+switch away. An instant mid-game switch is not possible without MW4Engine's
+source: it replaces the game's DirectDraw and patches the game's draw code
+(`docs/HOOK.md`, "Classic / Reforged"). The owner also decided that AntiHack
+and multiplayer integrity do not block Reforged (MW4Engine keeps AntiHack on
+by default, `[game] antihack=1`).
+
 ### 3.2 Backlog (not first release)
 
 13. **MechWarrior 5-style controls** — implemented (2026-11-16) as an opt-in
@@ -317,9 +336,12 @@ dinput.dll / ddraw.dll          native runtime hook
 ```
 
 > **Loading note (measured):** the supported 3.1c executable is PECompact
-> packed. It does not load a local `version.dll`, and a local `ddraw.dll` is
-> loaded too late to affect startup decisions. It does statically import
-> `dinput.dll`, so the development hook uses a `dinput.dll` proxy. It relaunches
+> packed, and a local `ddraw.dll` is loaded too late to affect startup
+> decisions. It does statically import `dinput.dll`, so the development hook
+> uses a `dinput.dll` proxy. A local `version.dll` **is** loaded, before
+> `dinput.dll` (measured 2026-12-01, issue #64; an earlier note here said it
+> was not): the patch's `version.dll` proxy decides whether MW4Engine loads.
+> It relaunches
 > a process started without `-window` and the patched shortcuts pass the switch
 > directly. See `docs/HOOK.md`.
 
@@ -474,9 +496,10 @@ High-value files:
   Root cause (3.1c): the shell always calls `gos_SetScreenMode(800, 600, ...)`;
   the windowed path itself honors the requested size.
 - Rebirth Phase 2 claim reviewed and marked unverified.
-- Native hook implemented as a `dinput.dll` proxy. A `version.dll` proxy does
-  not load in the packed 3.1c executable, and a `ddraw.dll` proxy loads too
-  late to affect startup decisions. The game statically imports `dinput.dll`,
+- Native hook implemented as a `dinput.dll` proxy. A `ddraw.dll` proxy loads
+  too late to affect startup decisions. (A `version.dll` proxy was thought
+  not to load; on 2026-12-01 it was measured loading before `dinput.dll`,
+  and it now holds the Classic/Reforged switch, issue #64.) The game statically imports `dinput.dll`,
   so the local proxy is loaded before the game parses its command line.
 - The patched shortcuts pass `-window`; the main window is forced to a
   1024x768 client area and centered. The monitor resolution is not changed.

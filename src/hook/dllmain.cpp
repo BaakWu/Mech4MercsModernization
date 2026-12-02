@@ -87,6 +87,20 @@ void DumpImage() {
     mw4hook::Log("debug: dumped %lu bytes of image to mw4hook-image\n", size);
 }
 
+// MW4Engine, the DX11 renderer (issue #64), is loaded by its own version.dll
+// proxy. Logs whether it is in the process yet and from where.
+void LogMw4Engine(const char* when) {
+    static const wchar_t* const kNames[] = {L"version.dll", L"mw4hook.dll", L"ddraw.dll"};
+    for (const wchar_t* name : kNames) {
+        HMODULE module = GetModuleHandleW(name);
+        wchar_t path[MAX_PATH] = L"not loaded";
+        if (module) {
+            GetModuleFileNameW(module, path, MAX_PATH);
+        }
+        mw4hook::Log("modules (%s): %ls: %ls\n", when, name, path);
+    }
+}
+
 // The HUD layout hooks (issue #43) search the image's RTTI, which takes a
 // moment; on their own thread so the window hooks are not held up.
 DWORD WINAPI HudThread(LPVOID) {
@@ -151,6 +165,7 @@ DWORD WINAPI HookThread(LPVOID) {
         mw4hook::InstallHooks();
         Sleep(10);
     }
+    LogMw4Engine("hooks installed");
     if (mw4hook::GetConfig().debug_dump_image) {
         DumpImage();
     }
@@ -195,6 +210,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         }
         mw4hook::LogInit(instance);
         mw4hook::Log("dllmain: process attach\n");
+        LogMw4Engine("attach");
         mw4hook::InstallImagehlpRedirect();
         EnableDpiAwareness();
         mw4hook::ResolveDinputExports();

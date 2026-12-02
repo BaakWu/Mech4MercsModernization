@@ -1535,6 +1535,64 @@ device `0x01240674`, resolution table, selected size) are taken from operands
 inside those patterns, not hard-coded. None of these sites are in the
 resource-loader regions hashed by the multiplayer join handshake.
 
+## Classic / Reforged (issue #64)
+
+**Reforged** is MW4Engine, DIMOSUS.X's DirectX 11 renderer (build
+`20261125_d0cbae4`: `mw4hook.dll` 4,862,976 bytes, its settings in
+`mw4hook.ini`, its data under `Content\`), plus the HD Map Pack. **Classic**
+is the game's own DirectX 7 renderer with this patch's display fixes, and is
+the default. The choice is `mw4patch.ini` `[graphics] renderer=classic|reforged`,
+read once at startup.
+
+**How MW4Engine attaches.** Its `version.dll` proxy loads `mw4hook.dll` into
+`MW4Mercs.exe` only (it checks the exe name). `mw4hook.dll` hooks the
+unpacked entry point, preloads Windows' `ddraw.dll` (for DirectShow) and
+answers GameOS' load of the DirectDraw DLL itself ("own ddraw: GameOS loads
+'...bladed.dll' - gets mw4hook.dll instead"). It also patches game code to
+draw the world itself (cameras, terrain, water, particles, models). So
+under Reforged our `ddraw.dll` proxy is never loaded, and none of its fixes
+(Clear retry, depth-buffer re-bind, `d3dim700.dll` limit, scaled present,
+HUD atlas sharpener) apply. MW4Engine has its own window modes, resolution,
+cursor mapping, mouse `minchange`, `imagehlp.dll` redirect, menu-button
+delay fix, movie player and fonts ("P1-P14" in its `mw4hook.log`).
+
+**Load order (measured 2026-12-01).** `version.dll` loads before our
+`dinput.dll`: when `dinput.dll` attached, `version.dll` and `mw4hook.dll`
+were already in the process, and `ddraw.dll` was the system one. Our
+`dinput.dll` is too late to stop MW4Engine, so the switch is in our own
+`version.dll` (`src/hook/version_proxy.cpp`), which replaces MW4Engine's. It
+jumps every export to `%SystemRoot%\System32\version.dll` and, in
+`MW4Mercs.exe` only, loads `mw4hook.dll` from the game folder when
+`renderer=reforged` and the file exists. Anything else is Classic. No file
+is renamed to switch, so it also works where writes are virtualized
+(Program Files). The `dinput.dll` log names what is loaded, at attach and
+after the hooks are installed (`modules (attach): mw4hook.dll: ...`).
+
+**Why no instant switch.** MW4Engine replaces the game's only DirectDraw
+device and rewrites its draw code. Drawing both renderers, or switching
+MW4Engine's code patches on and off in a running game, would need
+MW4Engine's source or a classic mode inside it. Its `MW4Hook_GetApi`
+export is not a switch: the VR mod that uses it reads MW4Engine's memory at
+fixed offsets for one build (`kashban/Mechwarrior-4-VR-Mod`,
+`mod/src/mw4hook_abi.h`).
+
+**Our hooks under Reforged** (first run, 2026-12-01). These patterns are not
+found because MW4Engine has already patched those bytes, so the features
+are off: `gos_SetScreenMode` (window and display; MW4Engine owns them),
+`HUD scale` (HUD layout) and **`keyboard_drive` (MW5-style controls and
+Throttle Decay; to be fixed)**. These hook as usual: member fetch (menu
+scripts), mouse step (aim), camo, GameOS error and heap fixes, ABL crash
+report, movies.
+
+**Tested** (fresh `MekTek.rar` extraction, our 2.2.0+ build installed,
+MW4Engine's package unpacked over it, our `version.dll` in place of
+MW4Engine's):
+
+| `renderer` | Result |
+|---|---|
+| `classic` (default) | `mw4hook.dll` not loaded, our `ddraw.dll` loaded, all patterns found, 1024x768 framed window, stock intro movies; no `mw4hook.log` written |
+| `reforged` | `mw4hook.dll` loaded by our proxy, "installed at its entry point", D3D11 on the RTX 3050 Ti, borderless 2560x1440, intro movies through MW4Engine's player |
+
 ## Configuration (`mw4patch.ini`)
 
 ```ini

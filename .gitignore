@@ -39,3 +39,7 @@
 # Upscaled movies embedded in the release installer (issue #52). Made from
 # the game's own movies; never committed.
 /hd-movies/
+
+# MW4Engine and the HD Map Pack downloads (issue #64). Third-party; shipped
+# in the installer, never committed.
+/DX11HDFeatures/

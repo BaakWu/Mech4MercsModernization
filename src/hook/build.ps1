@@ -114,6 +114,30 @@ if (-not (Test-Path -LiteralPath $ddrawDll -PathType Leaf)) {
     throw "Build did not produce $ddrawDll"
 }
 
+# version proxy: the Classic / Reforged graphics switch (issue #64)
+$versionObjDir = Join-Path $OutDir 'obj-version'
+New-Item -ItemType Directory -Path $versionObjDir -Force | Out-Null
+$versionCompile = @(
+    'cl /nologo /LD /W4 /WX- /EHsc /GR- /GS- /Gy /utf-8 /DUNICODE /D_UNICODE'
+    $optFlags
+    "/Fo:`"$versionObjDir\\`""
+    "/Fd:`"$versionObjDir\version.pdb`""
+    "`"$(Join-Path $src 'version_proxy.cpp')`""
+    "/Fe:`"$OutDir\version.dll`""
+    '/link /MACHINE:X86'
+    "/DEF:`"$(Join-Path $src 'version.def')`""
+    '/SUBSYSTEM:WINDOWS /RELEASE'
+) -join ' '
+$versionOut = cmd /c "call `"$vcvars`" x86 >nul && $versionCompile" 2>&1
+$versionOut | ForEach-Object { Write-Output $_ }
+if ($LASTEXITCODE -ne 0) {
+    throw "version proxy build failed with exit code $LASTEXITCODE."
+}
+$versionDll = Join-Path $OutDir 'version.dll'
+if (-not (Test-Path -LiteralPath $versionDll -PathType Leaf)) {
+    throw "Build did not produce $versionDll"
+}
+
 $iniSource = Join-Path $src 'mw4patch.ini'
 $iniTarget = Join-Path $OutDir 'mw4patch.ini'
 if (-not (Test-Path -LiteralPath $iniSource -PathType Leaf)) {
@@ -126,4 +150,6 @@ Write-Output "Built: $dll"
 Write-Output ("SHA-256: " + (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant())
 Write-Output "Built: $ddrawDll"
 Write-Output ("SHA-256: " + (Get-FileHash -LiteralPath $ddrawDll -Algorithm SHA256).Hash.ToLowerInvariant())
+Write-Output "Built: $versionDll"
+Write-Output ("SHA-256: " + (Get-FileHash -LiteralPath $versionDll -Algorithm SHA256).Hash.ToLowerInvariant())
 Write-Output "Config: $iniTarget"
