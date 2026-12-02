@@ -1666,8 +1666,12 @@ posting or sending the button messages to the game window or to MW4Engine's
 `mw4hook_output` child, and reporting the button down through
 `GetAsyncKeyState`/`GetKeyState`, and reporting the game window as the
 foreground, active and focus window (MW4Engine imports `GetForegroundWindow`
-and `GetFocus`), all left the menu where it was (no one but our own hook
-queried the button). MW4Engine has a test channel that keeps the app active
+and `GetFocus`), also all together, left the menu where it was. Logged
+callers (2026-12-02): neither the game nor MW4Engine ever calls
+`GetAsyncKeyState`/`GetKeyState` for `VK_LBUTTON` (only our hook does);
+MW4Engine calls `GetForegroundWindow`. So the button reaches the menus
+inside MW4Engine's handling of GameOS' mouse input (its P14 changes the menu
+buttons), which a test cannot reach from outside. MW4Engine has a test channel that keeps the app active
 in the background ("stays behind the user's windows", `_modtools\
 mw4hook_cmd.txt`), but creating that file does not turn it on and its
 switch is not documented. So the Reforged test (`tools/Test-Mw4Reforged.ps1`)
