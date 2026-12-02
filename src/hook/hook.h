@@ -32,6 +32,9 @@ constexpr int kMwoNewPilotVanilla = 209;
 constexpr int kMwoPilotVanilla = 210;
 // Free market vanilla filter report: items before, items after (set only).
 constexpr int kMwoVanillaTrace = 211;
+// Options > Game > Reforged Graphics (issue #64): the renderer setting;
+// leaving Options with OK restarts the game when it differs from the one running.
+constexpr int kMwoReforged = 212;
 
 // Logging
 void LogInit(HINSTANCE self);
@@ -77,6 +80,10 @@ bool ReforgedWindowedSetting();
 void ReforgedSetWindowed(bool windowed);
 bool InstallReforgedWindow();
 void InstallReforgedMovies();  // at attach: MW4Engine opens mw4patch-hd\reforged copies
+bool ReforgedInstalled();      // mw4hook.dll is in the game folder
+bool ReforgedSetting();        // mw4patch.ini [graphics] renderer=reforged
+void SetReforgedSetting(bool reforged);
+void RestartIfRendererChanged();  // at each main menu load
 
 // Options > Video "Windowed" checkbox script injection (shellscript.cpp).
 bool InstallShellScriptHook();

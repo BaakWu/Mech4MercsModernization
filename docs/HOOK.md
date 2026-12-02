@@ -1568,6 +1568,23 @@ is renamed to switch, so it also works where writes are virtualized
 (Program Files). The `dinput.dll` log names what is loaded, at attach and
 after the hooks are installed (`modules (attach): mw4hook.dll: ...`).
 
+**The switch in the game.** With MW4Engine installed (`mw4hook.dll` in the
+game folder) the Main Menu shows a **REFORGED** tick box under the
+Modernization badge (`MainMenu.script`, option id 212). Ticking or clearing
+it writes `[graphics] renderer` and restarts the game at once: a helper
+(`rundll32 dinput.dll,Mw4Relaunch <pid>`) waits for the process to end and
+starts `MW4Mercs.exe -window` again, and the game is asked to close
+(`WM_CLOSE`, ended after 10 s if it does not). Every load of
+`MainMenu.script` also restarts when the setting and the running renderer
+differ (a setting changed by hand); never in a mission. `[graphics]
+restarted_for` stops a restart loop when the chosen renderer does not come
+up (MW4Engine missing or failing to load). The Options tabs had no room:
+`OM_Video.script`'s rewrite has 14 bytes spare, and a larger buffer does not
+help because the script compiler reads the member's original length
+("Unexpected end of file"). Tested from a fresh extraction plus MW4Engine:
+Classic -> tick -> the game restarts with `mw4hook.dll` loaded; Reforged
+with `renderer=classic` written -> restarts without it at the main menu.
+
 **Why no instant switch.** MW4Engine replaces the game's only DirectDraw
 device and rewrites its draw code. Drawing both renderers, or switching
 MW4Engine's code patches on and off in a running game, would need

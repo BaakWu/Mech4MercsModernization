@@ -724,6 +724,16 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
             }
             return 1;
         }
+        if (option == kMwoReforged) {
+            if (cmd == kShellGetOptionValue) {
+                *value = ReforgedSetting() ? 1 : 0;
+            } else {
+                // The main menu's tick box: save, and restart now.
+                SetReforgedSetting(*value != 0);
+                RestartIfRendererChanged();
+            }
+            return 1;
+        }
         if (option == kMwoGyroAim) {
             if (cmd == kShellGetOptionValue) {
                 *value = GyroAimEnabled() ? 1 : 0;

@@ -8,5 +8,6 @@ EXPORTS
     DllRegisterServer=Proxy_DllRegisterServer
     DllUnregisterServer=Proxy_DllUnregisterServer
     ProbeInputDevices
+    Mw4Relaunch
     Mw4ShellMode=Mw4ShellMode
     Mw4AimMarker=Mw4AimMarker

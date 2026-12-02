@@ -207,6 +207,8 @@ bool WriteBack(char* data, size_t size, const std::string& text, const char* nam
     const std::string body = Compact(text, tight);
     std::string out = std::string("//") + kMarker;
     if (out.size() + 2 + body.size() > size) {
+        // The script compiler reads the member's original length, so the
+        // rewrite has to fit the game's own buffer.
         Log("script: %s rewrite needs %zu bytes, have %zu; skipped\n", name,
             out.size() + 2 + body.size(), size);
         return false;
@@ -541,7 +543,47 @@ void InjectMainMenuBadge(char* data, size_t size) {
         Log("script: MainMenu.script anchor not found; badge not added\n");
         return;
     }
-    WriteBack(data, size, text, "MainMenu.script", "Modernization badge");
+    // Classic / Reforged (issue #64), only with MW4Engine installed: a
+    // "REFORGED" tick box under the badge. Ticking or clearing it saves the
+    // choice and restarts the game into that renderer at once (reforged.cpp).
+    // The Options tabs have no room for it (OM_Video.script's rewrite has 14
+    // bytes spare, and the compiler reads the member's original length).
+    const bool graphics = ReforgedInstalled();
+    if (graphics) {
+        char toggle[700];
+        sprintf_s(toggle,
+                  "int nMwmG\r\n"
+                  "object oMwmG = s_multistatepanetoggle\r\n"
+                  "oMwmG.location = 33,541,120\r\n"
+                  "oMwmG.file = WPATH \"checkbox_15x15_4state.tga\"\r\n"
+                  "oMwmG.total_states = 4\r\n"
+                  "oMwmG.text = \"\"\r\n"
+                  "callback($$Shell_CallbackHandler$$,ShellGetOptionValue,%d,nMwmG)\r\n"
+                  "initialize(oMwmG)\r\n"
+                  "mail(nMwmG + 1,oMwmG)\r\n"
+                  "object oMwmH = s_Text\r\n"
+                  "oMwmH.location = 52,543,120\r\n"
+                  "oMwmH.nFontID = 55\r\n"
+                  "oMwmH.szText = \"REFORGED\"\r\n"
+                  "oMwmH.cTextColor = 0xffc4c4c4\r\n"
+                  "oMwmH.nJustify = 0\r\n"
+                  "oMwmH.nLayoutWidth = 70\r\n"
+                  "oMwmH.nLayoutHeight = 12\r\n"
+                  "initialize(oMwmH)\r\n",
+                  kMwoReforged);
+        char mailbox[260];
+        sprintf_s(mailbox,
+                  "if (sender == oMwmG)\r\n{\r\nnMwmG = !nMwmG\r\nmail(nMwmG + 1,oMwmG)\r\n"
+                  "callback($$Shell_CallbackHandler$$,ShellSetOptionValue,%d,nMwmG)\r\n}\r\n",
+                  kMwoReforged);
+        if (!InsertAfterLine(&text, "initialize(oMwmB)", toggle) ||
+            !InsertBeforeLine(&text, "if (sender == mt_exit_button)", 0, mailbox)) {
+            Log("script: MainMenu.script: Reforged tick box not placed\n");
+            return;
+        }
+    }
+    WriteBack(data, size, text, "MainMenu.script",
+              graphics ? "Modernization badge and Reforged tick box" : "Modernization badge");
 }
 
 // ---------------------------------------------------------------------------
@@ -918,6 +960,13 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         SharpenHudImage(entry, archive);
         const char* name = reinterpret_cast<char*>(entry + kEntryName);
         const size_t len = entry[kEntryNameLen];
+        if (len == sizeof(kMainMenuTarget) - 1 && _stricmp(name, kMainMenuTarget) == 0) {
+            // At the main menu: restart if the Classic / Reforged setting
+            // (mw4patch.ini [graphics] renderer) differs from the renderer
+            // running (#64); the menu's tick box restarts at once itself.
+            // Never in a mission.
+            RestartIfRendererChanged();
+        }
         const bool video = len == sizeof(kTargetName) - 1 && _stricmp(name, kTargetName) == 0;
         const bool controls =
             len == sizeof(kControlsTarget) - 1 && _stricmp(name, kControlsTarget) == 0;

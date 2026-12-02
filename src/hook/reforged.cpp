@@ -364,6 +364,131 @@ void ReforgedSetWindowed(bool windowed) {
     ApplyWindow(windowed);
 }
 
+// --- Options > Game > Reforged Graphics (the restart switch) ---------------
+//
+// The renderer is chosen at startup by version.dll from mw4patch.ini
+// [graphics] renderer. The switch writes the setting at once; when the
+// player leaves Options with OK and it differs from the renderer running,
+// the game restarts itself: a helper (rundll32 running Mw4Relaunch from this
+// DLL) waits for this process to end and starts MW4Mercs.exe again, and the
+// game is asked to close (WM_CLOSE; ended after 10 s if it does not).
+
+namespace {
+
+bool GameDirFile(const wchar_t* name, wchar_t* out, size_t cch) {
+    const DWORD len = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cch));
+    wchar_t* slash = (len && len < cch) ? wcsrchr(out, L'\\') : nullptr;
+    return slash && wcscpy_s(slash + 1, cch - (slash + 1 - out), name) == 0;
+}
+
+HWND FindGameWindow() {
+    if (g_window) {
+        return g_window;
+    }
+    if (HWND main = MainWindow()) {
+        return main;
+    }
+    HWND found = nullptr;
+    EnumWindows(FindTopLevel, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+DWORD WINAPI CloseThread(LPVOID) {
+    Sleep(500);  // let the Options screen finish (it returns to the main menu)
+    if (HWND hwnd = FindGameWindow()) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    Sleep(10000);
+    Log("reforged: the game did not close; ending it for the restart\n");
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+
+}  // namespace
+
+bool ReforgedInstalled() {
+    wchar_t path[MAX_PATH];
+    return GameDirFile(L"mw4hook.dll", path, MAX_PATH) &&
+           GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool ReforgedSetting() {
+    wchar_t path[MAX_PATH];
+    wchar_t value[32] = {};
+    if (GameDirFile(kIniFileName, path, MAX_PATH)) {
+        GetPrivateProfileStringW(L"graphics", L"renderer", L"classic", value, 32, path);
+    }
+    return _wcsicmp(value, L"reforged") == 0;
+}
+
+void SetReforgedSetting(bool reforged) {
+    wchar_t path[MAX_PATH];
+    if (GameDirFile(kIniFileName, path, MAX_PATH)) {
+        WritePrivateProfileStringW(L"graphics", L"renderer", reforged ? L"reforged" : L"classic", path);
+    }
+    Log("reforged: graphics setting -> %s (running %s)\n", reforged ? "reforged" : "classic",
+        Reforged() ? "reforged" : "classic");
+}
+
+void RestartIfRendererChanged() {
+    static bool restarting = false;
+    wchar_t ini[MAX_PATH];
+    if (restarting || !GameDirFile(kIniFileName, ini, MAX_PATH)) {
+        return;
+    }
+    const bool want = ReforgedSetting();
+    const wchar_t* want_name = want ? L"reforged" : L"classic";
+    wchar_t tried[32] = {};
+    GetPrivateProfileStringW(L"graphics", L"restarted_for", L"", tried, 32, ini);
+    if (want == Reforged()) {
+        if (tried[0]) {
+            WritePrivateProfileStringW(L"graphics", L"restarted_for", nullptr, ini);
+        }
+        return;
+    }
+    if (want && !ReforgedInstalled()) {
+        return;  // MW4Engine is not installed: Classic
+    }
+    if (_wcsicmp(tried, want_name) == 0) {
+        // A restart for this renderer already happened and did not bring it
+        // (MW4Engine failed to load?): no restart loop.
+        Log("reforged: %ls graphics did not start after a restart; not restarting again\n", want_name);
+        return;
+    }
+    WritePrivateProfileStringW(L"graphics", L"restarted_for", want_name, ini);
+    wchar_t dll[MAX_PATH];
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&RestartIfRendererChanged), &self);
+    wchar_t system[MAX_PATH];
+    UINT n = GetSystemWow64DirectoryW(system, MAX_PATH);  // 32-bit rundll32 on 64-bit Windows
+    if (n == 0 || n >= MAX_PATH) {
+        n = GetSystemDirectoryW(system, MAX_PATH);
+    }
+    if (!self || !GetModuleFileNameW(self, dll, MAX_PATH) || n == 0 || n >= MAX_PATH) {
+        Log("reforged: restart not possible (paths); the new graphics apply at the next start\n");
+        return;
+    }
+    wchar_t exe[MAX_PATH];
+    swprintf_s(exe, L"%ls\\rundll32.exe", system);
+    wchar_t command[3 * MAX_PATH];
+    swprintf_s(command, L"\"%ls\" \"%ls\",Mw4Relaunch %lu", exe, dll, GetCurrentProcessId());
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        Log("reforged: restart helper not started (%lu); the new graphics apply at the next start\n",
+            GetLastError());
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    restarting = true;
+    Log("reforged: restarting for %s graphics\n", ReforgedSetting() ? "Reforged" : "Classic");
+    if (HANDLE thread = CreateThread(nullptr, 0, CloseThread, nullptr, 0, nullptr)) {
+        CloseHandle(thread);
+    }
+}
+
 // At attach (MW4Engine is loaded already; the movies open later).
 void InstallReforgedMovies() {
     if (!Reforged()) {
@@ -417,3 +542,34 @@ bool InstallReforgedWindow() {
 }
 
 }  // namespace mw4hook
+
+// rundll32 "<dinput.dll>",Mw4Relaunch <pid>: waits (at most 30 s) for the
+// game to end, then starts MW4Mercs.exe -window from this DLL's folder.
+extern "C" void CALLBACK Mw4Relaunch(HWND, HINSTANCE, LPSTR command, int) {
+    const DWORD pid = strtoul(command ? command : "", nullptr, 10);
+    if (HANDLE process = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr) {
+        WaitForSingleObject(process, 30000);
+        CloseHandle(process);
+    }
+    Sleep(500);
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&Mw4Relaunch), &self);
+    wchar_t dir[MAX_PATH];
+    const DWORD len = self ? GetModuleFileNameW(self, dir, MAX_PATH) : 0;
+    wchar_t* slash = (len && len < MAX_PATH) ? wcsrchr(dir, L'\\') : nullptr;
+    if (!slash) {
+        return;
+    }
+    *slash = L'\0';
+    wchar_t exe[MAX_PATH];
+    swprintf_s(exe, L"%ls\\MW4Mercs.exe", dir);
+    wchar_t line[MAX_PATH + 16];
+    swprintf_s(line, L"\"%ls\" -window", exe);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(exe, line, nullptr, nullptr, FALSE, 0, nullptr, dir, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
