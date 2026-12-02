@@ -10,10 +10,9 @@ param(
 )
 
 # Reforged test (issue #64). The release regression test (Test-Mw4Regression)
-# covers Classic; menu clicks are not delivered under Reforged yet
-# (docs/HOOK.md), so this test reaches missions through MW4Engine's
-# MW4HOOK_IA and drives them with keys and the automation's drive / mouse
-# commands. Steps:
+# covers Classic. This test reaches missions through MW4Engine's MW4HOOK_IA
+# and drives them with keys and the automation's drive / mouse commands;
+# menu clicks work under Reforged too (RF-MENU, docs/HOOK.md). Steps:
 #   RF-INST    fresh extraction, install with --reforged: files, record,
 #              renderer=reforged, no game file changed
 #   RF-LOAD    the game starts with MW4Engine loaded by our version.dll
@@ -23,6 +22,8 @@ param(
 #   RF-AIM     aim point: the torso reaches it, the legs do not turn
 #   RF-MARKER  the aim-point overlay window is shown
 #   RF-WINDOW  Alt+Enter: framed <-> borderless, saved in mw4hook.ini
+#   RF-MENU    scripted menu clicks: Main Menu > Options > Video, the
+#              Windowed checkbox twice (saved in mw4hook.ini), OK
 #   RF-CLASSIC renderer=classic + main menu -> the game restarts in Classic
 #   RF-SWITCH  Classic, the main menu's REFORGED box -> restarts in Reforged
 #   RF-OFF     update with --no-reforged: the pack is removed, Classic
@@ -147,6 +148,25 @@ try {
     $mode2 = (Select-String -Path $engineIni -Pattern '^mode=(.*)').Matches.Groups[1].Value
     Result 'RF-WINDOW' ($mode1 -ne $mode0 -and $mode2 -eq $mode0 -and $c1.W -ne $c2.W) "mode $mode0 -> $mode1 ($($c1.W)x$($c1.H)) -> $mode2 ($($c2.W)x$($c2.H))"
     $crash = Lines $p.Id '(?i)exception'   # not 'abl: script crash report ok'
+    Stop-Games
+
+    # RF-MENU: scripted menu clicks (smove maps into MW4Engine's 4:3 shell
+    # picture). Main Menu > Options > Video, the Windowed checkbox twice, OK.
+    $p = Start-Game
+    Start-Sleep -Seconds 38
+    $mode0 = (Select-String -Path $engineIni -Pattern '^mode=(.*)').Matches.Groups[1].Value
+    Send @('key 27 100', 'wait 1500', 'key 27 100', 'wait 1500', 'key 27 100', 'wait 4000',
+        'smove 387 303', 'wait 600', 'click', 'wait 3000', 'smove 252 79', 'wait 600', 'click', 'wait 1500',
+        'smove 279 155', 'wait 600', 'click', 'wait 2500') 60
+    $opened = [bool](Lines $p.Id 'script: load OM_Multi\.script')
+    $mode1 = (Select-String -Path $engineIni -Pattern '^mode=(.*)').Matches.Groups[1].Value
+    Send @('smove 279 155', 'wait 600', 'click', 'wait 2500') 30
+    $mode2 = (Select-String -Path $engineIni -Pattern '^mode=(.*)').Matches.Groups[1].Value
+    Send @('smove 677 559', 'wait 600', 'click', 'wait 3000') 30
+    $back = @(Lines $p.Id 'script: load MainMenu\.script').Count -ge 2
+    $switches = @(Lines $p.Id '^reforged: window -> ').Count
+    Result 'RF-MENU' ($opened -and $mode1 -ne $mode0 -and $mode2 -eq $mode0 -and $switches -ge 2 -and $back) `
+        "Options opened: $opened; Windowed checkbox: mode $mode0 -> $mode1 -> $mode2 ($switches window switches); back on the main menu: $back"
     Stop-Games
 
     # RF-CLASSIC: setting changed while Reforged runs; its main menu restarts

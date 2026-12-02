@@ -124,6 +124,68 @@ bool Due(volatile LONG* until) {
 
 void KeepAppActive();
 
+// The shell's cursor, in menu pixels (800x600), as the menus hit-test it:
+// the shell's mouse update stores normalized GameOS mouse * screen size
+// through this pointer each frame.
+volatile LONG* ShellCursor() {
+    static LONG** slot = nullptr;
+    static bool searched = false;
+    if (!searched) {
+        searched = true;
+        unsigned char* p = FindUnique(
+            "shell_cursor", "DB 05 ?? ?? ?? ?? 8B 15 ?? ?? ?? ?? 6A 01 D8 4C 24 28 D8 25");
+        if (p) {
+            slot = reinterpret_cast<LONG**>(*reinterpret_cast<DWORD*>(p + 8));
+        }
+        Log("auto: shell cursor %s\n", slot ? "found" : "NOT found");
+    }
+    return slot ? *slot : nullptr;
+}
+
+// Under Reforged MW4Engine scales the cursor into its 4:3 shell picture, and
+// that scaling changes with the window (and after an instant Windowed switch),
+// so smove does not compute the client point: it searches for the one the
+// menus read as (sx, sy). The mapping is monotonic per axis, so both axes are
+// bisected together over a range wider than the client (the shell may clamp).
+void SeekShellPoint(int sx, int sy, SIZE size) {
+    LONG lo[2] = {-size.cx, -size.cy};
+    LONG hi[2] = {2 * size.cx, 2 * size.cy};
+    const LONG want[2] = {sx, sy};
+    LONG seen[2] = {-1, -1};
+    while (hi[0] - lo[0] > 1 || hi[1] - lo[1] > 1) {
+        const LONG mid[2] = {(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2};
+        EnterCriticalSection(&g_lock);
+        g_cursor.x = mid[0];
+        g_cursor.y = mid[1];
+        LeaveCriticalSection(&g_lock);
+        WaitFrames(2, 300);
+        volatile LONG* shell = ShellCursor();
+        if (!shell) {
+            break;
+        }
+        for (int axis = 0; axis < 2; ++axis) {
+            seen[axis] = shell[axis];
+            if (hi[axis] - lo[axis] <= 1) {
+                continue;
+            }
+            (seen[axis] < want[axis] ? lo[axis] : hi[axis]) = mid[axis];
+        }
+    }
+    EnterCriticalSection(&g_lock);
+    g_cursor.x = hi[0];
+    g_cursor.y = hi[1];
+    LeaveCriticalSection(&g_lock);
+    WaitFrames(2, 300);
+    volatile LONG* shell = ShellCursor();
+    if (shell) {
+        seen[0] = shell[0];
+        seen[1] = shell[1];
+    }
+    Log("auto: shell %d %d at client %ld %ld (the menus read %ld %ld)%s\n", sx, sy, hi[0], hi[1],
+        seen[0], seen[1],
+        labs(seen[0] - sx) <= 1 && labs(seen[1] - sy) <= 1 ? "" : " - NOT reached");
+}
+
 void Execute(const std::string& line) {
     char verb[16] = {};
     char rest[MAX_PATH] = {};
@@ -146,12 +208,9 @@ void Execute(const std::string& line) {
             if (ShellToClient(x, y, &mapped)) {
                 x = mapped.x;
                 y = mapped.y;
-            } else if (Reforged() && ClientOrigin(&origin, &size)) {
-                // MW4Engine shows the 800x600 shell 4:3, centred in the client.
-                const int w = (std::min)(static_cast<int>(size.cx), MulDiv(size.cy, 4, 3));
-                const int h = MulDiv(w, 3, 4);
-                x = (size.cx - w) / 2 + MulDiv(x, w, 800);
-                y = (size.cy - h) / 2 + MulDiv(y, h, 600);
+            } else if (Reforged() && ClientOrigin(&origin, &size) && ShellCursor()) {
+                SeekShellPoint(x, y, size);
+                return;
             } else if (ClientOrigin(&origin, &size)) {
                 x = MulDiv(x, size.cx, 800);
                 y = MulDiv(y, size.cy, 600);

@@ -1624,10 +1624,10 @@ the hook installs (log) but the scenario was not run.
 | INST-1/2/3 install, update, uninstall | Renderer-independent; MW4Engine's files must join install/uninstall (step 4). MW4Engine also redirects `imagehlp.dll` itself (its P9). |
 | DISP-1 framed 1024x768 window, main monitor | **Overlap**: MW4Engine owns the window (`[display] mode=borderless`, `resolution`, `monitor=primary`). |
 | DISP-2 resolution list to 4K | **Overlap**: MW4Engine sets the mode itself (its P4: 2560x1440 menu and mission on the test monitor). |
-| DISP-3 Windowed checkbox, Alt+Enter | **Works, instantly** (`reforged.cpp`): the game window is restyled (framed at MW4Engine's `[display] resolution`, fitted and centred, or borderless over the monitor) and MW4Engine's output follows at once; the choice is saved as `mw4hook.ini [display] mode`. Tested with Alt+Enter in the menus and a mission (2560x1440 borderless <-> 1920x1080 framed, both ways). The checkbox calls the same code; its click is not automated under Reforged yet (see the harness note). |
+| DISP-3 Windowed checkbox, Alt+Enter | **Works, instantly** (`reforged.cpp`): the game window is restyled (framed at MW4Engine's `[display] resolution`, fitted and centred, or borderless over the monitor) and MW4Engine's output follows at once; the choice is saved as `mw4hook.ini [display] mode`. Tested with Alt+Enter in the menus and a mission (2560x1440 borderless <-> 1920x1080 framed, both ways). The checkbox calls the same code; its click is tested too (`Test-Mw4Reforged.ps1` RF-MENU, borderless -> framed -> borderless). |
 | DISP-4 32-bit only | Covered by MW4Engine ("every mode 32-bit"). |
 | CAMO-1 new pilot camouflage | Hooks; MW4Engine composes the 'Mech paint itself: needs a look. |
-| LAB-1/2/3, VAN-1 MechLab filter, Vanilla Free Market | The options callback (`Shell_CallbackHandler`) these and OPT-1, MW5 DEFAULT and new-pilot setup go through was installed only after `gos_SetScreenMode` was found, so under Reforged none of them worked; it is now installed on its own ("display: shell callback hook ok" under Reforged). Not run (menu clicks). |
+| LAB-1/2/3, VAN-1 MechLab filter, Vanilla Free Market | The options callback (`Shell_CallbackHandler`) these and OPT-1, MW5 DEFAULT and new-pilot setup go through was installed only after `gos_SetScreenMode` was found, so under Reforged none of them worked; it is now installed on its own ("display: shell callback hook ok" under Reforged). Not run yet; menu clicks now work under Reforged (RF-MENU), so they can be added. |
 | IA-1, COMP-1 Instant Action lance, full company | Game logic; not run. |
 | THR-1 Throttle Decay off holds | **Tested, works**: stock ramp (+0.06 per 0.15 s), holds at full, S through 0 into reverse and holds. |
 | THR-2 Throttle Decay on | **Tested, works**: MW5 ramp (+0.08 per 0.1 s), eases to 0 in about 0.6 s forward and 1.4 s from full reverse. Presets and X not run. |
@@ -1659,28 +1659,41 @@ background. The game does not read the keyboard through
 are what it uses. Mouse motion works through the DirectInput mouse filter.
 The game's cursor imports lead into MW4Engine, which calls the real functions
 through its own pointers, so with automation on under Reforged user32's
-`GetCursorPos`/`SetCursorPos` are detoured instead and `smove` maps into
-MW4Engine's centred 4:3 shell picture: the game reads the scripted position
-(measured on the Options button). **Menu clicks are still not delivered**:
-posting or sending the button messages to the game window or to MW4Engine's
-`mw4hook_output` child, and reporting the button down through
-`GetAsyncKeyState`/`GetKeyState`, and reporting the game window as the
-foreground, active and focus window (MW4Engine imports `GetForegroundWindow`
-and `GetFocus`), also all together, left the menu where it was. Logged
-callers (2026-12-02): neither the game nor MW4Engine ever calls
-`GetAsyncKeyState`/`GetKeyState` for `VK_LBUTTON` (only our hook does);
-MW4Engine calls `GetForegroundWindow`. So the button reaches the menus
-inside MW4Engine's handling of GameOS' mouse input (its P14 changes the menu
-buttons), which a test cannot reach from outside. MW4Engine has a test channel that keeps the app active
-in the background ("stays behind the user's windows", `_modtools\
-mw4hook_cmd.txt`), but creating that file does not turn it on and its
-switch is not documented. So the Reforged test (`tools/Test-Mw4Reforged.ps1`)
-reaches missions through `MW4HOOK_IA` and switches renderers through the
-setting and Classic's menu; under Reforged the menu screens (Options, the
-MechLab filter, Vanilla Campaign) are checked only in Classic, with the same
-option and script hooks (both installed under Reforged: "display: shell
-callback hook ok", the script rewrites in the log). A player's real clicks
-are not affected: this is the test harness only. MW4Engine starts Instant Action without the menus
+`GetCursorPos`/`SetCursorPos` are detoured instead.
+
+**Menu clicks work under Reforged** (2026-12-02). The posted
+`WM_LBUTTONDOWN`/`UP` always reached the menus; the cursor position was
+wrong. MW4Engine's input log shows it: set `MW4HOOK_INPUT_LOG=<file>` before
+starting the game and it writes every key event reaching GameOS ("down key
+0x01 ... status 0 -> 1") and, on each change, what the menu sees ("menu under
+the cursor <widget>, left status <n>, cursor <x> <y>", in 800x600 menu
+pixels). A scripted click showed left status 1, 2, 3, 0 over the frames, a
+complete press, at cursor `800 600`: the point `smove` computed for the
+centred 4:3 picture was read clamped to the menu's corner. MW4Engine's
+scaling of the cursor is not a fixed formula (measured at 2560x1440
+borderless: x' = (x - 320) * 4/3, y' = y; after an instant Windowed switch it
+changes again). So under Reforged `smove` searches instead of computing:
+it reads the menu's own cursor (the shell's mouse update stores normalized
+mouse * screen size through a pointer; pattern `DB 05 ?? ?? ?? ?? 8B 15 ??
+?? ?? ?? 6A 01 D8 4C 24 28 D8 25`, the pointer at +8; `0x01211C50` in 3.1c)
+and bisects the virtual cursor on both axes until the menu reads the
+requested point ("auto: shell 387 303 at client 610 302 (the menus read 387
+303)"). Tested with `tools/Test-Mw4Reforged.ps1` RF-MENU: Main Menu >
+Options > Video, the Windowed checkbox twice (borderless -> framed ->
+borderless, `mw4hook.ini` follows), OK back to the main menu.
+
+Seen on the way, still open: after an instant switch to framed (1920x1080
+at 320,167) the menu point (279, 155) needed client (77, -51), above the
+client area. MW4Engine's cursor scaling does not follow our restyle, so a
+player's pointer may not reach the top of the menus after the Windowed
+checkbox or Alt+Enter until the next start; needs a check with a real mouse.
+
+MW4Engine's test channel (`_modtools\mw4hook_cmd.txt`) is switched on by
+the environment variable `MW4HOOK_TEST=1` (not by the file); it knows only
+`shot`, keeps the app active in the background and ends on GameOS errors
+without a dialog. It is not needed for clicks.
+
+MW4Engine starts Instant Action without the menus
 when the environment variable `MW4HOOK_IA` is set: `1` = the pilot, map 0
 ('Eaton - Merc Alley'), 'Mech 0 (an Elemental), no lancemates;
 `mech=Vulture` picks a 'Mech by name; `mates=7` was accepted but still

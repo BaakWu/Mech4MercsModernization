@@ -9,9 +9,9 @@ pwsh ./tools/Test-Mw4Regression.ps1      # ~25-45 min, mostly the full-company m
 
 The release may be published only when the summary says **0 failed**.
 
-This covers Classic. Reforged (issue #64) has its own test, because menu
-clicks are not delivered under MW4Engine yet (`docs/HOOK.md`, "Classic /
-Reforged"); it needs a command-line installer with the pack appended:
+This covers Classic. Reforged (issue #64) has its own test (missions through
+MW4Engine's `MW4HOOK_IA`, menu clicks through RF-MENU; `docs/HOOK.md`,
+"Classic / Reforged"); it needs a command-line installer with the pack appended:
 
 ```powershell
 pwsh ./src/patcher/build.ps1 -HdMovies none
