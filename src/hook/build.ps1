@@ -71,7 +71,7 @@ $compile = @(
     "/Fe:`"$OutDir\dinput.dll`""
     '/link /MACHINE:X86'
     "/DEF:`"$def`""
-    'user32.lib advapi32.lib /SUBSYSTEM:WINDOWS /RELEASE'
+    'user32.lib advapi32.lib gdi32.lib /SUBSYSTEM:WINDOWS /RELEASE'
 ) -join ' '
 
 $command = "call `"$vcvars`" x86 >nul && $compile"

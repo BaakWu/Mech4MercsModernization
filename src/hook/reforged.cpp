@@ -11,16 +11,180 @@
 // restyled and resized, and the choice is written to mw4hook.ini so the next
 // start opens the same way. Our own window hooks (window.cpp) are not
 // installed under MW4Engine.
+//
+// Aim-point marker (issues #15, #23). In Classic the ddraw proxy draws it on
+// the finished frame; MW4Engine presents its own frames, so here it is drawn
+// in a click-through layered window owned by the game window and laid over
+// its client area: the same green ring at the aim point and line from the
+// reticle while the torso turns, with Classic's view projection.
 #include "hook.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cwchar>
+
+extern "C" int WINAPI Mw4AimMarker(float* yaw_offset, float* pitch_offset);  // aim.cpp
 
 namespace mw4hook {
 namespace {
 
 HWND g_window = nullptr;
 WNDPROC g_prev_proc = nullptr;
+
+// --- aim-point marker overlay ---------------------------------------------
+
+// Classic's cockpit view projection (ddraw_proxy.cpp, measured in 3.1c).
+constexpr float kViewScaleX = 2.02f;
+constexpr float kViewScaleY = 2.32f;
+constexpr COLORREF kKey = RGB(255, 0, 255);  // transparent
+
+struct Marker {
+    bool shown = false;
+    int w = 0, h = 0;      // client size
+    int cx = 0, cy = 0;    // aim point
+};
+Marker g_marker;
+CRITICAL_SECTION g_marker_lock;
+
+void PaintMarker(HDC dc, const RECT& rc) {
+    HBRUSH key = CreateSolidBrush(kKey);
+    FillRect(dc, &rc, key);
+    DeleteObject(key);
+    EnterCriticalSection(&g_marker_lock);
+    const Marker m = g_marker;
+    LeaveCriticalSection(&g_marker_lock);
+    if (!m.shown) {
+        return;
+    }
+    const int unit = m.h >= 900 ? 2 : 1;
+    const int radius = unit == 2 ? 5 : 3;
+    const int thick = (unit + 1) / 2 > 0 ? (unit + 1) / 2 : 1;
+    const int rx = m.w / 2;
+    const int ry = m.h / 2;
+    const float dx = static_cast<float>(m.cx - rx);
+    const float dy = static_cast<float>(m.cy - ry);
+    const float dist = std::sqrt(dx * dx + dy * dy);
+    SelectObject(dc, GetStockObject(NULL_BRUSH));
+    for (int pass = 0; pass < 2; ++pass) {
+        // A dark outline first, then green on top (as Classic).
+        HPEN pen = CreatePen(PS_SOLID, pass == 0 ? thick + 2 : thick,
+                             pass == 0 ? RGB(0x10, 0x10, 0x10) : RGB(0x40, 0xFF, 0x40));
+        HGDIOBJ old = SelectObject(dc, pen);
+        if (dist > radius * 1.5f) {
+            const int ex = m.cx - static_cast<int>(std::lround(dx / dist * radius));
+            const int ey = m.cy - static_cast<int>(std::lround(dy / dist * radius));
+            MoveToEx(dc, rx, ry, nullptr);
+            LineTo(dc, ex, ey);
+        }
+        Ellipse(dc, m.cx - radius, m.cy - radius, m.cx + radius + 1, m.cy + radius + 1);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+}
+
+LRESULT CALLBACK MarkerProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            PaintMarker(dc, rc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        default:
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+}
+
+DWORD WINAPI MarkerThread(LPVOID) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = MarkerProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"mw4patch_aim_marker";
+    RegisterClassW(&wc);
+    HWND overlay = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, g_window, nullptr, wc.hInstance, nullptr);
+    if (!overlay) {
+        Log("reforged: aim marker overlay not created (%lu)\n", GetLastError());
+        return 0;
+    }
+    SetLayeredWindowAttributes(overlay, kKey, 0, LWA_COLORKEY);
+    Log("reforged: aim marker overlay %p\n", overlay);
+    RECT placed = {0, 0, 0, 0};
+    bool visible = false;
+    for (;;) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            DispatchMessageW(&msg);
+        }
+        if (!IsWindow(g_window)) {
+            break;
+        }
+        float yaw = 0.0f;
+        float pitch = 0.0f;
+        RECT client{};
+        GetClientRect(g_window, &client);
+        POINT origin = {0, 0};
+        ClientToScreen(g_window, &origin);
+        const int w = client.right;
+        const int h = client.bottom;
+        const bool want = Mw4AimMarker(&yaw, &pitch) == 1 && IsWindowVisible(g_window) &&
+                          !IsIconic(g_window) && w > 0 && h > 0;
+        if (want) {
+            const float clamp = 1.4f;
+            yaw = (std::max)(-clamp, (std::min)(clamp, yaw));
+            pitch = (std::max)(-clamp, (std::min)(clamp, pitch));
+            Marker m;
+            m.shown = true;
+            m.w = w;
+            m.h = h;
+            m.cx = w / 2 - static_cast<int>(w * 0.5f * kViewScaleX * std::tan(yaw));
+            m.cy = h / 2 + static_cast<int>(h * 0.5f * kViewScaleY * std::tan(pitch));
+            EnterCriticalSection(&g_marker_lock);
+            const bool changed = !g_marker.shown || g_marker.cx != m.cx || g_marker.cy != m.cy ||
+                                 g_marker.w != w || g_marker.h != h;
+            g_marker = m;
+            LeaveCriticalSection(&g_marker_lock);
+            const RECT target = {origin.x, origin.y, origin.x + w, origin.y + h};
+            if (!visible || !EqualRect(&target, &placed)) {
+                SetWindowPos(overlay, nullptr, target.left, target.top, w, h,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                placed = target;
+                visible = true;
+                InvalidateRect(overlay, nullptr, FALSE);
+            } else if (changed) {
+                InvalidateRect(overlay, nullptr, FALSE);
+            }
+        } else if (visible) {
+            EnterCriticalSection(&g_marker_lock);
+            g_marker.shown = false;
+            LeaveCriticalSection(&g_marker_lock);
+            ShowWindow(overlay, SW_HIDE);
+            visible = false;
+        }
+        Sleep(8);
+    }
+    DestroyWindow(overlay);
+    return 0;
+}
+
+void StartMarkerOverlay() {
+    if (!GetConfig().aim_track_pointer || !GetConfig().aim_marker) {
+        return;
+    }
+    InitializeCriticalSection(&g_marker_lock);
+    HANDLE thread = CreateThread(nullptr, 0, MarkerThread, nullptr, 0, nullptr);
+    if (thread) {
+        CloseHandle(thread);
+    }
+}
 
 bool EngineIniPath(wchar_t* out, size_t cch) {
     const DWORD len = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cch));
@@ -152,6 +316,7 @@ bool InstallReforgedWindow() {
         SetWindowLongPtrA(found, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&ReforgedWindowProc)));
     Log("reforged: game window %p subclassed for Alt+Enter (mode %s)\n", found,
         ReforgedWindowedSetting() ? "windowed" : "borderless");
+    StartMarkerOverlay();
     return true;
 }
 
