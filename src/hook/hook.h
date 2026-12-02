@@ -76,6 +76,7 @@ bool Reforged();
 bool ReforgedWindowedSetting();
 void ReforgedSetWindowed(bool windowed);
 bool InstallReforgedWindow();
+void InstallReforgedMovies();  // at attach: MW4Engine opens mw4patch-hd\reforged copies
 
 // Options > Video "Windowed" checkbox script injection (shellscript.cpp).
 bool InstallShellScriptHook();

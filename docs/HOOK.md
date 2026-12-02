@@ -1597,20 +1597,20 @@ the hook installs (log) but the scenario was not run.
 | INST-1/2/3 install, update, uninstall | Renderer-independent; MW4Engine's files must join install/uninstall (step 4). MW4Engine also redirects `imagehlp.dll` itself (its P9). |
 | DISP-1 framed 1024x768 window, main monitor | **Overlap**: MW4Engine owns the window (`[display] mode=borderless`, `resolution`, `monitor=primary`). |
 | DISP-2 resolution list to 4K | **Overlap**: MW4Engine sets the mode itself (its P4: 2560x1440 menu and mission on the test monitor). |
-| DISP-3 Windowed checkbox, Alt+Enter | **Regresses as is**: the checkbox is still added (script hook) but its backend is off, so it would do nothing. Hide it, or map it to MW4Engine's `mode` (next start). |
+| DISP-3 Windowed checkbox, Alt+Enter | **Works, instantly** (`reforged.cpp`): the game window is restyled (framed at MW4Engine's `[display] resolution`, fitted and centred, or borderless over the monitor) and MW4Engine's output follows at once; the choice is saved as `mw4hook.ini [display] mode`. Tested with Alt+Enter in the menus and a mission (2560x1440 borderless <-> 1920x1080 framed, both ways). The checkbox calls the same code; its click is not automated under Reforged yet (see the harness note). |
 | DISP-4 32-bit only | Covered by MW4Engine ("every mode 32-bit"). |
 | CAMO-1 new pilot camouflage | Hooks; MW4Engine composes the 'Mech paint itself: needs a look. |
-| LAB-1/2/3, VAN-1 MechLab filter, Vanilla Free Market | Hooks (menu scripts); not run. |
+| LAB-1/2/3, VAN-1 MechLab filter, Vanilla Free Market | The options callback (`Shell_CallbackHandler`) these and OPT-1, MW5 DEFAULT and new-pilot setup go through was installed only after `gos_SetScreenMode` was found, so under Reforged none of them worked; it is now installed on its own ("display: shell callback hook ok" under Reforged). Not run (menu clicks). |
 | IA-1, COMP-1 Instant Action lance, full company | Game logic; not run. |
 | THR-1 Throttle Decay off holds | **Tested, works**: stock ramp (+0.06 per 0.15 s), holds at full, S through 0 into reverse and holds. |
 | THR-2 Throttle Decay on | **Tested, works**: MW5 ramp (+0.08 per 0.1 s), eases to 0 in about 0.6 s forward and 1.4 s from full reverse. Presets and X not run. |
 | OPT-1 Options > Game switches | Hooks (menu scripts); not run. |
 | AIM-1/3..8 aim point, Gyro Aim | **Tested, works** (Vulture, the regression's commands and thresholds): AIM-1 aim point +1.74 rad, torso +1.7397; AIM-3 heading unchanged; AIM-7 torso twisted 267 degrees (`full_turn`); AIM-5 Gyro off: aim turned with the legs (-2.843 rad both), Gyro on: legs +2.854 rad, aim 0.0000 rad in the world; AIM-6 drawn aim spread 0 over 178 frames; AIM-4 settled yaw command exactly 0, off and on; AIM-8 legs carried 100 % of their turn, torso never passed the aim point, then held. The aim point reads the game's DirectInput mouse motion (controller `+0x4AC`), not the cursor, so MW4Engine's cursor mapping does not touch it. |
-| AIM-2 aim-point marker line | **Lost**: drawn by our `ddraw.dll` proxy, which is not loaded. |
+| AIM-2 aim-point marker line | **Works**: drawn by GDI in a click-through, colour-keyed layered window owned by the game window over its client area (Classic's projection and colours). Measured at 2560x1440: ring at the centre when settled, a line from the centre toward the aim point while turning, ring back at the centre after. |
 | CTRL-1 joystick / gamepad | Works: device listing wrapped, Logitech Extreme 3D opened. |
-| MOV-1 upscaled movies | **Lost**: played by our `ddraw.dll` proxy; MW4Engine plays the original movies with its own MPEG-1 player. |
+| MOV-1 upscaled movies | **Works for the 14 MPEG-1 movies**: MW4Engine plays movies itself (pl_mpeg, sound from the file) and opens them with its own `CreateFileA/W` imports, which are pointed at `mw4patch-hd\reforged\<name>` when a copy exists: MPEG-1 at the upscaled size with the original's sound (`tools/hdmovies/reforged.py`, 417 MB). Measured: the intro logos play at 1920x1440 with their sound at full rate (FASA 218 of 219 frames shown) and the menu loop at 1280x1984 in its box. The AVI clips and `no_reinforcements.mpg` keep their originals. |
 | CRASH-1 | No crash in 7 Reforged starts and 4 missions so far. |
-| (#27) roster 'Mech names | **Regresses**: "names not redrawn (fonts 0)": MW4Engine replaces the `.d3f` fonts our redraw takes the typeface from. The HUD atlases are still upscaled by our hook. |
+| (#27) roster 'Mech names | **Works**: MW4Engine makes the game read its fonts from `Content\Fonts`, past the archive fetch the redraw watches, so under Reforged they are read from there: MW4Engine's MicroStyle stand-ins (Exo 2 ExtraBold, the face of its menus, 1024x1024 glyph sheets; the font code takes any 256k sheet). 128 'Mech names and 67 weapon names redrawn; the roster reads crisp and right-aligned at 2560x1440. |
 | (#43) HUD layout | Off (pattern patched); MW4Engine has its own (`hud_aspect`, `hud_scale`). |
 | (#46/#47) sound | Both hook sound (ours: background play, lost-buffer recovery; MW4Engine: 64 channels). Needs a listen. |
 
@@ -1626,8 +1626,15 @@ Automation now falls back to the process's visible top-level window
 background. The game does not read the keyboard through
 `GetDeviceState` here (no poll was seen); the posted `WM_KEYDOWN` messages
 are what it uses. Mouse motion works through the DirectInput mouse filter.
-The virtual cursor still depends on our cursor hooks, which are off, so menu
-clicks do not work yet. MW4Engine starts Instant Action without the menus
+The game's cursor imports lead into MW4Engine, which calls the real functions
+through its own pointers, so with automation on under Reforged user32's
+`GetCursorPos`/`SetCursorPos` are detoured instead and `smove` maps into
+MW4Engine's centred 4:3 shell picture: the game reads the scripted position
+(measured on the Options button). **Menu clicks are still not delivered**:
+posting or sending the button messages to the game window or to MW4Engine's
+`mw4hook_output` child, and reporting the button down through
+`GetAsyncKeyState`/`GetKeyState`, all left the menu where it was (no one but
+our own hook queried the button). Open for a Reforged regression run. MW4Engine starts Instant Action without the menus
 when the environment variable `MW4HOOK_IA` is set: `1` = the pilot, map 0
 ('Eaton - Merc Alley'), 'Mech 0 (an Elemental), no lancemates;
 `mech=Vulture` picks a 'Mech by name; `mates=7` was accepted but still

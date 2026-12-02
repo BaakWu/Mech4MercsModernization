@@ -47,3 +47,22 @@ pack.py <folder from steps 1-2> <repo>\hd-movies
 audio (the game plays its own sound). Frame count and rate are checked against
 the input. 1.3 GB becomes about 270 MB with no visible difference (SSIM 0.988
 against the CRF 16 masters).
+
+## 4. Reforged copies (`reforged.py`, issue #64)
+
+MW4Engine (Reforged) plays the movies with its own MPEG-1 player and takes the
+sound from the movie file, so it cannot use the H.264 copies above. For every
+MPEG-1 movie of the game with an upscaled copy this makes an MPEG-1 program
+stream at the upscaled size with the original's sound copied unchanged, under
+the original's file name:
+
+```text
+reforged.py <game>\Content\Movies <repo>\hd-movies <repo>\hd-movies-reforged [--q 5]
+```
+
+The hook opens them from `mw4patch-hd\reforged\` in place of
+`Content\Movies\<name>` (docs/HOOK.md, "Classic / Reforged"). q5 at 1920x1440
+measured SSIM 0.987 against the H.264 copies (Davion, 10 s; q3 0.991 at 1.5x
+the size). The set is 14 movies, 417 MB, frame counts equal to the originals.
+The AVI clips (packs, flags) and `no_reinforcements.mpg` (raw video inside)
+are not MPEG-1 and keep their originals under Reforged.

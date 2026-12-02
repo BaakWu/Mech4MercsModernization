@@ -221,6 +221,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         mw4hook::LogInit(instance);
         mw4hook::Log("dllmain: process attach\n");
         LogMw4Engine("attach");
+        if (mw4hook::GetConfig().hooks_enabled) {
+            mw4hook::InstallReforgedMovies();
+        }
         mw4hook::InstallImagehlpRedirect();
         EnableDpiAwareness();
         mw4hook::ResolveDinputExports();

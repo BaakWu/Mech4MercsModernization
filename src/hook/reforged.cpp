@@ -175,6 +175,69 @@ DWORD WINAPI MarkerThread(LPVOID) {
     return 0;
 }
 
+// --- upscaled movies (issue #52) -------------------------------------------
+//
+// MW4Engine plays the movies itself (pl_mpeg: MPEG-1 video, MPEG audio) and
+// opens 'Content\Movies\<name>' with its own CreateFile imports; our
+// DirectShow hooks (movies.cpp) never see a call. The Reforged copies are
+// MPEG-1 at the upscaled size with the original's sound, kept as
+// mw4patch-hd\reforged\<name> (the original's file name); MW4Engine's
+// CreateFileA/W imports are pointed at them when one exists.
+using CreateFileA_t = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using CreateFileW_t = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+CreateFileA_t g_engine_create_a = nullptr;
+CreateFileW_t g_engine_create_w = nullptr;
+wchar_t g_hd_dir[MAX_PATH] = {};  // <game>\mw4patch-hd\reforged\
+
+// The upscaled copy of a movie path, if there is one.
+bool HdMovie(const wchar_t* path, wchar_t* out, size_t cch) {
+    if (!path || !g_hd_dir[0]) {
+        return false;
+    }
+    const wchar_t* name = nullptr;
+    for (const wchar_t* p = path; *p; ++p) {
+        if (_wcsnicmp(p, L"movies\\", 7) == 0 || _wcsnicmp(p, L"movies/", 7) == 0) {
+            name = p + 7;
+        }
+    }
+    if (!name || !*name || wcschr(name, L'\\') || wcschr(name, L'/')) {
+        return false;
+    }
+    if (swprintf_s(out, cch, L"%ls%ls", g_hd_dir, name) < 0) {
+        return false;
+    }
+    return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
+}
+
+void LogMovie(const wchar_t* from, const wchar_t* to) {
+    static volatile LONG logged = 0;
+    if (InterlockedIncrement(&logged) <= 64) {
+        Log("reforged: movie %ls -> %ls\n", from, to);
+    }
+}
+
+HANDLE WINAPI Engine_CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                                 DWORD disposition, DWORD flags, HANDLE templ) {
+    wchar_t hd[MAX_PATH];
+    if (disposition == OPEN_EXISTING && HdMovie(path, hd, MAX_PATH)) {
+        LogMovie(path, hd);
+        return g_engine_create_w(hd, access, share, sa, disposition, flags, templ);
+    }
+    return g_engine_create_w(path, access, share, sa, disposition, flags, templ);
+}
+
+HANDLE WINAPI Engine_CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                                 DWORD disposition, DWORD flags, HANDLE templ) {
+    wchar_t wide[MAX_PATH];
+    wchar_t hd[MAX_PATH];
+    if (disposition == OPEN_EXISTING && path &&
+        MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH) > 0 && HdMovie(wide, hd, MAX_PATH)) {
+        LogMovie(wide, hd);
+        return g_engine_create_w(hd, access, share, sa, disposition, flags, templ);
+    }
+    return g_engine_create_a(path, access, share, sa, disposition, flags, templ);
+}
+
 void StartMarkerOverlay() {
     if (!GetConfig().aim_track_pointer || !GetConfig().aim_marker) {
         return;
@@ -299,6 +362,39 @@ void ReforgedSetWindowed(bool windowed) {
         WritePrivateProfileStringW(L"display", L"mode", windowed ? L"windowed" : L"borderless", path);
     }
     ApplyWindow(windowed);
+}
+
+// At attach (MW4Engine is loaded already; the movies open later).
+void InstallReforgedMovies() {
+    if (!Reforged()) {
+        return;
+    }
+    const DWORD len = GetModuleFileNameW(nullptr, g_hd_dir, MAX_PATH);
+    wchar_t* slash = (len && len < MAX_PATH) ? wcsrchr(g_hd_dir, L'\\') : nullptr;
+    if (!slash || wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_hd_dir), L"mw4patch-hd\\reforged\\") != 0) {
+        g_hd_dir[0] = L'\0';
+        return;
+    }
+    if (GetFileAttributesW(g_hd_dir) == INVALID_FILE_ATTRIBUTES) {
+        Log("reforged: no upscaled movies for MW4Engine (mw4patch-hd\\reforged)\n");
+        g_hd_dir[0] = L'\0';
+        return;
+    }
+    HMODULE engine = GetModuleHandleW(L"mw4hook.dll");
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    const bool a = PatchIatByAddress(engine, "KERNEL32.dll", kernel32,
+                                     reinterpret_cast<void*>(GetProcAddress(kernel32, "CreateFileA")),
+                                     reinterpret_cast<void*>(&Engine_CreateFileA),
+                                     reinterpret_cast<void**>(&g_engine_create_a));
+    const bool w = PatchIatByAddress(engine, "KERNEL32.dll", kernel32,
+                                     reinterpret_cast<void*>(GetProcAddress(kernel32, "CreateFileW")),
+                                     reinterpret_cast<void*>(&Engine_CreateFileW),
+                                     reinterpret_cast<void**>(&g_engine_create_w));
+    if (!g_engine_create_w) {
+        g_engine_create_w = CreateFileW;  // the A redirect opens the copy by its wide name
+    }
+    Log("reforged: upscaled movies for MW4Engine: CreateFileA %s, CreateFileW %s\n", a ? "ok" : "not patched",
+        w ? "ok" : "not patched");
 }
 
 // Retried until MW4Engine has created the game window. Returns true when done.

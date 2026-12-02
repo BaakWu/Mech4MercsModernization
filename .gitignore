@@ -43,3 +43,6 @@
 # MW4Engine and the HD Map Pack downloads (issue #64). Third-party; shipped
 # in the installer, never committed.
 /DX11HDFeatures/
+
+# MPEG-1 copies of the upscaled movies for Reforged (issue #64, tools/hdmovies/reforged.py).
+/hd-movies-reforged/
