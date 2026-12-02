@@ -9,7 +9,7 @@ param(
 )
 
 # Test-only: drive the running game through the hook's in-process automation
-# ([debug] automation=1 in mw4hook.ini). Nothing touches the real cursor,
+# ([debug] automation=1 in mw4patch.ini). Nothing touches the real cursor,
 # keyboard focus, or the desktop.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing

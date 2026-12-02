@@ -40,9 +40,9 @@ if (-not $NoBuild) {
 
 # The shipped settings must not enable development features or opt-in
 # behavior by default.
-$ini = Get-Content (Join-Path $repo 'artifacts\hook\mw4hook.ini') -Raw
-if ($ini -match '(?im)^\s*\[debug\]') { throw 'mw4hook.ini contains a [debug] section.' }
-if ($ini -match '(?im)^\s*(mw5|decay|track_pointer|gyro|full_company)\s*=\s*1') { throw 'mw4hook.ini enables an opt-in feature by default.' }
+$ini = Get-Content (Join-Path $repo 'artifacts\hook\mw4patch.ini') -Raw
+if ($ini -match '(?im)^\s*\[debug\]') { throw 'mw4patch.ini contains a [debug] section.' }
+if ($ini -match '(?im)^\s*(mw5|decay|track_pointer|gyro|full_company)\s*=\s*1') { throw 'mw4patch.ini enables an opt-in feature by default.' }
 
 $setup = Join-Path $repo 'artifacts\MW4Mercs-ModernizationPatch-Setup.exe'
 if (-not (Test-Path $setup)) { throw "Missing build output: $setup" }
@@ -53,6 +53,6 @@ Copy-Item $setup $out -Force
 
 Write-Host "Release: $out"
 Write-Host ("SHA-256: {0}" -f (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant())
-foreach ($f in 'dinput.dll', 'ddraw.dll', 'mw4hook.ini') {
+foreach ($f in 'dinput.dll', 'ddraw.dll', 'mw4patch.ini') {
     Write-Host ('  {0}  {1} (embedded)' -f (Get-FileHash (Join-Path $repo "artifacts\hook\$f") -Algorithm SHA256).Hash.ToLowerInvariant(), $f)
 }

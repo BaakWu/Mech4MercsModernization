@@ -195,7 +195,7 @@ pwsh -NoProfile -File tools/Test-Mw4Regression.ps1 -GameOnly            # add -S
 Remove-Item "$install\RESOURCE\Pilots" -Recurse -Force; Copy-Item $bak "$install\RESOURCE\Pilots" -Recurse
 ```
 
-`-GameOnly` needs `[controls] decay=0` and `[aim] gyro=0` in `mw4hook.ini`
+`-GameOnly` needs `[controls] decay=0` and `[aim] gyro=0` in `mw4patch.ini`
 (a fresh install has them); if it aborts with "mission A needs Throttle
 Decay and Gyro Aim off", install again. INST-* rows read SKIP with
 `-GameOnly`; that is expected.

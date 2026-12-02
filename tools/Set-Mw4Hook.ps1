@@ -28,7 +28,7 @@ function Backup-File([string]$name) {
 }
 
 if ($Uninstall) {
-    foreach ($name in 'dinput.dll', 'ddraw.dll', 'mw4hook.ini') {
+    foreach ($name in 'dinput.dll', 'ddraw.dll', 'mw4patch.ini') {
         $target = Join-Path $installPath $name
         if (Test-Path -LiteralPath $target -PathType Leaf) {
             if ($PSCmdlet.ShouldProcess($target, 'Remove hook file')) {
@@ -51,7 +51,7 @@ if ($Uninstall) {
 
 $dinput = Join-Path $HookDir 'dinput.dll'
 $ddraw = Join-Path $HookDir 'ddraw.dll'
-$ini = Join-Path $HookDir 'mw4hook.ini'
+$ini = Join-Path $HookDir 'mw4patch.ini'
 if (-not (Test-Path -LiteralPath $dinput -PathType Leaf)) {
     throw "Hook DLL not found: $dinput. Run src/hook/build.ps1 first."
 }
@@ -64,12 +64,12 @@ if (-not (Test-Path -LiteralPath $ini -PathType Leaf)) {
 
 Backup-File 'dinput.dll'
 Backup-File 'ddraw.dll'
-Backup-File 'mw4hook.ini'
+Backup-File 'mw4patch.ini'
 
 if ($PSCmdlet.ShouldProcess($installPath, 'Install mw4hook')) {
     Copy-Item -LiteralPath $dinput -Destination (Join-Path $installPath 'dinput.dll') -Force
     Copy-Item -LiteralPath $ddraw -Destination (Join-Path $installPath 'ddraw.dll') -Force
-    Copy-Item -LiteralPath $ini -Destination (Join-Path $installPath 'mw4hook.ini') -Force
+    Copy-Item -LiteralPath $ini -Destination (Join-Path $installPath 'mw4patch.ini') -Force
 }
 
 Write-Output "mw4hook installed in: $installPath"

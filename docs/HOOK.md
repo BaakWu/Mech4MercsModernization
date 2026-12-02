@@ -859,7 +859,7 @@ behaves the same):
 Issue #13. Both off by default. `mw5=1` gives the faster W/S and the MW5 key
 layout; **Throttle Decay** is a separate On/Off switch on Options > Game
 (below Splash Damage, included in that tab's Reset), saved as
-`[controls] decay=` in `mw4hook.ini`. It is added to `OM_Game.script` in
+`[controls] decay=` in `mw4patch.ini`. It is added to `OM_Game.script` in
 memory the same way as the Windowed checkbox (option id 202). The drive hook
 is installed whenever the hook layer is on, so the switch works at any time;
 with `mw5=0` and decay off it changes nothing.
@@ -1535,7 +1535,7 @@ device `0x01240674`, resolution table, selected size) are taken from operands
 inside those patterns, not hard-coded. None of these sites are in the
 resource-loader regions hashed by the multiplayer join handshake.
 
-## Configuration (`mw4hook.ini`)
+## Configuration (`mw4patch.ini`)
 
 ```ini
 [window]
@@ -1608,7 +1608,7 @@ abl_crash=S   ; damage the ABL frame's return address after S s: the #44 crash
 ## Build and install
 
 ```powershell
-pwsh ./src/hook/build.ps1        # artifacts/hook/dinput.dll, ddraw.dll, mw4hook.ini
+pwsh ./src/hook/build.ps1        # artifacts/hook/dinput.dll, ddraw.dll, mw4patch.ini
 pwsh ./src/patcher/build.ps1     # artifacts/mw4patch.exe (embeds the above)
 pwsh ./tools/Reset-Mw4TestInstall.ps1 -Force   # 7-Zip, or Windows' tar.exe
 .\artifacts\mw4patch.exe install "MekTek\Mechwarrior Mercenaries - Mektek Mekpak" --yes
@@ -1680,7 +1680,7 @@ multiplayer are untested; the 100-cycle toggle test is still to do.
 
 ## Uninstall
 
-- `mw4patch.exe uninstall` removes `dinput.dll`, `ddraw.dll`, `mw4hook.ini`
+- `mw4patch.exe uninstall` removes `dinput.dll`, `ddraw.dll`, `mw4patch.ini`
   and the windowed shortcut and restores `options.ini` and the old shortcut.
 - No game file on disk is changed; all patches are in memory.
 - Not rolled back: what the game saved while patched (pilot profiles,

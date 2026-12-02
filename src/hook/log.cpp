@@ -40,7 +40,7 @@ void LoadConfig() {
         return;
     }
     slash[1] = L'\0';
-    wcscat_s(path, MAX_PATH, L"mw4hook.ini");
+    wcscat_s(path, MAX_PATH, kIniFileName);
 
     g_config.window_enabled =
         GetPrivateProfileIntW(L"window", L"enabled", 1, path) != 0;

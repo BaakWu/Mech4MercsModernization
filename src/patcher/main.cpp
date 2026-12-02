@@ -5,7 +5,7 @@
 //   2. backs up options.ini and any conflicting hook files,
 //   3. patches the display configuration,
 //   4. extracts the embedded dinput.dll hook, ddraw.dll frontend scaler, and
-//      mw4hook.ini,
+//      mw4patch.ini,
 //   5. creates a windowed shortcut,
 //   6. writes an install record, and supports uninstall/rollback.
 //
@@ -42,8 +42,13 @@ constexpr const wchar_t* kHookName = L"dinput.dll";
 constexpr const wchar_t* kHookBackup = L"dinput.dll.mw4patch-backup";
 constexpr const wchar_t* kDdrawName = L"ddraw.dll";
 constexpr const wchar_t* kDdrawBackup = L"ddraw.dll.mw4patch-backup";
-constexpr const wchar_t* kIniName = L"mw4hook.ini";
-constexpr const wchar_t* kIniBackup = L"mw4hook.ini.mw4patch-backup";
+constexpr const wchar_t* kIniName = L"mw4patch.ini";
+constexpr const wchar_t* kIniBackup = L"mw4patch.ini.mw4patch-backup";
+// Up to 2.2.0 the settings file was mw4hook.ini. MW4Engine (the DX11
+// renderer, issue #64) reads its own mw4hook.ini from the game folder, so
+// ours was renamed; an update or uninstall retires the old one.
+constexpr const wchar_t* kLegacyIniName = L"mw4hook.ini";
+constexpr const wchar_t* kLegacyIniBackup = L"mw4hook.ini.mw4patch-backup";
 // The game's own imagehlp.dll (2003) stops NVIDIA's DirectDraw hardware path
 // ("Hardware Error", #35). Windows finds it on the game's DLL search path, so
 // it is set aside on install and put back on uninstall (owner decision
@@ -905,11 +910,52 @@ bool PromptYesNo(const wchar_t* question) {
     return buffer[0] == L'y' || buffer[0] == L'Y';
 }
 
-// A value in an installed mw4hook.ini: its number, or -1 when there is no
+// An earlier version's mw4hook.ini is ours when its install record lists
+// it and it is not MW4Engine's (that one has a [d3d11] section).
+bool LegacyIniIsOurs(const std::wstring& install) {
+    std::map<std::string, std::string> record;
+    if (!ReadKeyValueFile(Join(install, kRecordName), record) ||
+        !record.count("file.mw4hook.ini")) {
+        return false;
+    }
+    const std::wstring path = Join(install, kLegacyIniName);
+    if (!FileExists(path)) {
+        return false;
+    }
+    wchar_t keys[64] = {};
+    return GetPrivateProfileStringW(L"d3d11", nullptr, L"", keys, 64, path.c_str()) == 0;
+}
+
+// The installed settings to carry over: mw4patch.ini, or an earlier
+// version's mw4hook.ini; empty when there are none.
+std::wstring InstalledIniPath(const std::wstring& install) {
+    const std::wstring path = Join(install, kIniName);
+    if (FileExists(path)) {
+        return path;
+    }
+    return LegacyIniIsOurs(install) ? Join(install, kLegacyIniName) : std::wstring();
+}
+
+// Removes an earlier version's mw4hook.ini and puts back the file that
+// install backed up under that name (MW4Engine's settings, for example).
+void RetireLegacyIni(const std::wstring& install) {
+    const std::wstring path = Join(install, kLegacyIniName);
+    const std::wstring backup = Join(install, kLegacyIniBackup);
+    if (!DeleteFileW(path.c_str())) {
+        return;
+    }
+    Print(L"Removed the earlier settings file %ls (now %ls)\n", kLegacyIniName, kIniName);
+    if (FileExists(backup) &&
+        MoveFileExW(backup.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        Print(L"Restored previous %ls\n", kLegacyIniName);
+    }
+}
+
+// A value in the installed settings: its number, or -1 when there is no
 // such file or key.
 int InstalledIniInt(const std::wstring& install, const wchar_t* section, const wchar_t* key) {
-    const std::wstring path = Join(install, kIniName);
-    if (!FileExists(path)) {
+    const std::wstring path = InstalledIniPath(install);
+    if (path.empty()) {
         return -1;
     }
     return static_cast<int>(GetPrivateProfileIntW(section, key, -1, path.c_str()));
@@ -999,7 +1045,7 @@ void SetIniValue(std::string& text, const std::string& section, const std::strin
 // mw5: 1 / 0 = MW5-style controls on / off; -1 = keep the installed value
 // (off on a first install). company: the same for the full company of 7
 // lancemates in campaign missions. The Throttle Decay choice made in the game
-// (Options > Game, saved in mw4hook.ini) is kept across re-installs.
+// (Options > Game, saved in mw4patch.ini) is kept across re-installs.
 // movies: the upscaled movies (issue #52); -1 = keep the installed choice
 // (on for a first install). Ignored by a build without movies.
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
@@ -1057,8 +1103,8 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         const bool use_mw5 = mw5 >= 0 ? mw5 != 0 : installed_mw5 == 1;
         const bool use_company =
             company >= 0 ? company != 0 : InstalledFullCompany(install) == 1;
-        const std::wstring existing = Join(install, kIniName);
-        const int decay = FileExists(existing)
+        const std::wstring existing = InstalledIniPath(install);
+        const int decay = !existing.empty()
                               ? static_cast<int>(GetPrivateProfileIntW(L"controls", L"decay", 0,
                                                                        existing.c_str()))
                               : 0;
@@ -1076,7 +1122,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         SetIniValue(text, "aim", "track_pointer", use_track ? "1" : "0");
         SetIniValue(text, "campaign", "full_company", use_company ? "1" : "0");
         // Player tuning kept from an existing install.
-        if (FileExists(existing)) {
+        if (!existing.empty()) {
             for (const wchar_t* key : {L"sensitivity", L"marker", L"gyro", L"gyro_carry", L"auto_center"}) {
                 wchar_t value[64] = {};
                 GetPrivateProfileStringW(L"aim", key, L"", value, 64, existing.c_str());
@@ -1142,7 +1188,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         }
     }
     // Updating our own install: the hook files there are ours (an older
-    // version, or mw4hook.ini changed by the game), not files to restore.
+    // version, or mw4patch.ini changed by the game), not files to restore.
     if (FileExists(recordPath)) {
         backupDinput = false;
         backupDdraw = false;
@@ -1152,6 +1198,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     // An update keeps the player's display settings (resolution, Windowed);
     // only a first install sets the known-good 1024x768 / 32-bit keys.
     const bool updating = FileExists(recordPath);
+    const bool retireLegacyIni = LegacyIniIsOurs(install);
     std::map<std::string, std::string> oldRecord;
     if (updating) {
         ReadKeyValueFile(recordPath, oldRecord);
@@ -1234,7 +1281,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         return 1;
     }
     if (backupIni && !CopyFileTo(iniPath, iniBackup)) {
-        PrintError(L"error: could not back up mw4hook.ini\n");
+        PrintError(L"error: could not back up %ls\n", kIniName);
         return 1;
     }
 
@@ -1275,7 +1322,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         !MoveFileExW(iniTemp.c_str(), iniPath.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(iniTemp.c_str());
-        PrintError(L"error: could not install mw4hook.ini\n");
+        PrintError(L"error: could not install %ls\n", kIniName);
         Rollback(install, state);
         return 1;
     }
@@ -1404,7 +1451,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     record["target_sha256"] = kExpectedExeSha256;
     record["file.dinput.dll"] = dinputHash;
     record["file.ddraw.dll"] = ddrawHash;
-    record["file.mw4hook.ini"] = iniHash;
+    record["file.mw4patch.ini"] = iniHash;
     if (!hdMovies.empty()) {
         record["hd_movies"] = useMovies ? "1" : "0";
     } else if (oldRecord.count("hd_movies")) {
@@ -1430,7 +1477,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         record["backup.ddraw.dll"] = WideToUtf8(kDdrawBackup);
     }
     if (backupIni) {
-        record["backup.mw4hook.ini"] = WideToUtf8(kIniBackup);
+        record["backup.mw4patch.ini"] = WideToUtf8(kIniBackup);
     }
     if (state.existingShortcutBackup) {
         record["backup.existing_shortcut"] =
@@ -1442,6 +1489,9 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         return 1;
     }
     state.recordWritten = true;
+    if (retireLegacyIni) {
+        RetireLegacyIni(install);
+    }
 
     // An update keeps the player's display choices but repairs values the
     // game cannot use (the "hardware not compatible" dialog). Done last, so a
@@ -1459,7 +1509,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     Print(L"\nInstalled:\n");
     Print(L"  dinput.dll   %hs\n", dinputHash.c_str());
     Print(L"  ddraw.dll    %hs\n", ddrawHash.c_str());
-    Print(L"  mw4hook.ini %hs\n", iniHash.c_str());
+    Print(L"  mw4patch.ini %hs\n", iniHash.c_str());
     Print(L"  record      %ls\n", recordPath.c_str());
     Print(L"\nLaunch with the new shortcut, or:\n  MW4Mercs.exe -window\n");
     return 0;
@@ -1547,7 +1597,7 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
         recordDdrawHash = embeddedDdrawHash;
     }
     std::string recordIniHash;
-    it = record.find("file.mw4hook.ini");
+    it = record.find("file.mw4patch.ini");
     if (it != record.end()) {
         recordIniHash = it->second;
     }
@@ -1571,12 +1621,16 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
 
     removeIfMatches(dinputPath, recordDinputHash);
     removeIfMatches(ddrawPath, recordDdrawHash);
-    // mw4hook.ini is the patch's own settings file; the game writes to it
+    // mw4patch.ini is the patch's own settings file; the game writes to it
     // (Throttle Decay), so its hash changes. Always remove it (a
     // previous one, if any, is restored from its backup below).
     (void)recordIniHash;
     if (FileExists(iniPath)) {
         DeleteFileW(iniPath.c_str());
+    }
+    // An install made by 2.2.0 or earlier: its settings were mw4hook.ini.
+    if (LegacyIniIsOurs(install)) {
+        RetireLegacyIni(install);
     }
     // The hook's per-pilot records (new pilots' pending setup, camouflage).
     DeleteFileW(Join(install, L"mw4hook-pilots.ini").c_str());
@@ -1637,7 +1691,7 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     if (FileExists(iniBackup)) {
         if (MoveFileExW(iniBackup.c_str(), iniPath.c_str(),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            Print(L"Restored previous mw4hook.ini\n");
+            Print(L"Restored previous %ls\n", kIniName);
         }
     }
 

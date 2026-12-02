@@ -453,7 +453,7 @@ void LogOpen(REFGUID guid, HRESULT result, DWORD code, void* where) {
                            static_cast<LPCWSTR>(where), &module);
         mw4hook::Log("dinput: opening \"%s\" crashed DirectInput (exception %08lX at %p, module "
                      "%p + 0x%X); the device is skipped. If the game is unstable, unplug it "
-                     "or set [input] controllers=0 in mw4hook.ini\n",
+                     "or set [input] controllers=0 in mw4patch.ini\n",
                      name, code, where, module,
                      module ? static_cast<unsigned>(static_cast<char*>(where) -
                                                     reinterpret_cast<char*>(module))

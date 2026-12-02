@@ -42,7 +42,7 @@ aside the game's `Assets\Binaries\imagehlp.dll` (issue #35, NVIDIA Hardware
 Error) and writes the chosen options.
 **Broken looks like:** NVIDIA players get "Hardware Error"; options ticked in the installer are not applied.
 **Proof:** `mw4patch-install.ini` exists; `imagehlp.dll` gone and
-`imagehlp.dll.mw4patch-disabled` present; `mw4hook.ini` has
+`imagehlp.dll.mw4patch-disabled` present; `mw4patch.ini` has
 `[controls] mw5=1`, `[aim] track_pointer=1`, `[campaign] full_company=1`,
 `[controls] decay=0`. Installer output in `installer-install.log`.
 **Intent values:** all four ini values above; imagehlp renamed, not deleted.
@@ -217,7 +217,7 @@ AIM-5 is reported twice (mission A partial, then mission B): the second result i
 
 ## OPT-1
 **Intent:** Options > Game has Throttle Decay and Gyro Aim switches; switching them on takes effect and is saved.
-**Proof:** `controls: throttle decay on`, `aim: gyro aim on`; `mw4hook.ini` `[controls] decay=1`, `[aim] gyro=1`.
+**Proof:** `controls: throttle decay on`, `aim: gyro aim on`; `mw4patch.ini` `[controls] decay=1`, `[aim] gyro=1`.
 **Intent values:** both on in the log and both `1` in the ini.
 **Mechanics:** `OptDecayOn`, `OptGyroOn` coordinates (the "off" button is 100 px to the right), `OptGameTab`.
 
@@ -297,8 +297,8 @@ starting `auto:` are the automation's own and ignored).
 
 ## INST-2
 **Intent:** running the installer again updates in place and keeps the player's own choices (Throttle Decay, Gyro Aim on from OPT-1), with MW5 controls and the aim point still on.
-**Proof:** `mw4hook.ini` before/after: decay and gyro unchanged (both 1), `mw5=1`, `track_pointer=1`. `installer-update.log`.
-**Intent values:** all of those. If the last session stopped before OPT-1, the test sets `decay=1` / `gyro=1` in `mw4hook.ini` itself (the detail says so), so this check never depends on a menu step.
+**Proof:** `mw4patch.ini` before/after: decay and gyro unchanged (both 1), `mw5=1`, `track_pointer=1`. `installer-update.log`.
+**Intent values:** all of those. If the last session stopped before OPT-1, the test sets `decay=1` / `gyro=1` in `mw4patch.ini` itself (the detail says so), so this check never depends on a menu step.
 
 ## INST-3
 **Intent:** uninstall restores the stock game exactly: `imagehlp.dll`

@@ -49,7 +49,7 @@ restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
 - The hook files are replaced (not backed up, since they are ours), and the
   MW5 choice is applied.
 - The player's Throttle Decay, Gyro Aim, aim point (`[aim] track_pointer`)
-  and other aim settings from the installed `mw4hook.ini` are kept. The aim
+  and other aim settings from the installed `mw4patch.ini` are kept. The aim
   point is only realigned with `[controls] mw5` when the MW5 checkbox itself
   changes.
 - The player's display settings in `options.ini` are kept. Only a first
@@ -70,7 +70,7 @@ restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
 
 - the `dinput.dll` runtime hook,
 - the `ddraw.dll` frontend scaler,
-- `mw4hook.ini`,
+- `mw4patch.ini`,
 - the 32-file 3.1c core manifest,
 - the known-good `options.ini` template.
 
@@ -80,11 +80,11 @@ On install it:
 2. verifies all 32 core files against the embedded manifest,
 3. refuses to run while `MW4Mercs.exe` is running,
 4. backs up `options.ini`, any conflicting `dinput.dll` / `ddraw.dll` /
-   `mw4hook.ini`, and the existing game shortcut,
+   `mw4patch.ini`, and the existing game shortcut,
 5. patches the `[graphics options]` display keys to 1024x768, 32-bit, and
    `windowed=true` (the Options > Video > Windowed checkbox; see
    `docs/HOOK.md`),
-6. extracts `dinput.dll`, `ddraw.dll`, and `mw4hook.ini` (with `[controls]
+6. extracts `dinput.dll`, `ddraw.dll`, and `mw4patch.ini` (with `[controls]
    mw5` set from the MW5 choice, `[campaign] full_company` from the full
    company choice, and `decay` carried over from an existing install),
 7. creates `MechWarrior 4 Mercenaries (Windowed).lnk` and updates the existing
@@ -185,7 +185,7 @@ Default backup names:
 options.ini.mw4patch-backup
 dinput.dll.mw4patch-backup
 ddraw.dll.mw4patch-backup
-mw4hook.ini.mw4patch-backup
+mw4patch.ini.mw4patch-backup
 Shortcut to MW4Mercs.exe.lnk.mw4patch-backup
 ```
 
@@ -195,10 +195,30 @@ remove only files that match the recorded hooks and to restore the backups.
 
 If a recorded `dinput.dll` / `ddraw.dll` hash does not match the file on
 disk, uninstall leaves that file alone and keeps the backup rather than
-overwriting user changes. `mw4hook.ini` is always removed (the game writes
+overwriting user changes. `mw4patch.ini` is always removed (the game writes
 the Throttle Decay choice to it, so its hash changes), as are the
-`mw4hook-*.log` files; a pre-existing `mw4hook.ini` is restored from its
+`mw4hook-*.log` files; a pre-existing `mw4patch.ini` is restored from its
 backup.
+
+### Settings file renamed (issue #64)
+
+Up to 2.2.0 the settings file was `mw4hook.ini`. MW4Engine, the DX11
+renderer, reads its own `mw4hook.ini` from the game folder, so ours is now
+`mw4patch.ini`. An update from 2.2.0 or earlier carries the player's
+settings (MW5 controls, Throttle Decay, Gyro Aim, aim tuning, full company)
+over from `mw4hook.ini`, deletes it, and puts back the file that install had
+backed up as `mw4hook.ini.mw4patch-backup` (MW4Engine's settings, if the
+player had it installed first). Uninstalling a 2.2.0 install does the same.
+An `mw4hook.ini` is treated as ours only when the install record lists it
+(`file.mw4hook.ini`) and it has no `[d3d11]` section; MW4Engine's file is
+never changed.
+
+Tested 2026-12-01 from a fresh `MekTek.rar` extraction: MW4Engine's
+`mw4hook.ini` in the folder, 2.2.0 command-line install (it backed that file
+up), decay/gyro/sensitivity changed, new build installed over it (settings
+kept in `mw4patch.ini`, MW4Engine's file restored byte for byte), uninstall,
+then a 2.2.0 install removed by the new build. The folder matched the full
+manifest (1716 files) afterwards.
 
 ## Build
 

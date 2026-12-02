@@ -22,7 +22,7 @@
 //   shot  <file.bmp>    ask the ddraw proxy to save the next presented frame
 //   log   <text>
 //
-// Nothing here is active unless automation is enabled in mw4hook.ini.
+// Nothing here is active unless automation is enabled in mw4patch.ini.
 #include "hook.h"
 
 #include <cstdio>

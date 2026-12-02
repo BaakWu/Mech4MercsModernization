@@ -591,7 +591,7 @@ void SetGyroAim(bool enabled) {
     DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
     wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
     if (slash) {
-        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook.ini");
+        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), kIniFileName);
         WritePrivateProfileStringW(L"aim", L"gyro", enabled ? L"1" : L"0", path);
     }
     Log("aim: gyro aim %s\n", enabled ? "on" : "off");

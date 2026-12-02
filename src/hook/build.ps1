@@ -114,8 +114,8 @@ if (-not (Test-Path -LiteralPath $ddrawDll -PathType Leaf)) {
     throw "Build did not produce $ddrawDll"
 }
 
-$iniSource = Join-Path $src 'mw4hook.ini'
-$iniTarget = Join-Path $OutDir 'mw4hook.ini'
+$iniSource = Join-Path $src 'mw4patch.ini'
+$iniTarget = Join-Path $OutDir 'mw4patch.ini'
 if (-not (Test-Path -LiteralPath $iniSource -PathType Leaf)) {
     throw "Hook configuration not found: $iniSource"
 }

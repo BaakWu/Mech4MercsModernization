@@ -17,7 +17,7 @@ pwsh ./tools/New-Mw4Release.ps1 -NoBuild  # package what is in artifacts\
 ```
 
 The version is `kToolVersion` in `src/patcher/main.cpp`. The build refuses a
-shipped `mw4hook.ini` with a `[debug]` section or an opt-in feature enabled.
+shipped `mw4patch.ini` with a `[debug]` section or an opt-in feature enabled.
 See `docs/PATCHER.md`.
 
 ## Command-line installer

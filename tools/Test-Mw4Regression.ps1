@@ -688,7 +688,7 @@ function Invoke-Installer([ValidateSet('install', 'uninstall')][string]$Action, 
 # Test-only settings on top of what the installer wrote: the in-process
 # automation and the intro skip. Both are removed before the update/uninstall.
 function Enable-TestMode {
-    $ini = Join-Path $install 'mw4hook.ini'
+    $ini = Join-Path $install 'mw4patch.ini'
     $text = Get-Content -LiteralPath $ini -Raw
     if ($text -notmatch '(?m)^\[debug\]') {
         Set-Content -LiteralPath $ini -Value ($text.TrimEnd() + "`r`n`r`n[debug]`r`nautomation=1`r`n") -NoNewline
@@ -703,7 +703,7 @@ function Enable-TestMode {
     }
 }
 function Disable-TestMode {
-    $ini = Join-Path $install 'mw4hook.ini'
+    $ini = Join-Path $install 'mw4patch.ini'
     if (Test-Path -LiteralPath $ini) {
         $text = Get-Content -LiteralPath $ini -Raw
         $text = [regex]::Replace($text, '(?ms)\r?\n*^\[debug\]\r?\n(?:(?!^\[).)*', "`r`n")
@@ -886,8 +886,8 @@ function Invoke-GameOptions([bool]$Decay, [bool]$Gyro) {
     return [pscustomobject]@{
         Decay = ($lines | Where-Object { $_ -match '^controls: throttle decay (on|off)' } | Select-Object -Last 1)
         Gyro  = ($lines | Where-Object { $_ -match '^aim: gyro aim (on|off)' } | Select-Object -Last 1)
-        IniDecay = Get-IniValue (Join-Path $install 'mw4hook.ini') 'controls' 'decay'
-        IniGyro  = Get-IniValue (Join-Path $install 'mw4hook.ini') 'aim' 'gyro'
+        IniDecay = Get-IniValue (Join-Path $install 'mw4patch.ini') 'controls' 'decay'
+        IniGyro  = Get-IniValue (Join-Path $install 'mw4patch.ini') 'aim' 'gyro'
     }
 }
 
@@ -1307,10 +1307,10 @@ try {
             Assert (Test-Path -LiteralPath $record) 'no install record'
             Assert (-not (Test-Path -LiteralPath $imagehlp)) 'Assets\Binaries\imagehlp.dll is still in place'
             Assert (Test-Path -LiteralPath "$imagehlp.mw4patch-disabled") 'imagehlp.dll.mw4patch-disabled missing'
-            $ini = Join-Path $install 'mw4hook.ini'
+            $ini = Join-Path $install 'mw4patch.ini'
             foreach ($k in @(@('controls', 'mw5', '1'), @('aim', 'track_pointer', '1'), @('campaign', 'full_company', '1'), @('controls', 'decay', '0'))) {
                 $v = Get-IniValue $ini $k[0] $k[1]
-                Assert ($v -eq $k[2]) "mw4hook.ini [$($k[0])] $($k[1])=$v (expected $($k[2]))"
+                Assert ($v -eq $k[2]) "mw4patch.ini [$($k[0])] $($k[1])=$v (expected $($k[2]))"
             }
             # Upscaled movies (#52): every movie the record lists is in
             # mw4patch-hd with its recorded hash.
@@ -1330,11 +1330,11 @@ try {
 
     # 2. Game session, played again (up to -SessionAttempts) while scenarios
     # failed or did not run, from the state the install had before the first
-    # session: options.ini (display mode), mw4hook.ini (Throttle Decay, Gyro
+    # session: options.ini (display mode), mw4patch.ini (Throttle Decay, Gyro
     # Aim) and the pilot saves (the new pilot).
     $sessionStart = Join-Path $OutDir 'session-start'
     New-Item -ItemType Directory -Force -Path $sessionStart | Out-Null
-    foreach ($f in 'options.ini', 'mw4hook.ini') {
+    foreach ($f in 'options.ini', 'mw4patch.ini') {
         Copy-Item -LiteralPath (Join-Path $install $f) -Destination $sessionStart -Force
     }
     $sessionPilots = Join-Path $install 'RESOURCE\Pilots'
@@ -1345,7 +1345,7 @@ try {
     if ($script:attempt -gt 1) {
         $open = @($sessionIds | Where-Object { -not $results.Contains($_) -or $results[$_].Status -eq 'FAIL' })
         Write-Step "Session $($script:attempt) of $SessionAttempts`: $($open -join ', ') failed or did not run; playing the session again"
-        foreach ($f in 'options.ini', 'mw4hook.ini') {
+        foreach ($f in 'options.ini', 'mw4patch.ini') {
             Copy-Item -LiteralPath (Join-Path $sessionStart $f) -Destination (Join-Path $install $f) -Force
         }
         if (Test-Path -LiteralPath (Join-Path $sessionStart 'Pilots')) {
@@ -1394,7 +1394,7 @@ try {
         # Instant Action first (the new pilot has the MW5 controls the aim and
         # throttle checks need). Throttle Decay and Gyro Aim are off on a
         # fresh install.
-        $hookIni = Join-Path $install 'mw4hook.ini'
+        $hookIni = Join-Path $install 'mw4patch.ini'
         Assert ((Get-IniValue $hookIni 'controls' 'decay') -eq '0' -and (Get-IniValue $hookIni 'aim' 'gyro') -eq '0') 'mission A needs Throttle Decay and Gyro Aim off'
 
         $iaOk = Test-Scenario 'IA-1' {
@@ -1460,8 +1460,8 @@ try {
             $on = Invoke-GameOptions $true $true
             Assert ($on.Decay -match 'on$') "no 'controls: throttle decay on' ($($on.Decay))"
             Assert ($on.Gyro -match 'on$') "no 'aim: gyro aim on' ($($on.Gyro))"
-            Assert ($on.IniDecay -eq '1' -and $on.IniGyro -eq '1') "mw4hook.ini decay=$($on.IniDecay) gyro=$($on.IniGyro)"
-            'Throttle Decay on, Gyro Aim on, both saved to mw4hook.ini'
+            Assert ($on.IniDecay -eq '1' -and $on.IniGyro -eq '1') "mw4patch.ini decay=$($on.IniDecay) gyro=$($on.IniGyro)"
+            'Throttle Decay on, Gyro Aim on, both saved to mw4patch.ini'
         } | Out-Null
 
         try {
@@ -1801,7 +1801,7 @@ try {
     if (-not $GameOnly) {
         # 3. Update in place, uninstall, manifest.
         Test-Scenario 'INST-2' {
-            $ini = Join-Path $install 'mw4hook.ini'
+            $ini = Join-Path $install 'mw4patch.ini'
             # The player's choices the update must keep: Throttle Decay and
             # Gyro Aim on (OPT-1 switches them on in the game). If the last
             # session did not get that far, the test makes the choice itself,
@@ -1831,7 +1831,7 @@ try {
             $imagehlp = Join-Path $install 'Assets\Binaries\imagehlp.dll'
             Assert (Test-Path -LiteralPath $imagehlp) 'imagehlp.dll not restored'
             Assert (-not (Test-Path -LiteralPath "$imagehlp.mw4patch-disabled")) 'imagehlp.dll.mw4patch-disabled left behind'
-            $left = @('dinput.dll', 'ddraw.dll', 'mw4hook.ini', 'mw4patch-install.ini', 'mw4hook-pilots.ini', 'MechWarrior 4 Mercenaries (Windowed).lnk', 'mw4patch-hd') |
+            $left = @('dinput.dll', 'ddraw.dll', 'mw4patch.ini', 'mw4hook.ini', 'mw4patch-install.ini', 'mw4hook-pilots.ini', 'MechWarrior 4 Mercenaries (Windowed).lnk', 'mw4patch-hd') |
                 Where-Object { Test-Path -LiteralPath (Join-Path $install $_) }
             $logs = @(Get-ChildItem -LiteralPath $install -Filter 'mw4hook*' -ErrorAction SilentlyContinue)
             Assert (-not $left -and -not $logs) "left behind: $(@($left) + @($logs | ForEach-Object Name) -join ', ')"

@@ -152,7 +152,7 @@ void LoadConfig() {
         return;
     }
     slash[1] = L'\0';
-    wcscat_s(path, MAX_PATH, L"mw4hook.ini");
+    wcscat_s(path, MAX_PATH, L"mw4patch.ini");
     g_stretch_enabled =
         GetPrivateProfileIntW(L"frontend", L"stretch", 1, path) != 0;
     wchar_t filter[32] = {};

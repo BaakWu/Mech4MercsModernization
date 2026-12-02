@@ -67,7 +67,12 @@ bool GameFullscreen();
 // Options > Video "Windowed" checkbox script injection (shellscript.cpp).
 bool InstallShellScriptHook();
 
-// Runtime configuration (mw4hook.ini next to the game executable).
+// The patch's settings file, next to the game executable. Called
+// mw4hook.ini up to 2.2.0; renamed because MW4Engine (the DX11 renderer,
+// issue #64) reads its own mw4hook.ini from the same folder.
+constexpr const wchar_t* kIniFileName = L"mw4patch.ini";
+
+// Runtime configuration (mw4patch.ini next to the game executable).
 struct Config {
     bool log_enabled = true;
     bool hooks_enabled = true;
@@ -144,7 +149,7 @@ void InstallImagehlpRedirect();
 // MW5-style keyboard driving (controls.cpp).
 bool InstallControlsHooks();
 bool ThrottleDecayEnabled();
-void SetThrottleDecay(bool enabled);  // Options > Game; saved to mw4hook.ini
+void SetThrottleDecay(bool enabled);  // Options > Game; saved to mw4patch.ini
 // screen_open: called from Options > Controls (DEFAULT); false elsewhere
 // (a new pilot), where the key assignments bypass the screen redraw.
 void ApplyMw5Layout(int(__stdcall* callback)(DWORD, DWORD, int*), DWORD a1, DWORD a2,
@@ -201,7 +206,7 @@ constexpr int kCamoCount = 52;       // MekTek's MechLab camouflage list
 constexpr int kCamoNone = 51;        // "None" (code '_')
 extern const char* const kCamoNames[kCamoCount];
 int CamoIndex(char code);
-void SetGyroAim(bool enabled);  // Options > Game; saved to mw4hook.ini
+void SetGyroAim(bool enabled);  // Options > Game; saved to mw4patch.ini
 
 const Config& GetConfig();
 

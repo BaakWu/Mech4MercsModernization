@@ -302,7 +302,7 @@ A **runtime hook** shipped in a GUI installer:
 ```text
 MW4Mercs-ModernizationPatch-Setup-<version>.exe   (src/patcher, MW4PATCH_GUI)
   - verifies the 3.1c build and core files
-  - installs dinput.dll, ddraw.dll, mw4hook.ini (embedded), optional MW5 controls
+  - installs dinput.dll, ddraw.dll, mw4patch.ini (embedded), optional MW5 controls
   - backs up options.ini / shortcut / conflicting files, writes an install record
   - updates in place; uninstall restores the original folder
 
@@ -401,7 +401,7 @@ High-value files:
    install record.
 9. **The release is the GUI installer** built by `tools/New-Mw4Release.ps1`.
    It must never write a file named like a game file (the game folder has its
-   own `README.txt`), and the shipped `mw4hook.ini` must not enable debug or
+   own `README.txt`), and the shipped `mw4patch.ini` must not enable debug or
    opt-in features (the build checks).
 10. **Document every binary change** with:
     - target file name and SHA-256
@@ -546,7 +546,7 @@ High-value files:
   - backs up `options.ini`, conflicting hook files, and the existing shortcut,
   - patches the display keys to 1024x768/32-bit and `windowed=true`,
   - embeds an `asInvoker` manifest (no installer-detection UAC prompt),
-  - installs the embedded `dinput.dll`, `ddraw.dll`, and `mw4hook.ini`,
+  - installs the embedded `dinput.dll`, `ddraw.dll`, and `mw4patch.ini`,
   - installs and backs up `ddraw.dll` as part of the same rollback record,
   - creates a windowed shortcut and updates the existing game shortcut,
   - writes `mw4patch-install.ini` with installed hashes and backup names,

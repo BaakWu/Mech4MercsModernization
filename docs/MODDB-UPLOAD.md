@@ -153,7 +153,7 @@ SHA-256:
   aiming twists only the torso, and the legs turn only when you turn (A/D)
   or ask them to. Center Legs To Torso (Shift+Space) and Center Torso To
   Legs (C) work as before. If you preferred the old behavior, set
-  `auto_center=1` under `[aim]` in `mw4hook.ini`.
+  `auto_center=1` under `[aim]` in `mw4patch.ini`.
 
 1.7.0
 
@@ -177,7 +177,7 @@ the game's automatic torso centering turned the legs toward the torso a
 moment after you aimed, so the whole 'Mech rotated on its own. While the aim
 point is in use, automatic centering is now off — aiming twists only the
 torso, and the legs turn only when you turn (A/D) or ask them to
-(Shift+Space / C). Old behavior is one line in `mw4hook.ini` (`auto_center=1`).
+(Shift+Space / C). Old behavior is one line in `mw4patch.ini` (`auto_center=1`).
 
 Everything from 1.7.0 is included: the MechLab weight-class filter, sharp
 'Mech names in the lance roster, the Main Menu badge, salvage camouflage,

@@ -65,7 +65,7 @@ void SaveJoystickNone(bool disabled) {
     if (!slash) {
         return;
     }
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook.ini");
+    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), kIniFileName);
     WritePrivateProfileStringW(L"input", L"joystick_none", disabled ? L"1" : L"0", path);
 }
 constexpr int kResolutionCount = 29;

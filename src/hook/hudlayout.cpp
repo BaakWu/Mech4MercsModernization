@@ -676,7 +676,7 @@ void ReadAnchorOverrides() {
     if (!slash) {
         return;
     }
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook.ini");
+    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), kIniFileName);
     for (HudClass& c : g_classes) {
         wchar_t key[64];
         wsprintfW(key, L"hud_anchor_%S", c.name);
