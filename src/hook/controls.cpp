@@ -426,8 +426,23 @@ bool InstallControlsHooks() {
         }
     }
     // push ecx; fld qword [esp+8] = 5 bytes, position independent.
+    const bool engine_hooked = drive[0] == 0xE9;  // MW4Engine's jmp (Reforged)
     InstallDetour(drive, 5, reinterpret_cast<void*>(&Hook_Drive),
                   reinterpret_cast<void**>(&g_drive));
+    if (engine_hooked && GetConfig().debug_drive_stock) {
+        // Test aid: the game's own step, past MW4Engine's hook: its 5 bytes
+        // (push ecx; fld qword [esp+8]) and a jump to the rest, unchanged.
+        auto* stock = static_cast<unsigned char*>(
+            VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (stock) {
+            const unsigned char head[] = {0x51, 0xDD, 0x44, 0x24, 0x08, 0xE9};
+            memcpy(stock, head, sizeof(head));
+            *reinterpret_cast<LONG*>(stock + 6) = static_cast<LONG>((drive + 5) - (stock + 10));
+            FlushInstructionCache(GetCurrentProcess(), stock, 16);
+            g_drive = reinterpret_cast<Drive_t>(stock);
+            Log("controls: [debug] drive_stock: the game's own drive step, MW4Engine's hook bypassed\n");
+        }
+    }
     Log("controls: drive hook %s (mw5 %d, throttle decay %d, auto-center flag %s)\n",
         g_drive ? "ok" : "FAILED", GetConfig().controls_mw5 ? 1 : 0, static_cast<int>(g_decay),
         g_auto_center ? "found" : "not found");

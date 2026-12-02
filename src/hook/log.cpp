@@ -79,6 +79,7 @@ void LoadConfig() {
     g_config.debug_hud_trace =
         GetPrivateProfileIntW(L"debug", L"hud_trace", 0, path) != 0;
     g_config.debug_hud_dump = GetPrivateProfileIntW(L"debug", L"hud_dump", 0, path) != 0;
+    g_config.debug_drive_stock = GetPrivateProfileIntW(L"debug", L"drive_stock", 0, path) != 0;
     g_config.debug_hud_factor =
         static_cast<int>(GetPrivateProfileIntW(L"debug", L"hud_factor", 0, path));
     g_config.sound_background = GetPrivateProfileIntW(L"sound", L"background", 1, path) != 0;

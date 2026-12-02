@@ -1641,9 +1641,13 @@ the hook installs (log) but the scenario was not run.
 | (#43) HUD layout | Off (pattern patched); MW4Engine has its own (`hud_aspect`, `hud_scale`). |
 | (#46/#47) sound | Both hook sound (ours: background play, lost-buffer recovery; MW4Engine: 64 channels). Needs a listen. |
 
-Open: the first S frame from full forward went +1.00 -> +0.60 with an
-Elemental (MW4Engine's Instant Action default); compare with Classic in the
-same 'Mech before calling it a difference.
+The first S frame from full forward goes +1.00 -> +0.60 (Elemental and
+Vulture), then -0.06 per step, through 0 to the smallest reverse (-0.26 in a
+Vulture). That is the game's own throttle logic, not MW4Engine: with
+`[debug] drive_stock=1` our hook calls the game's drive step past MW4Engine's
+jump (its 5 bytes and a jump to the unchanged rest) and the Vulture gives the
+same sequence (2026-12-02), and Classic runs show the same -0.26 first reverse
+step for the Vulture.
 
 **Test harness under Reforged.** The automation posts keys to the game
 window that our `CreateWindowExA` hook records; under Reforged that hook is
@@ -1660,8 +1664,19 @@ MW4Engine's centred 4:3 shell picture: the game reads the scripted position
 (measured on the Options button). **Menu clicks are still not delivered**:
 posting or sending the button messages to the game window or to MW4Engine's
 `mw4hook_output` child, and reporting the button down through
-`GetAsyncKeyState`/`GetKeyState`, all left the menu where it was (no one but
-our own hook queried the button). Open for a Reforged regression run. MW4Engine starts Instant Action without the menus
+`GetAsyncKeyState`/`GetKeyState`, and reporting the game window as the
+foreground, active and focus window (MW4Engine imports `GetForegroundWindow`
+and `GetFocus`), all left the menu where it was (no one but our own hook
+queried the button). MW4Engine has a test channel that keeps the app active
+in the background ("stays behind the user's windows", `_modtools\
+mw4hook_cmd.txt`), but creating that file does not turn it on and its
+switch is not documented. So the Reforged test (`tools/Test-Mw4Reforged.ps1`)
+reaches missions through `MW4HOOK_IA` and switches renderers through the
+setting and Classic's menu; under Reforged the menu screens (Options, the
+MechLab filter, Vanilla Campaign) are checked only in Classic, with the same
+option and script hooks (both installed under Reforged: "display: shell
+callback hook ok", the script rewrites in the log). A player's real clicks
+are not affected: this is the test harness only. MW4Engine starts Instant Action without the menus
 when the environment variable `MW4HOOK_IA` is set: `1` = the pilot, map 0
 ('Eaton - Merc Alley'), 'Mech 0 (an Elemental), no lancemates;
 `mech=Vulture` picks a 'Mech by name; `mates=7` was accepted but still

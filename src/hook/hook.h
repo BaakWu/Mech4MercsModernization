@@ -122,6 +122,9 @@ struct Config {
     bool hud_smooth = true;         // [hud] smooth: HUD lines drawn anti-aliased (#43)
     bool debug_hud_trace = false;   // [debug] hud_trace: log the HUD's draws per request
     bool debug_hud_dump = false;    // [debug] hud_dump: write the original HUD images
+    // [debug] drive_stock: under Reforged, run the game's own drive step and
+    // not MW4Engine's hook on it (test aid: is a throttle behaviour the game's?)
+    bool debug_drive_stock = false;
     int debug_hud_factor = 0;       // [debug] hud_factor: force the HUD image factor (2/4)
     bool sound_background = true;  // [sound] background: keep playing when unfocused (#26)
     bool sound_recover = true;  // [sound] recover: survive a lost DirectSound device (#46)
