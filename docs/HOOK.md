@@ -1346,7 +1346,9 @@ each joiner flies one of the host's campaign lancemates in that lancemate's
 - *Launch*: `preMission.script`'s Launch starts the network screens
   (`START_NETWORK_SHELLS_COMMAND`) instead of the single-player game when a
   co-op host has joiners; a watcher added to `Shell.script` does the same
-  for the joiners when the host's `LAUNCH` arrives. Small additions to the
+  for the joiners when the host's `LAUNCH` arrives, each in turn 8 s apart
+  (two game browsers searching at the same moment from one PC left one
+  without the host's game). Small additions to the
   network screens do what their buttons would during a co-op launch: the
   console's Host / Connect, the host settings' Start (the game is named
   "<host pilot> co-op"), the browser's Update and Join on that game, the
@@ -1365,9 +1367,13 @@ with its AI lance; when the host quits, a joiner is told so (a notice over its c
 and its game is a single-player campaign on its copy of the save. A failed join is retried
 up to 3 times with a fresh game list.
 
+Tested with up to two joiners (three games on one PC); not yet across two
+machines.
+
 **Limits (experimental)**: LAN only; joiners cannot refit or trade (above);
-the joiner's debriefing is worked out from its own copy of the campaign and
-the host's save wins afterwards; solo missions stay solo; the co-op game's
+the joiner's debriefing is worked out from its own copy of the campaign
+(repair costs from its own view of the mission, so it can differ by a few
+hundred C-Bills) and the host's save wins afterwards; solo missions stay solo; the co-op game's
 name is saved as the host's default server name.
 
 ### Vanilla campaign pilots (`[campaign] vanilla=1`; issue #48)
