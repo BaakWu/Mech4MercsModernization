@@ -783,7 +783,9 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
     if (cmd == kShellSaveOptions) {
         // The game rewrites screenwidth/screenheight from its own index map,
         // which disagrees with the dropdown for some entries. Write ours last.
-        PersistResolution();
+        if (!Reforged()) {
+            PersistResolution();  // under Reforged MW4Engine writes the size (its P4)
+        }
         PersistWindowed();
     }
     if (cmd == kShellCreateNewPilot && result >= 0) {
@@ -1049,6 +1051,9 @@ void DisplayInit() {
     GetPrivateProfileStringW(L"graphics options", L"windowed", L"true", value, 32,
                              g_options_path);
     g_windowed = !(_wcsicmp(value, L"false") == 0 || wcscmp(value, L"0") == 0);
+    if (Reforged()) {
+        g_windowed = ReforgedWindowedSetting();  // MW4Engine's mw4hook.ini [display] mode
+    }
     int w = static_cast<int>(GetPrivateProfileIntW(L"graphics options", L"screenwidth",
                                                    1024, g_options_path));
     int h = static_cast<int>(GetPrivateProfileIntW(L"graphics options", L"screenheight",
@@ -1083,6 +1088,14 @@ void SetWindowedMode(bool windowed) {
         return;
     }
     g_windowed = windowed;
+    if (Reforged()) {
+        // MW4Engine's window (reforged.cpp); options.ini kept in step.
+        Log("display: windowed -> %d (Reforged: %s)\n", windowed ? 1 : 0,
+            windowed ? "framed window" : "borderless");
+        PersistWindowed();
+        ReforgedSetWindowed(windowed);
+        return;
+    }
     Log("display: windowed -> %d (%s)\n", windowed ? 1 : 0,
         windowed ? "framed window" : "borderless fullscreen");
     PersistWindowed();
@@ -1110,8 +1123,6 @@ bool InstallDisplayHooks() {
                                     "8B 46 30 83 F8 1C 0F 87 ?? ?? ?? ?? FF 24 85 ?? ?? ?? ??");
     unsigned char* table = FindUnique(
         "resolution_table", "BF ?? ?? ?? ?? 8B F1 2B F9 2B F3 89 44 24 14 BD ?? ?? ?? ??");
-    unsigned char* callback = FindUnique("shell_callback",
-                                         "8B 44 24 0C 8B 08 41 81 F9 E8 00 00 00 0F 87");
     if (!handler) {
         Log("display: mode handler not found; display hooks disabled\n");
         return true;
@@ -1163,12 +1174,25 @@ bool InstallDisplayHooks() {
 
     InstallDetour(ssm, 9, reinterpret_cast<void*>(&Hook_SetScreenMode),
                   reinterpret_cast<void**>(&g_set_screen_mode));
-    if (callback) {
-        InstallDetour(callback, 6, reinterpret_cast<void*>(&Hook_ShellCallback),
-                      reinterpret_cast<void**>(&g_shell_callback));
+    Log("display: hooks %s\n", g_set_screen_mode ? "ok" : "failed");
+    return true;
+}
+
+// Returns true when done so the caller stops retrying.
+bool InstallShellCallbackHook() {
+    static bool done = false;
+    if (done) {
+        return true;
     }
-    Log("display: hooks %s / %s\n", g_set_screen_mode ? "ok" : "failed",
-        g_shell_callback ? "ok" : "failed");
+    unsigned char* callback = FindUnique("shell_callback",
+                                         "8B 44 24 0C 8B 08 41 81 F9 E8 00 00 00 0F 87");
+    if (!callback) {
+        return false;  // not unpacked yet; retry
+    }
+    done = true;
+    InstallDetour(callback, 6, reinterpret_cast<void*>(&Hook_ShellCallback),
+                  reinterpret_cast<void**>(&g_shell_callback));
+    Log("display: shell callback hook %s\n", g_shell_callback ? "ok" : "failed");
     return true;
 }
 

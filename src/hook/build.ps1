@@ -47,6 +47,7 @@ $sources = @(
     'iat.cpp',
     'imagehlp.cpp',
     'log.cpp',
+    'reforged.cpp',
     'shellscript.cpp',
     'window.cpp'
 ) | ForEach-Object { Join-Path $src $_ }

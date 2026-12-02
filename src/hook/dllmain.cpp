@@ -115,7 +115,11 @@ DWORD WINAPI HudThread(LPVOID) {
 
 DWORD WINAPI HookThread(LPVOID) {
     const mw4hook::Config& config = mw4hook::GetConfig();
-    bool display_done = !config.hooks_enabled || !config.display_enabled;
+    // Under Reforged MW4Engine owns the display (its jmp is on
+    // gos_SetScreenMode); reforged.cpp drives its window instead.
+    bool display_done = !config.hooks_enabled || !config.display_enabled || mw4hook::Reforged();
+    bool callback_done = !config.hooks_enabled;
+    bool reforged_window_done = !config.hooks_enabled || !mw4hook::Reforged();
     bool script_done = !config.hooks_enabled || !config.checkbox_enabled;
     bool controls_done = !config.hooks_enabled;
     bool aim_done = !config.hooks_enabled;
@@ -137,6 +141,9 @@ DWORD WINAPI HookThread(LPVOID) {
     for (int i = 0; i < 300; ++i) {
         if (!display_done) {
             display_done = mw4hook::InstallDisplayHooks();
+        }
+        if (!callback_done) {
+            callback_done = mw4hook::InstallShellCallbackHook();
         }
         if (!script_done) {
             script_done = mw4hook::InstallShellScriptHook();
@@ -171,6 +178,9 @@ DWORD WINAPI HookThread(LPVOID) {
     }
     for (int i = 0; i < 240; ++i) {
         mw4hook::InstallHooks();
+        if (!reforged_window_done) {
+            reforged_window_done = mw4hook::InstallReforgedWindow();
+        }
         Sleep(250);
     }
     return 0;

@@ -64,6 +64,19 @@ void SetWindowedMode(bool windowed);
 void SelectedSize(int* width, int* height);
 bool GameFullscreen();
 
+// The game's options/shell callback (Shell_CallbackHandler): every option
+// the hook answers (display.cpp). Installed on its own so it also works
+// under Reforged, where the display hooks are not.
+bool InstallShellCallbackHook();
+
+// Reforged (reforged.cpp, issue #64): MW4Engine is loaded (our version.dll
+// loads it before this DLL attaches). The Windowed setting then drives
+// MW4Engine's window and its mw4hook.ini [display] mode.
+bool Reforged();
+bool ReforgedWindowedSetting();
+void ReforgedSetWindowed(bool windowed);
+bool InstallReforgedWindow();
+
 // Options > Video "Windowed" checkbox script injection (shellscript.cpp).
 bool InstallShellScriptHook();
 
