@@ -1605,7 +1605,7 @@ the hook installs (log) but the scenario was not run.
 | THR-1 Throttle Decay off holds | **Tested, works**: stock ramp (+0.06 per 0.15 s), holds at full, S through 0 into reverse and holds. |
 | THR-2 Throttle Decay on | **Tested, works**: MW5 ramp (+0.08 per 0.1 s), eases to 0 in about 0.6 s forward and 1.4 s from full reverse. Presets and X not run. |
 | OPT-1 Options > Game switches | Hooks (menu scripts); not run. |
-| AIM-1/3..8 aim point, Gyro Aim | Mouse hooks install, but the pointer comes through our cursor mapping, a display-side hook that is off, and MW4Engine maps the cursor itself; MW4Engine also changes `minchange` and the torso input under auto-centring (its P11, P11b). **Must be tested.** |
+| AIM-1/3..8 aim point, Gyro Aim | **Tested, works** (Vulture, the regression's commands and thresholds): AIM-1 aim point +1.74 rad, torso +1.7397; AIM-3 heading unchanged; AIM-7 torso twisted 267 degrees (`full_turn`); AIM-5 Gyro off: aim turned with the legs (-2.843 rad both), Gyro on: legs +2.854 rad, aim 0.0000 rad in the world; AIM-6 drawn aim spread 0 over 178 frames; AIM-4 settled yaw command exactly 0, off and on; AIM-8 legs carried 100 % of their turn, torso never passed the aim point, then held. The aim point reads the game's DirectInput mouse motion (controller `+0x4AC`), not the cursor, so MW4Engine's cursor mapping does not touch it. |
 | AIM-2 aim-point marker line | **Lost**: drawn by our `ddraw.dll` proxy, which is not loaded. |
 | CTRL-1 joystick / gamepad | Works: device listing wrapped, Logitech Extreme 3D opened. |
 | MOV-1 upscaled movies | **Lost**: played by our `ddraw.dll` proxy; MW4Engine plays the original movies with its own MPEG-1 player. |
@@ -1618,15 +1618,22 @@ Open: the first S frame from full forward went +1.00 -> +0.60 with an
 Elemental (MW4Engine's Instant Action default); compare with Classic in the
 same 'Mech before calling it a difference.
 
-**Test harness under Reforged.** With the game in the background GameOS
-does not poll the keyboard (an injected key never reached a keyboard poll,
-also after `activate`), and the virtual cursor depends on our cursor hooks,
-which are off. MW4Engine starts Instant Action without the menus when the
-environment variable `MW4HOOK_IA` is set (`1`: pilot, map 0 'Eaton - Merc
-Alley', 'Mech 0, no lancemates; keys `pilot`, `time`, `diff`, `lance`,
-`level`, `mates` exist, format not documented). The automation command
-`drive forward|backward <ms>` holds Accelerate/Decelerate in the drive step
-without the keyboard; THR-1/THR-2 above were measured with it.
+**Test harness under Reforged.** The automation posts keys to the game
+window that our `CreateWindowExA` hook records; under Reforged that hook is
+not installed (MW4Engine has bent the window imports), so no key was sent.
+Automation now falls back to the process's visible top-level window
+(`GameWindow()` in `automation.cpp`), and W/A/D reach the game in the
+background. The game does not read the keyboard through
+`GetDeviceState` here (no poll was seen); the posted `WM_KEYDOWN` messages
+are what it uses. Mouse motion works through the DirectInput mouse filter.
+The virtual cursor still depends on our cursor hooks, which are off, so menu
+clicks do not work yet. MW4Engine starts Instant Action without the menus
+when the environment variable `MW4HOOK_IA` is set: `1` = the pilot, map 0
+('Eaton - Merc Alley'), 'Mech 0 (an Elemental), no lancemates;
+`mech=Vulture` picks a 'Mech by name; `mates=7` was accepted but still
+started without lancemates. Other keys seen in the DLL: `pilot`, `time`,
+`diff`, `lance`, `level`. The automation command `drive forward|backward
+<ms>` holds Accelerate/Decelerate in the drive step without the keyboard.
 
 **Tested** (fresh `MekTek.rar` extraction, our 2.2.0+ build installed,
 MW4Engine's package unpacked over it, our `version.dll` in place of

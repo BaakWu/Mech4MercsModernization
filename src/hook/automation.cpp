@@ -69,6 +69,28 @@ struct MouseMotion {
     LONG sent_y = 0;
 } g_motion;
 
+// The game's main window. MainWindow() is recorded by our CreateWindowExA
+// hook, which is not installed under Reforged (MW4Engine has already bent the
+// window imports, issue #64); then this process's visible top-level window.
+BOOL CALLBACK FindProcessWindow(HWND hwnd, LPARAM out) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd) && !GetWindow(hwnd, GW_OWNER)) {
+        *reinterpret_cast<HWND*>(out) = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HWND GameWindow() {
+    if (HWND hwnd = MainWindow()) {
+        return hwnd;
+    }
+    HWND found = nullptr;
+    EnumWindows(FindProcessWindow, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
 std::wstring GameDirFile(const wchar_t* name) {
     wchar_t path[MAX_PATH];
     DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -81,7 +103,7 @@ std::wstring GameDirFile(const wchar_t* name) {
 }
 
 bool ClientOrigin(POINT* origin, SIZE* size) {
-    HWND hwnd = MainWindow();
+    HWND hwnd = GameWindow();
     if (!hwnd) {
         return false;
     }
@@ -142,7 +164,7 @@ void Execute(const std::string& line) {
         if (hold <= 0) {
             hold = 150;
         }
-        HWND hwnd = MainWindow();
+        HWND hwnd = GameWindow();
         EnterCriticalSection(&g_lock);
         LPARAM where = MAKELPARAM(g_cursor.x, g_cursor.y);
         LeaveCriticalSection(&g_lock);
@@ -179,7 +201,7 @@ void Execute(const std::string& line) {
         }
         if (count > 1) {
             const UINT repeat_scan = MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
-            HWND repeat_hwnd = MainWindow();
+            HWND repeat_hwnd = GameWindow();
             for (int i = 0; i < count && repeat_hwnd; ++i) {
                 PostMessageA(repeat_hwnd, WM_KEYDOWN, vk, 1 | (repeat_scan << 16));
                 Sleep(static_cast<DWORD>(hold));
@@ -189,7 +211,7 @@ void Execute(const std::string& line) {
             return;
         }
         const UINT scan = MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
-        HWND hwnd = MainWindow();
+        HWND hwnd = GameWindow();
         InterlockedExchange(&g_key_code, static_cast<LONG>(scan));
         InterlockedExchange(&g_key_until, static_cast<LONG>(GetTickCount() + hold));
         if (hwnd) {
@@ -225,7 +247,7 @@ void Execute(const std::string& line) {
         // Hold or release a key (e.g. Shift) around other commands.
         const UINT vk = static_cast<UINT>(strtol(rest, nullptr, 0));
         const UINT scan = MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
-        HWND hwnd = MainWindow();
+        HWND hwnd = GameWindow();
         if (hwnd) {
             const bool down = _stricmp(verb, "keydown") == 0;
             PostMessageA(hwnd, down ? WM_KEYDOWN : WM_KEYUP, vk,
@@ -246,7 +268,7 @@ void Execute(const std::string& line) {
     } else if (_stricmp(verb, "activate") == 0) {
         // Tell GameOS it is the active app (exclusive fullscreen ignores
         // input otherwise). Test-only; the real window does not get focus.
-        HWND hwnd = MainWindow();
+        HWND hwnd = GameWindow();
         if (hwnd) {
             PostMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
             PostMessageA(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
@@ -254,7 +276,7 @@ void Execute(const std::string& line) {
         Sleep(300);
     } else if (_stricmp(verb, "altenter") == 0) {
         // Alt+Enter as the window procedure sees it (context bit 29 = Alt).
-        HWND hwnd = MainWindow();
+        HWND hwnd = GameWindow();
         if (hwnd) {
             const LPARAM down = 1 | (0x1C << 16) | (1 << 29);
             PostMessageA(hwnd, WM_SYSKEYDOWN, VK_RETURN, down);
@@ -267,7 +289,7 @@ void Execute(const std::string& line) {
         int x = 0;
         int y = 0;
         sscanf_s(rest, "%d %d", &x, &y);
-        HWND hwnd = MainWindow();
+        HWND hwnd = GameWindow();
         if (hwnd) {
             SetWindowPos(hwnd, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         }
