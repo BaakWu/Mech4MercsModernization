@@ -27,7 +27,7 @@
 //                    PLAYERS <n> <campaign 0|1>\t<pilot>|<ready>\t...
 //                        (the host first; campaign 1: the host has gone on
 //                        into its campaign, joiners follow)
-//                    LAUNCH            (the host launched a mission: follow)
+//                    LAUNCH <n>        (the host launched a mission: follow, n*8 s on)
 //                    START <mission>   END <won 0|1> <end delay ms>
 //
 // A joiner stores each save as "Co-op <host pilot>.mw4", or "Co-op <host> 2"
@@ -84,6 +84,7 @@ volatile LONG g_ready_request = 0;  // joiner: 1 not ready, 2 ready, sent by the
 volatile bool g_launch = false;
 volatile LONG g_launch_follow = 0;  // joiner: the shell has not followed yet
 volatile bool g_lost_notice = false;  // joiner: tell the player the host left
+volatile LONG g_follow_at = 0;         // joiner: when its turn to follow the launch comes
 
 // The lobby as the joiner last heard it, or as the host has it.
 struct Player {
@@ -693,10 +694,14 @@ DWORD WINAPI ClientThread(LPVOID param) {
             g_launch = false;
             g_launch_follow = 0;
             Log("coop session: the host cancelled the launch\n");
-        } else if (line == "LAUNCH") {
+        } else if (line.compare(0, 6, "LAUNCH") == 0) {
+            int order = 0;
+            sscanf_s(line.c_str(), "LAUNCH %d", &order);
+            order = order < 0 ? 0 : order > kMaxPeers ? kMaxPeers : order;
+            g_follow_at = static_cast<LONG>(GetTickCount() + order * 8000u);
             g_launch = true;
             InterlockedExchange(&g_launch_follow, 1);
-            Log("coop session: the host launched a mission\n");
+            Log("coop session: the host launched a mission (turn %d)\n", order);
         } else if (sscanf_s(line.c_str(), "START %63s", text, static_cast<unsigned>(sizeof(text))) ==
                    1) {
             EnterCriticalSection(&g_lock);
@@ -941,8 +946,21 @@ bool CoopShareLaunch() {
         return false;
     }
     g_launch = true;
-    SendToAll("LAUNCH");
-    Log("coop session: launch sent to %d joiner(s)\n", CoopShareJoinerCount());
+    // Each joiner gets its turn (LAUNCH <n>): joiners follow 8 s apart, so
+    // their game browsers do not search the network at the same moment (two
+    // at once on one PC: one of them never saw the host's game).
+    int order = 0;
+    for (int i = 0; i < kMaxPeers; ++i) {
+        EnterCriticalSection(&g_lock);
+        const bool live = g_peer_used[i] && g_peers[i].hello;
+        LeaveCriticalSection(&g_lock);
+        if (live) {
+            char line[32];
+            sprintf_s(line, "LAUNCH %d", order++);
+            PeerSend(i, line);
+        }
+    }
+    Log("coop session: launch sent to %d joiner(s)\n", order);
     return true;
 }
 
@@ -990,7 +1008,11 @@ bool CoopShareTakeNotice(char* line1, size_t cch1, char* line2, size_t cch2) {
 }
 
 bool CoopShareTakeFollow() {
-    return g_joining && g_launch && InterlockedExchange(&g_launch_follow, 0) != 0;
+    if (!g_joining || !g_launch || !g_launch_follow ||
+        static_cast<int>(GetTickCount() - static_cast<DWORD>(g_follow_at)) < 0) {
+        return false;  // not launched, or not this joiner's turn yet
+    }
+    return InterlockedExchange(&g_launch_follow, 0) != 0;
 }
 
 // Whether a game in the network browser is the co-op host's: its address
