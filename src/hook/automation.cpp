@@ -14,6 +14,8 @@
 //   click               left button down for ~150 ms, then up
 //   mouse <dx> <dy> [ms] relative mouse motion (mickeys) spread over ms
 //   key   <vk> [ms] [n] press a virtual key (decimal or 0x hex) n times
+//   drive <forward|backward> <ms>  hold Accelerate/Decelerate in the drive
+//                       step (no keyboard; works with the game in the background)
 //   activate            post WM_ACTIVATEAPP/WM_ACTIVATE to the game window
 //   setwindowed <0|1>   call the Windowed backend directly (diagnostics)
 //   altenter            post Alt+Enter to the window procedure
@@ -230,6 +232,17 @@ void Execute(const std::string& line) {
                          1 | (scan << 16) | (down ? 0 : 0xC0000000));
         }
         Sleep(100);
+    } else if (_stricmp(verb, "drive") == 0) {
+        // "drive forward|backward <ms>": hold Accelerate / Decelerate in the
+        // drive step itself (no keyboard; see SetAutomationDrive).
+        char dir[16] = {};
+        int ms = 0;
+        sscanf_s(rest, "%15s %d", dir, static_cast<unsigned>(sizeof(dir)), &ms);
+        const int direction = _stricmp(dir, "forward") == 0 ? 1 : (_stricmp(dir, "backward") == 0 ? -1 : 0);
+        if (direction != 0 && ms > 0) {
+            SetAutomationDrive(direction, GetTickCount() + static_cast<DWORD>(ms));
+            Sleep(static_cast<DWORD>(ms) + 100);
+        }
     } else if (_stricmp(verb, "activate") == 0) {
         // Tell GameOS it is the active app (exclusive fullscreen ignores
         // input otherwise). Test-only; the real window does not get focus.
@@ -414,6 +427,10 @@ void AutomationFilterDeviceState(DWORD size, void* data, HRESULT* result) {
         LONG code = g_key_code;
         if (code > 0 && code < 256 && Due(&g_key_until)) {
             static_cast<unsigned char*>(data)[code] = 0x80;
+            static LONG logged_code = 0;
+            if (InterlockedExchange(&logged_code, code) != code) {
+                Log("auto: key scan 0x%02lx delivered to a keyboard poll\n", code);
+            }
         }
     }
 }

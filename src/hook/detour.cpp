@@ -118,10 +118,22 @@ void* InstallDetour(unsigned char* target, size_t stolen, void* hook, void** tra
     if (!trampoline) {
         return nullptr;
     }
-    memcpy(trampoline, target, stolen);
-    trampoline[stolen] = 0xE9;
-    *reinterpret_cast<LONG*>(trampoline + stolen + 1) =
-        static_cast<LONG>((target + stolen) - (trampoline + stolen + 5));
+    if (target[0] == 0xE9) {
+        // Another module already hooks this entry with a jmp rel32 (MW4Engine,
+        // issue #64): chain to it. The trampoline goes where that jump went;
+        // only its 5 bytes are replaced, so the bytes after it, which its own
+        // trampoline returns to, stay as they are.
+        unsigned char* const previous = target + 5 + *reinterpret_cast<LONG*>(target + 1);
+        trampoline[0] = 0xE9;
+        *reinterpret_cast<LONG*>(trampoline + 1) =
+            static_cast<LONG>(previous - (trampoline + 5));
+        Log("detour: %p already jumps to %p; chained\n", target, previous);
+    } else {
+        memcpy(trampoline, target, stolen);
+        trampoline[stolen] = 0xE9;
+        *reinterpret_cast<LONG*>(trampoline + stolen + 1) =
+            static_cast<LONG>((target + stolen) - (trampoline + stolen + 5));
+    }
     FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
     // Publish the trampoline before the jump goes live.
     *reinterpret_cast<void* volatile*>(trampoline_out) = trampoline;

@@ -1576,13 +1576,57 @@ export is not a switch: the VR mod that uses it reads MW4Engine's memory at
 fixed offsets for one build (`kashban/Mechwarrior-4-VR-Mod`,
 `mod/src/mw4hook_abi.h`).
 
-**Our hooks under Reforged** (first run, 2026-12-01). These patterns are not
-found because MW4Engine has already patched those bytes, so the features
-are off: `gos_SetScreenMode` (window and display; MW4Engine owns them),
-`HUD scale` (HUD layout) and **`keyboard_drive` (MW5-style controls and
-Throttle Decay; to be fixed)**. These hook as usual: member fetch (menu
-scripts), mouse step (aim), camo, GameOS error and heap fixes, ABL crash
-report, movies.
+**Our hooks under Reforged** (2026-12-01). MW4Engine has already patched
+the bytes of `gos_SetScreenMode` (window and display) and `HUD scale` (HUD
+layout), so those patterns are not found and the features are off. At the
+keyboard drive step (`0x0054F2A0`) it put a `jmp` over the first 5 bytes;
+`InstallDetour` now recognises a `jmp rel32` already at a target and chains
+to it (the game calls our hook, our trampoline jumps where MW4Engine's
+`jmp` went, MW4Engine's trampoline returns to the original), and
+`keyboard_drive` has a second pattern for the hooked entry. These hook as
+usual: member fetch (menu scripts), mouse step and mouse active (aim), camo,
+`hud_name_table`, sound, GameOS error and heap fixes, ABL crash report,
+movie hooks, DirectInput device listing.
+
+**Regression scenarios under Reforged** (`tools/Test-Mw4Regression.ps1`,
+the features to preserve). "Tested" = measured under Reforged; "hooks" =
+the hook installs (log) but the scenario was not run.
+
+| Scenario | Under Reforged |
+|---|---|
+| INST-1/2/3 install, update, uninstall | Renderer-independent; MW4Engine's files must join install/uninstall (step 4). MW4Engine also redirects `imagehlp.dll` itself (its P9). |
+| DISP-1 framed 1024x768 window, main monitor | **Overlap**: MW4Engine owns the window (`[display] mode=borderless`, `resolution`, `monitor=primary`). |
+| DISP-2 resolution list to 4K | **Overlap**: MW4Engine sets the mode itself (its P4: 2560x1440 menu and mission on the test monitor). |
+| DISP-3 Windowed checkbox, Alt+Enter | **Regresses as is**: the checkbox is still added (script hook) but its backend is off, so it would do nothing. Hide it, or map it to MW4Engine's `mode` (next start). |
+| DISP-4 32-bit only | Covered by MW4Engine ("every mode 32-bit"). |
+| CAMO-1 new pilot camouflage | Hooks; MW4Engine composes the 'Mech paint itself: needs a look. |
+| LAB-1/2/3, VAN-1 MechLab filter, Vanilla Free Market | Hooks (menu scripts); not run. |
+| IA-1, COMP-1 Instant Action lance, full company | Game logic; not run. |
+| THR-1 Throttle Decay off holds | **Tested, works**: stock ramp (+0.06 per 0.15 s), holds at full, S through 0 into reverse and holds. |
+| THR-2 Throttle Decay on | **Tested, works**: MW5 ramp (+0.08 per 0.1 s), eases to 0 in about 0.6 s forward and 1.4 s from full reverse. Presets and X not run. |
+| OPT-1 Options > Game switches | Hooks (menu scripts); not run. |
+| AIM-1/3..8 aim point, Gyro Aim | Mouse hooks install, but the pointer comes through our cursor mapping, a display-side hook that is off, and MW4Engine maps the cursor itself; MW4Engine also changes `minchange` and the torso input under auto-centring (its P11, P11b). **Must be tested.** |
+| AIM-2 aim-point marker line | **Lost**: drawn by our `ddraw.dll` proxy, which is not loaded. |
+| CTRL-1 joystick / gamepad | Works: device listing wrapped, Logitech Extreme 3D opened. |
+| MOV-1 upscaled movies | **Lost**: played by our `ddraw.dll` proxy; MW4Engine plays the original movies with its own MPEG-1 player. |
+| CRASH-1 | No crash in 7 Reforged starts and 4 missions so far. |
+| (#27) roster 'Mech names | **Regresses**: "names not redrawn (fonts 0)": MW4Engine replaces the `.d3f` fonts our redraw takes the typeface from. The HUD atlases are still upscaled by our hook. |
+| (#43) HUD layout | Off (pattern patched); MW4Engine has its own (`hud_aspect`, `hud_scale`). |
+| (#46/#47) sound | Both hook sound (ours: background play, lost-buffer recovery; MW4Engine: 64 channels). Needs a listen. |
+
+Open: the first S frame from full forward went +1.00 -> +0.60 with an
+Elemental (MW4Engine's Instant Action default); compare with Classic in the
+same 'Mech before calling it a difference.
+
+**Test harness under Reforged.** With the game in the background GameOS
+does not poll the keyboard (an injected key never reached a keyboard poll,
+also after `activate`), and the virtual cursor depends on our cursor hooks,
+which are off. MW4Engine starts Instant Action without the menus when the
+environment variable `MW4HOOK_IA` is set (`1`: pilot, map 0 'Eaton - Merc
+Alley', 'Mech 0, no lancemates; keys `pilot`, `time`, `diff`, `lance`,
+`level`, `mates` exist, format not documented). The automation command
+`drive forward|backward <ms>` holds Accelerate/Decelerate in the drive step
+without the keyboard; THR-1/THR-2 above were measured with it.
 
 **Tested** (fresh `MekTek.rar` extraction, our 2.2.0+ build installed,
 MW4Engine's package unpacked over it, our `version.dll` in place of

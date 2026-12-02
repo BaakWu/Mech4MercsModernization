@@ -57,6 +57,8 @@ float g_last_written = 0.0f;
 bool g_have_last = false;
 volatile LONG g_decay = 0;      // Options > Game > Throttle Decay
 bool g_decay_armed = false;     // last throttle change came from W/S
+volatile LONG g_auto_drive = 0;           // test automation: 1 / -1 held
+volatile LONG g_auto_drive_until = 0;     // GetTickCount when it ends
 
 float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -88,6 +90,16 @@ void __fastcall Hook_Drive(char* self, void*, double now) {
             *reinterpret_cast<int*>(self + kForwardHeld) = 0;
         }
     }
+    if (g_auto_drive != 0) {
+        if (static_cast<LONG>(GetTickCount() - static_cast<DWORD>(g_auto_drive_until)) < 0) {
+            *reinterpret_cast<int*>(self + kForwardHeld) = g_auto_drive > 0 ? 1 : 0;
+            *reinterpret_cast<int*>(self + kBackwardHeld) = g_auto_drive < 0 ? 1 : 0;
+        } else {
+            *reinterpret_cast<int*>(self + kForwardHeld) = 0;
+            *reinterpret_cast<int*>(self + kBackwardHeld) = 0;
+            InterlockedExchange(&g_auto_drive, 0);
+        }
+    }
     g_drive(self, now);
     if (auto_center) {
         *auto_center = auto_center_mode;
@@ -96,6 +108,19 @@ void __fastcall Hook_Drive(char* self, void*, double now) {
     float t = *reinterpret_cast<float*>(self + kThrottle);
     const bool forward = *reinterpret_cast<int*>(self + kForwardHeld) > 0;
     const bool backward = *reinterpret_cast<int*>(self + kBackwardHeld) > 0;
+    if (GetConfig().debug_automation) {
+        // Test aid: the step runs, and what the Accelerate/Decelerate keys do.
+        static bool reported = false;
+        static int held = -1;
+        const int now_held = (forward ? 1 : 0) | (backward ? 2 : 0);
+        if (!reported || now_held != held) {
+            Log("controls: drive step %p, throttle %+.2f, accelerate %d, decelerate %d\n", self, t,
+                *reinterpret_cast<int*>(self + kForwardHeld),
+                *reinterpret_cast<int*>(self + kBackwardHeld));
+            reported = true;
+            held = now_held;
+        }
+    }
     double dt = g_have_last ? now - g_last_now : 0.0;
     if (dt < 0.0 || dt > 0.25) {
         dt = 0.0;  // first frame, pause, or a time jump
@@ -348,6 +373,11 @@ void ApplyMw5Layout(int(__stdcall* callback)(DWORD, DWORD, int*), DWORD a1, DWOR
     Log("controls: MW5 key layout applied (%d bindings, mouse on, mouse X = torso)\n", applied);
 }
 
+void SetAutomationDrive(int direction, DWORD until) {
+    InterlockedExchange(&g_auto_drive_until, static_cast<LONG>(until));
+    InterlockedExchange(&g_auto_drive, direction);
+}
+
 bool ThrottleDecayEnabled() { return g_decay != 0; }
 
 void SetThrottleDecay(bool enabled) {
@@ -375,6 +405,13 @@ bool InstallControlsHooks() {
     unsigned char* drive = FindUnique(
         "keyboard_drive",
         "51 DD 44 24 08 53 55 56 8B F1 D9 C0 DC A6 E4 00 00 00 8B 86 DC 03 00 00 33 DB 3B C3 57");
+    if (!drive) {
+        // Under Reforged (issue #64) MW4Engine has put a jmp over the first
+        // 5 bytes (push ecx; fld qword [esp+8]); InstallDetour chains to it.
+        drive = FindUnique(
+            "keyboard_drive (hooked)",
+            "E9 ?? ?? ?? ?? 53 55 56 8B F1 D9 C0 DC A6 E4 00 00 00 8B 86 DC 03 00 00 33 DB 3B C3 57");
+    }
     if (!drive) {
         return false;  // not unpacked yet; retry
     }

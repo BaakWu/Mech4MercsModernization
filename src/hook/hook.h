@@ -134,6 +134,11 @@ void InputOpenEnd(const GUID& instance);
 // and its left stick Y is the throttle (read by the drive hook).
 void SetGamepadThrottle(int value);  // -1000..1000
 int GamepadThrottle();
+// Test automation ("drive forward|backward <ms>"): hold the game's
+// Accelerate (1) / Decelerate (-1) counters in the drive step until the
+// given GetTickCount, without the keyboard (issue #64: a Reforged game in
+// the background does not poll it).
+void SetAutomationDrive(int direction, DWORD until);
 void SetGamepadAxes(int right_x, int right_y);  // -1000..1000
 int GamepadRightX();
 int GamepadRightY();
