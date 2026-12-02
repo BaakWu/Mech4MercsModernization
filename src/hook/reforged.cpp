@@ -175,67 +175,122 @@ DWORD WINAPI MarkerThread(LPVOID) {
     return 0;
 }
 
-// --- upscaled movies (issue #52) -------------------------------------------
+// --- Reforged files: upscaled movies (#52) and HD maps ---------------------
 //
-// MW4Engine plays the movies itself (pl_mpeg: MPEG-1 video, MPEG audio) and
-// opens 'Content\Movies\<name>' with its own CreateFile imports; our
-// DirectShow hooks (movies.cpp) never see a call. The Reforged copies are
-// MPEG-1 at the upscaled size with the original's sound, kept as
-// mw4patch-hd\reforged\<name> (the original's file name); MW4Engine's
-// CreateFileA/W imports are pointed at them when one exists.
+// mw4patch-reforged\ holds files that replace the game's own under Reforged
+// only; the stock files are never changed:
+//   movies\<name>      the movies, MPEG-1 at the upscaled size with the
+//                      original's sound (tools/hdmovies/reforged.py). MW4Engine
+//                      plays the movies itself (pl_mpeg) and opens
+//                      'Content\Movies\<name>' with its own CreateFile
+//                      imports; our DirectShow hooks (movies.cpp) never see it.
+//   maps\<name>.mw4    the HD Map Pack's map archives (Cyber Lord), read in
+//                      place of 'Resource\Maps\<name>.mw4'.
+// The CreateFileA/W imports of MW4Engine and of the game are pointed here
+// when a replacement exists.
 using CreateFileA_t = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using CreateFileW_t = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 CreateFileA_t g_engine_create_a = nullptr;
 CreateFileW_t g_engine_create_w = nullptr;
-wchar_t g_hd_dir[MAX_PATH] = {};  // <game>\mw4patch-hd\reforged\
+CreateFileA_t g_exe_create_a = nullptr;
+CreateFileW_t g_exe_create_w = nullptr;
+wchar_t g_reforged_dir[MAX_PATH] = {};  // <game>\mw4patch-reforged\
 
-// The upscaled copy of a movie path, if there is one.
-bool HdMovie(const wchar_t* path, wchar_t* out, size_t cch) {
-    if (!path || !g_hd_dir[0]) {
-        return false;
-    }
+// The file name after the last "<folder>\" in |path|, or null.
+const wchar_t* AfterFolder(const wchar_t* path, const wchar_t* folder) {
+    const size_t n = wcslen(folder);
     const wchar_t* name = nullptr;
     for (const wchar_t* p = path; *p; ++p) {
-        if (_wcsnicmp(p, L"movies\\", 7) == 0 || _wcsnicmp(p, L"movies/", 7) == 0) {
-            name = p + 7;
+        if (_wcsnicmp(p, folder, n) == 0 && (p[n] == L'\\' || p[n] == L'/') &&
+            (p == path || p[-1] == L'\\' || p[-1] == L'/')) {
+            name = p + n + 1;
         }
     }
     if (!name || !*name || wcschr(name, L'\\') || wcschr(name, L'/')) {
+        return nullptr;
+    }
+    return name;
+}
+
+// The Reforged replacement of a game file, if there is one.
+bool ReforgedFile(const wchar_t* path, wchar_t* out, size_t cch) {
+    if (!path || !g_reforged_dir[0]) {
         return false;
     }
-    if (swprintf_s(out, cch, L"%ls%ls", g_hd_dir, name) < 0) {
+    const wchar_t* sub = L"movies";
+    const wchar_t* name = AfterFolder(path, L"movies");
+    if (!name) {
+        name = AfterFolder(path, L"maps");
+        const size_t len = name ? wcslen(name) : 0;
+        if (len < 5 || _wcsicmp(name + len - 4, L".mw4") != 0) {
+            return false;
+        }
+        sub = L"maps";
+    }
+    if (swprintf_s(out, cch, L"%ls%ls\\%ls", g_reforged_dir, sub, name) < 0) {
         return false;
     }
     return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
 }
 
-void LogMovie(const wchar_t* from, const wchar_t* to) {
+void LogRedirect(const char* who, const wchar_t* from, const wchar_t* to) {
     static volatile LONG logged = 0;
     if (InterlockedIncrement(&logged) <= 64) {
-        Log("reforged: movie %ls -> %ls\n", from, to);
+        Log("reforged: %s opens %ls -> %ls\n", who, from, to);
     }
+}
+
+HANDLE OpenRedirectedW(const char* who, CreateFileW_t real, LPCWSTR path, DWORD access, DWORD share,
+                       LPSECURITY_ATTRIBUTES sa, DWORD disposition, DWORD flags, HANDLE templ) {
+    wchar_t hd[MAX_PATH];
+    if (disposition == OPEN_EXISTING && !(access & GENERIC_WRITE) && ReforgedFile(path, hd, MAX_PATH)) {
+        LogRedirect(who, path, hd);
+        return real(hd, access, share, sa, disposition, flags, templ);
+    }
+    return real(path, access, share, sa, disposition, flags, templ);
+}
+
+HANDLE OpenRedirectedA(const char* who, CreateFileA_t real_a, CreateFileW_t real_w, LPCSTR path,
+                       DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disposition,
+                       DWORD flags, HANDLE templ) {
+    wchar_t wide[MAX_PATH];
+    wchar_t hd[MAX_PATH];
+    if (disposition == OPEN_EXISTING && !(access & GENERIC_WRITE) && path &&
+        MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH) > 0 && ReforgedFile(wide, hd, MAX_PATH)) {
+        LogRedirect(who, wide, hd);
+        return real_w(hd, access, share, sa, disposition, flags, templ);
+    }
+    return real_a(path, access, share, sa, disposition, flags, templ);
 }
 
 HANDLE WINAPI Engine_CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
                                  DWORD disposition, DWORD flags, HANDLE templ) {
-    wchar_t hd[MAX_PATH];
-    if (disposition == OPEN_EXISTING && HdMovie(path, hd, MAX_PATH)) {
-        LogMovie(path, hd);
-        return g_engine_create_w(hd, access, share, sa, disposition, flags, templ);
-    }
-    return g_engine_create_w(path, access, share, sa, disposition, flags, templ);
+    return OpenRedirectedW("MW4Engine", g_engine_create_w, path, access, share, sa, disposition, flags, templ);
 }
 
 HANDLE WINAPI Engine_CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
                                  DWORD disposition, DWORD flags, HANDLE templ) {
-    wchar_t wide[MAX_PATH];
-    wchar_t hd[MAX_PATH];
-    if (disposition == OPEN_EXISTING && path &&
-        MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH) > 0 && HdMovie(wide, hd, MAX_PATH)) {
-        LogMovie(wide, hd);
-        return g_engine_create_w(hd, access, share, sa, disposition, flags, templ);
+    return OpenRedirectedA("MW4Engine", g_engine_create_a, g_engine_create_w, path, access, share, sa,
+                           disposition, flags, templ);
+}
+
+HANDLE WINAPI Exe_CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                              DWORD disposition, DWORD flags, HANDLE templ) {
+    return OpenRedirectedW("the game", g_exe_create_w, path, access, share, sa, disposition, flags, templ);
+}
+
+HANDLE WINAPI Exe_CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                              DWORD disposition, DWORD flags, HANDLE templ) {
+    // Test aid: which .mw4 archives the game opens here (issue #64).
+    if (GetConfig().debug_automation && path) {
+        const size_t len = strlen(path);
+        static volatile LONG seen = 0;
+        if (len > 4 && _stricmp(path + len - 4, ".mw4") == 0 && InterlockedIncrement(&seen) <= 40) {
+            Log("reforged: the game opens %s\n", path);
+        }
     }
-    return g_engine_create_a(path, access, share, sa, disposition, flags, templ);
+    return OpenRedirectedA("the game", g_exe_create_a, g_exe_create_w ? g_exe_create_w : CreateFileW, path,
+                           access, share, sa, disposition, flags, templ);
 }
 
 void StartMarkerOverlay() {
@@ -489,20 +544,21 @@ void RestartIfRendererChanged() {
     }
 }
 
-// At attach (MW4Engine is loaded already; the movies open later).
+// At attach (MW4Engine is loaded already; the movies and maps open later).
 void InstallReforgedMovies() {
     if (!Reforged()) {
         return;
     }
-    const DWORD len = GetModuleFileNameW(nullptr, g_hd_dir, MAX_PATH);
-    wchar_t* slash = (len && len < MAX_PATH) ? wcsrchr(g_hd_dir, L'\\') : nullptr;
-    if (!slash || wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_hd_dir), L"mw4patch-hd\\reforged\\") != 0) {
-        g_hd_dir[0] = L'\0';
+    const DWORD len = GetModuleFileNameW(nullptr, g_reforged_dir, MAX_PATH);
+    wchar_t* slash = (len && len < MAX_PATH) ? wcsrchr(g_reforged_dir, L'\\') : nullptr;
+    if (!slash ||
+        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_reforged_dir), L"mw4patch-reforged\\") != 0) {
+        g_reforged_dir[0] = L'\0';
         return;
     }
-    if (GetFileAttributesW(g_hd_dir) == INVALID_FILE_ATTRIBUTES) {
-        Log("reforged: no upscaled movies for MW4Engine (mw4patch-hd\\reforged)\n");
-        g_hd_dir[0] = L'\0';
+    if (GetFileAttributesW(g_reforged_dir) == INVALID_FILE_ATTRIBUTES) {
+        Log("reforged: no mw4patch-reforged folder (upscaled movies, HD maps)\n");
+        g_reforged_dir[0] = L'\0';
         return;
     }
     HMODULE engine = GetModuleHandleW(L"mw4hook.dll");
@@ -518,8 +574,31 @@ void InstallReforgedMovies() {
     if (!g_engine_create_w) {
         g_engine_create_w = CreateFileW;  // the A redirect opens the copy by its wide name
     }
-    Log("reforged: upscaled movies for MW4Engine: CreateFileA %s, CreateFileW %s\n", a ? "ok" : "not patched",
+    Log("reforged: MW4Engine's file opens: CreateFileA %s, CreateFileW %s\n", a ? "ok" : "not patched",
         w ? "ok" : "not patched");
+}
+
+// The game's own CreateFile imports, once the packed image has resolved them
+// (from the hook thread). Returns true when done.
+bool InstallReforgedGameFiles() {
+    if (!Reforged() || !g_reforged_dir[0]) {
+        return true;
+    }
+    HMODULE exe = GetModuleHandleW(nullptr);
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    const bool a = PatchIatByAddress(exe, "KERNEL32.dll", kernel32,
+                                     reinterpret_cast<void*>(GetProcAddress(kernel32, "CreateFileA")),
+                                     reinterpret_cast<void*>(&Exe_CreateFileA),
+                                     reinterpret_cast<void**>(&g_exe_create_a));
+    if (!a) {
+        return false;  // not resolved yet; retry
+    }
+    const bool w = PatchIatByAddress(exe, "KERNEL32.dll", kernel32,
+                                     reinterpret_cast<void*>(GetProcAddress(kernel32, "CreateFileW")),
+                                     reinterpret_cast<void*>(&Exe_CreateFileW),
+                                     reinterpret_cast<void**>(&g_exe_create_w));
+    Log("reforged: the game's file opens: CreateFileA ok, CreateFileW %s\n", w ? "ok" : "not imported");
+    return true;
 }
 
 // Retried until MW4Engine has created the game window. Returns true when done.

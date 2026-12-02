@@ -60,7 +60,7 @@ the original's file name:
 reforged.py <game>\Content\Movies <repo>\hd-movies <repo>\hd-movies-reforged [--q 5]
 ```
 
-The hook opens them from `mw4patch-hd\reforged\` in place of
+The hook opens them from `mw4patch-reforged\movies\` in place of
 `Content\Movies\<name>` (docs/HOOK.md, "Classic / Reforged"). q5 at 1920x1440
 measured SSIM 0.987 against the H.264 copies (Davion, 10 s; q3 0.991 at 1.5x
 the size). The set is 14 movies, 417 MB, frame counts equal to the originals.

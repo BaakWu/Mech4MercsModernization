@@ -200,6 +200,38 @@ the Throttle Decay choice to it, so its hash changes), as are the
 `mw4hook-*.log` files; a pre-existing `mw4patch.ini` is restored from its
 backup.
 
+### Reforged graphics (issue #64)
+
+The **Reforged graphics** checkbox (`--reforged` / `--no-reforged`; off for
+a first install, the installed choice on an update) installs MW4Engine
+(DIMOSUS.X's DirectX 11 renderer) with our `version.dll` in place of its
+own, the movies in MPEG-1 for it (`mw4patch-reforged\movies\`) and the HD
+Map Pack (`mw4patch-reforged\maps\`, read in place of the stock maps; the
+stock files are never written). The owner confirmed both mods may be
+redistributed (2026-12-01).
+
+The pack is about 1 GB, too large for resources in the 32-bit installer, so
+`tools/Add-Mw4ReforgedPack.ps1` (run by `New-Mw4Release.ps1` unless
+`-NoReforged`) appends it to the installer: the files' bytes, a directory of
+`<offset>\t<size>\t<sha256>\t<path>` lines and a 24-byte footer
+(`MW4RFGD1`, directory offset and size). The script stops if a path is in
+the full 3.1c manifest. A build without the pack shows the option as not
+included and leaves an installed pack alone.
+
+Install: every file is written through a temporary file whose SHA-256 is
+checked, and recorded as `reforged.file.<path>=<sha256>`; a player's own
+`version.dll`, `mw4hook.dll` or `mw4hook.ini` (MW4Engine installed by hand)
+is backed up first (`reforged.backup.*`) and restored on uninstall. An
+update keeps the player's `mw4hook.ini` (MW4Engine's settings; our Windowed
+setting writes its `[display] mode`). The top-level folders the install
+creates, and MW4Engine's runtime folders (`Content\TexturesCache`,
+`Content\ModelsCache`, `_modtools`) when they were not there before, are
+recorded as `reforged.root.<folder>` and removed whole on uninstall, with
+MW4Engine's `mw4hook.log` and the other files it writes. A first Reforged
+install sets `mw4patch.ini [graphics] renderer=reforged`; an update keeps
+the player's choice (the main menu's REFORGED box); unticking the option
+removes the pack and sets Classic.
+
 ### Settings file renamed (issue #64)
 
 Up to 2.2.0 the settings file was `mw4hook.ini`. MW4Engine, the DX11

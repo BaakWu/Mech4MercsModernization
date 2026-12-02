@@ -1585,6 +1585,16 @@ help because the script compiler reads the member's original length
 Classic -> tick -> the game restarts with `mw4hook.dll` loaded; Reforged
 with `renderer=classic` written -> restarts without it at the main menu.
 
+**HD maps.** The HD Map Pack's five archives (`fact01`, `fact02`,
+`hesp04`, `train101`, `trop01`) are kept in `mw4patch-reforged\maps\` and
+read only under Reforged: the game opens map archives with its own
+`CreateFileA` import (`resource\maps\<name>.mw4`), which `reforged.cpp`
+patches from the hook thread once the packed image has resolved it; a
+read-only open of a map with a replacement there opens the replacement.
+Classic reads the stock maps, which are never written. Measured: MW4Engine's
+Instant Action 12-14 (New Exford, `trop01`) and 23-24 (Hesperus II,
+`hesp04`) open `mw4patch-reforged\maps\<name>.mw4`.
+
 **Why no instant switch.** MW4Engine replaces the game's only DirectDraw
 device and rewrites its draw code. Drawing both renderers, or switching
 MW4Engine's code patches on and off in a running game, would need
@@ -1625,7 +1635,7 @@ the hook installs (log) but the scenario was not run.
 | AIM-1/3..8 aim point, Gyro Aim | **Tested, works** (Vulture, the regression's commands and thresholds): AIM-1 aim point +1.74 rad, torso +1.7397; AIM-3 heading unchanged; AIM-7 torso twisted 267 degrees (`full_turn`); AIM-5 Gyro off: aim turned with the legs (-2.843 rad both), Gyro on: legs +2.854 rad, aim 0.0000 rad in the world; AIM-6 drawn aim spread 0 over 178 frames; AIM-4 settled yaw command exactly 0, off and on; AIM-8 legs carried 100 % of their turn, torso never passed the aim point, then held. The aim point reads the game's DirectInput mouse motion (controller `+0x4AC`), not the cursor, so MW4Engine's cursor mapping does not touch it. |
 | AIM-2 aim-point marker line | **Works**: drawn by GDI in a click-through, colour-keyed layered window owned by the game window over its client area (Classic's projection and colours). Measured at 2560x1440: ring at the centre when settled, a line from the centre toward the aim point while turning, ring back at the centre after. |
 | CTRL-1 joystick / gamepad | Works: device listing wrapped, Logitech Extreme 3D opened. |
-| MOV-1 upscaled movies | **Works for the 14 MPEG-1 movies**: MW4Engine plays movies itself (pl_mpeg, sound from the file) and opens them with its own `CreateFileA/W` imports, which are pointed at `mw4patch-hd\reforged\<name>` when a copy exists: MPEG-1 at the upscaled size with the original's sound (`tools/hdmovies/reforged.py`, 417 MB). Measured: the intro logos play at 1920x1440 with their sound at full rate (FASA 218 of 219 frames shown) and the menu loop at 1280x1984 in its box. The AVI clips and `no_reinforcements.mpg` keep their originals. |
+| MOV-1 upscaled movies | **Works for the 14 MPEG-1 movies**: MW4Engine plays movies itself (pl_mpeg, sound from the file) and opens them with its own `CreateFileA/W` imports, which are pointed at `mw4patch-reforged\movies\<name>` when a copy exists: MPEG-1 at the upscaled size with the original's sound (`tools/hdmovies/reforged.py`, 417 MB). Measured: the intro logos play at 1920x1440 with their sound at full rate (FASA 218 of 219 frames shown) and the menu loop at 1280x1984 in its box. The AVI clips and `no_reinforcements.mpg` keep their originals. |
 | CRASH-1 | No crash in 7 Reforged starts and 4 missions so far. |
 | (#27) roster 'Mech names | **Works**: MW4Engine makes the game read its fonts from `Content\Fonts`, past the archive fetch the redraw watches, so under Reforged they are read from there: MW4Engine's MicroStyle stand-ins (Exo 2 ExtraBold, the face of its menus, 1024x1024 glyph sheets; the font code takes any 256k sheet). 128 'Mech names and 67 weapon names redrawn; the roster reads crisp and right-aligned at 2560x1440. |
 | (#43) HUD layout | Off (pattern patched); MW4Engine has its own (`hud_aspect`, `hud_scale`). |

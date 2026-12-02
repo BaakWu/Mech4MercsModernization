@@ -3,7 +3,10 @@ param(
     # Skip rebuilding (use what is in artifacts\).
     [switch]$NoBuild,
     # Build without the upscaled movies (issue #52). A release needs them.
-    [switch]$NoHdMovies
+    [switch]$NoHdMovies,
+    # Build without the Reforged pack (issue #64: MW4Engine, its movies, the
+    # HD maps; about 1 GB appended to the installer).
+    [switch]$NoReforged
 )
 
 # Builds the release: the GUI installer with the hook embedded.
@@ -43,6 +46,7 @@ if (-not $NoBuild) {
 $ini = Get-Content (Join-Path $repo 'artifacts\hook\mw4patch.ini') -Raw
 if ($ini -match '(?im)^\s*\[debug\]') { throw 'mw4patch.ini contains a [debug] section.' }
 if ($ini -match '(?im)^\s*(mw5|decay|track_pointer|gyro|full_company)\s*=\s*1') { throw 'mw4patch.ini enables an opt-in feature by default.' }
+if ($ini -match '(?im)^\s*renderer\s*=\s*reforged') { throw 'mw4patch.ini selects Reforged by default.' }
 
 $setup = Join-Path $repo 'artifacts\MW4Mercs-ModernizationPatch-Setup.exe'
 if (-not (Test-Path $setup)) { throw "Missing build output: $setup" }
@@ -50,9 +54,14 @@ $dist = Join-Path $repo 'dist'
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 $out = Join-Path $dist "MW4Mercs-ModernizationPatch-Setup-$version.exe"
 Copy-Item $setup $out -Force
+if (-not $NoReforged) {
+    # The pack is appended to the copy (tools\Add-Mw4ReforgedPack.ps1).
+    pwsh (Join-Path $repo 'tools\Add-Mw4ReforgedPack.ps1') -Installer $out
+    if ($LASTEXITCODE) { throw 'Reforged pack failed.' }
+}
 
 Write-Host "Release: $out"
 Write-Host ("SHA-256: {0}" -f (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant())
-foreach ($f in 'dinput.dll', 'ddraw.dll', 'mw4patch.ini') {
+foreach ($f in 'dinput.dll', 'ddraw.dll', 'mw4patch.ini', 'version.dll') {
     Write-Host ('  {0}  {1} (embedded)' -f (Get-FileHash (Join-Path $repo "artifacts\hook\$f") -Algorithm SHA256).Hash.ToLowerInvariant(), $f)
 }

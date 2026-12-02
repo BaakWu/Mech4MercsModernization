@@ -120,6 +120,7 @@ DWORD WINAPI HookThread(LPVOID) {
     bool display_done = !config.hooks_enabled || !config.display_enabled || mw4hook::Reforged();
     bool callback_done = !config.hooks_enabled;
     bool reforged_window_done = !config.hooks_enabled || !mw4hook::Reforged();
+    bool reforged_files_done = reforged_window_done;
     bool script_done = !config.hooks_enabled || !config.checkbox_enabled;
     bool controls_done = !config.hooks_enabled;
     bool aim_done = !config.hooks_enabled;
@@ -180,6 +181,9 @@ DWORD WINAPI HookThread(LPVOID) {
         mw4hook::InstallHooks();
         if (!reforged_window_done) {
             reforged_window_done = mw4hook::InstallReforgedWindow();
+        }
+        if (!reforged_files_done) {
+            reforged_files_done = mw4hook::InstallReforgedGameFiles();
         }
         Sleep(250);
     }

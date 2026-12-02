@@ -1009,6 +1009,321 @@ void RemoveRecordedMovies(const std::wstring& install,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Reforged (issue #64): MW4Engine (DIMOSUS.X's DirectX 11 renderer), the
+// upscaled movies in its MPEG-1 form and the HD Map Pack (owner decision
+// 2026-12-01: redistributable). About 1.1 GB, too large for resources in a
+// 32-bit image, so the release appends it to the installer: the files'
+// bytes, then a directory of UTF-8 lines "<offset>\t<size>\t<sha256>\t<path>"
+// (offsets from the start of the installer file, paths relative to the game
+// folder), then a 24-byte footer: "MW4RFGD1", the directory's offset and
+// size (little-endian uint64). Every file is new to the game folder (checked
+// against the full manifest when the pack is built); stock files are never
+// written.
+// ---------------------------------------------------------------------------
+struct PackFile {
+    unsigned long long offset = 0;
+    unsigned long long size = 0;
+    std::string sha256;
+    std::wstring path;
+};
+
+// Top-level folders the pack creates (none is part of the stock game) and
+// MW4Engine's own runtime folders. Removed whole on uninstall when the
+// install created them.
+const wchar_t* const kReforgedRoots[] = {
+    L"Content\\Clouds",       L"Content\\Clutter",   L"Content\\Effects",
+    L"Content\\Fonts",        L"Content\\Lighting",  L"Content\\Models",
+    L"Content\\TexturesHD",   L"Content\\Water",     L"Content\\TexturesCache",
+    L"Content\\ModelsCache",  L"mw4hook_licenses",   L"mw4patch-reforged",
+    L"_modtools"};
+// Files MW4Engine writes in the game folder while it runs (in _modtools
+// when that folder exists).
+const wchar_t* const kReforgedRuntimeFiles[] = {
+    L"mw4hook.log",       L"mw4hook_stats.txt",   L"mw4hook_gpu.txt",    L"mw4hook_mlr.txt",
+    L"mw4hook_world.txt", L"mw4hook_samples.bin", L"mw4hook_crumbs.bin", L".ffmpeg.log",
+    L"water_tiles.txt",   L"water_wet.raw",       L"heightmap.raw",      L"heightmap.txt",
+    L"heightmap.bmp"};
+// Root files of the pack that a player may already have (their own
+// MW4Engine): backed up before the first install, restored on uninstall.
+const wchar_t* const kReforgedBackedUp[] = {L"version.dll", L"mw4hook.dll", L"mw4hook.ini"};
+
+const std::vector<PackFile>& ReforgedPack() {
+    static bool read = false;
+    static std::vector<PackFile> files;
+    if (read) {
+        return files;
+    }
+    read = true;
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    HANDLE f = CreateFileW(exe, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return files;
+    }
+    LARGE_INTEGER size{};
+    struct Footer {
+        char magic[8];
+        unsigned long long dir_offset;
+        unsigned long long dir_size;
+    } footer{};
+    DWORD got = 0;
+    LARGE_INTEGER at{};
+    at.QuadPart = 0;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > static_cast<LONGLONG>(sizeof(footer))) {
+        at.QuadPart = size.QuadPart - sizeof(footer);
+        if (SetFilePointerEx(f, at, nullptr, FILE_BEGIN) &&
+            ReadFile(f, &footer, sizeof(footer), &got, nullptr) && got == sizeof(footer) &&
+            memcmp(footer.magic, "MW4RFGD1", 8) == 0 && footer.dir_size < (16u << 20) &&
+            footer.dir_offset + footer.dir_size <= static_cast<unsigned long long>(at.QuadPart)) {
+            std::string dir(static_cast<size_t>(footer.dir_size), '\0');
+            at.QuadPart = static_cast<LONGLONG>(footer.dir_offset);
+            if (SetFilePointerEx(f, at, nullptr, FILE_BEGIN) &&
+                ReadFile(f, &dir[0], static_cast<DWORD>(dir.size()), &got, nullptr) &&
+                got == dir.size()) {
+                size_t pos = 0;
+                while (pos < dir.size()) {
+                    size_t eol = dir.find('\n', pos);
+                    if (eol == std::string::npos) {
+                        eol = dir.size();
+                    }
+                    const std::string line = dir.substr(pos, eol - pos);
+                    pos = eol + 1;
+                    size_t t1 = line.find('\t');
+                    size_t t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+                    size_t t3 = t2 == std::string::npos ? t2 : line.find('\t', t2 + 1);
+                    if (t3 == std::string::npos) {
+                        continue;
+                    }
+                    PackFile pf;
+                    pf.offset = _strtoui64(line.substr(0, t1).c_str(), nullptr, 10);
+                    pf.size = _strtoui64(line.substr(t1 + 1, t2 - t1 - 1).c_str(), nullptr, 10);
+                    pf.sha256 = line.substr(t2 + 1, t3 - t2 - 1);
+                    pf.path = Utf8ToWide(line.substr(t3 + 1));
+                    // No absolute paths or ".." in a pack.
+                    if (pf.path.empty() || pf.path.find(L"..") != std::wstring::npos ||
+                        pf.path.find(L':') != std::wstring::npos || pf.path[0] == L'\\' ||
+                        pf.offset + pf.size > footer.dir_offset) {
+                        files.clear();
+                        break;
+                    }
+                    files.push_back(pf);
+                }
+            }
+        }
+    }
+    CloseHandle(f);
+    return files;
+}
+
+unsigned long long ReforgedPackBytes() {
+    unsigned long long total = 0;
+    for (const PackFile& pf : ReforgedPack()) {
+        total += pf.size;
+    }
+    return total;
+}
+
+// 1 / 0 from the install record, -1 when the patch is not installed or the
+// record predates the option.
+int InstalledReforged(const std::wstring& install) {
+    std::map<std::string, std::string> record;
+    if (!ReadKeyValueFile(Join(install, kRecordName), record)) {
+        return -1;
+    }
+    auto it = record.find("reforged");
+    return it == record.end() ? -1 : (it->second == "1" ? 1 : 0);
+}
+
+// Creates the folders of |relative| (a file path) under |install|; the
+// top-level ones it creates are noted in |created|.
+bool EnsureFolders(const std::wstring& install, const std::wstring& relative,
+                   std::map<std::string, std::string>& created) {
+    size_t pos = 0;
+    while ((pos = relative.find(L'\\', pos)) != std::wstring::npos) {
+        const std::wstring folder = relative.substr(0, pos);
+        const std::wstring full = Join(install, folder);
+        if (!DirectoryExists(full)) {
+            if (!CreateDirectoryW(full.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                return false;
+            }
+            for (const wchar_t* root : kReforgedRoots) {
+                if (_wcsicmp(folder.c_str(), root) == 0) {
+                    created["reforged.root." + WideToUtf8(root)] = "1";
+                }
+            }
+        }
+        ++pos;
+    }
+    return true;
+}
+
+// Copies one pack file out of the installer (temp file, checked, then moved).
+bool ExtractPackFile(HANDLE self, const PackFile& pf, const std::wstring& target) {
+    const std::wstring temp = target + L".mw4patch-new";
+    HANDLE out = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER at{};
+    at.QuadPart = static_cast<LONGLONG>(pf.offset);
+    bool ok = SetFilePointerEx(self, at, nullptr, FILE_BEGIN) != FALSE;
+    std::vector<BYTE> buffer(4 << 20);
+    unsigned long long left = pf.size;
+    while (ok && left) {
+        const DWORD chunk = static_cast<DWORD>(left < buffer.size() ? left : buffer.size());
+        DWORD got = 0;
+        DWORD put = 0;
+        ok = ReadFile(self, buffer.data(), chunk, &got, nullptr) && got == chunk &&
+             WriteFile(out, buffer.data(), chunk, &put, nullptr) && put == chunk;
+        left -= chunk;
+    }
+    CloseHandle(out);
+    std::string hash;
+    ok = ok && Sha256File(temp, hash) && hash == pf.sha256 &&
+         MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok) {
+        DeleteFileW(temp.c_str());
+    }
+    return ok;
+}
+
+// Installs or refreshes the pack. |record| gets the "reforged*" keys; the
+// old record's backups and created folders are carried over. A player's own
+// mw4hook.ini (MW4Engine's settings, also written by the Windowed setting)
+// is kept when one is there.
+bool InstallReforgedPack(const std::wstring& install, const std::map<std::string, std::string>& oldRecord,
+                         std::map<std::string, std::string>& record) {
+    const std::vector<PackFile>& pack = ReforgedPack();
+    for (const auto& pair : oldRecord) {
+        if (pair.first.rfind("reforged.root.", 0) == 0 || pair.first.rfind("reforged.backup.", 0) == 0) {
+            record.insert(pair);
+        }
+    }
+    const bool had = oldRecord.count("reforged") && oldRecord.at("reforged") == "1";
+    // MW4Engine's runtime folders, created when it runs: ours to remove when
+    // they are not there before the first install.
+    if (!had) {
+        for (const wchar_t* root : {L"Content\\TexturesCache", L"Content\\ModelsCache", L"_modtools"}) {
+            if (!DirectoryExists(Join(install, root))) {
+                record["reforged.root." + WideToUtf8(root)] = "1";
+            }
+        }
+    }
+    for (const wchar_t* name : kReforgedBackedUp) {
+        const std::wstring path = Join(install, name);
+        const std::wstring backup = path + L".mw4patch-backup";
+        const std::string key = "reforged.backup." + WideToUtf8(name);
+        if (!had && FileExists(path) && !FileExists(backup)) {
+            if (!CopyFileTo(path, backup)) {
+                PrintError(L"error: could not back up %ls\n", name);
+                return false;
+            }
+            record[key] = WideToUtf8(name) + ".mw4patch-backup";
+            Print(L"Backed up your %ls (restored on uninstall)\n", name);
+        }
+    }
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    HANDLE self = CreateFileW(exe, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (self == INVALID_HANDLE_VALUE) {
+        PrintError(L"error: could not read the Reforged files from the installer\n");
+        return false;
+    }
+    int written = 0;
+    int kept = 0;
+    bool ok = true;
+    for (const PackFile& pf : pack) {
+        const std::wstring target = Join(install, pf.path);
+        record["reforged.file." + WideToUtf8(pf.path)] = pf.sha256;
+        if (FileExists(target)) {
+            std::string actual;
+            if (Sha256File(target, actual) && actual == pf.sha256) {
+                ++kept;
+                continue;
+            }
+            if (_wcsicmp(pf.path.c_str(), L"mw4hook.ini") == 0 && had) {
+                ++kept;  // the player's MW4Engine settings
+                continue;
+            }
+        }
+        if (!EnsureFolders(install, pf.path, record) || !ExtractPackFile(self, pf, target)) {
+            PrintError(L"error: could not install %ls\n", pf.path.c_str());
+            ok = false;
+            break;
+        }
+        if (++written % 100 == 0) {
+            Print(L"  Reforged: %d files...\n", written);
+        }
+    }
+    CloseHandle(self);
+    record["reforged"] = ok ? "1" : "0";
+    if (ok) {
+        Print(L"Reforged graphics: %d files installed, %d already up to date\n", written, kept);
+    }
+    return ok;
+}
+
+// Deletes a folder tree (the pack's own folders only).
+void DeleteTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW found{};
+    HANDLE find = FindFirstFileW(Join(dir, L"*").c_str(), &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring name = found.cFileName;
+            if (name == L"." || name == L"..") {
+                continue;
+            }
+            const std::wstring path = Join(dir, name);
+            if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                DeleteTree(path);
+            } else {
+                SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(path.c_str());
+            }
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+// Removes what the record says the pack installed: its files (the player's
+// changed copies too), the folders it created whole (with MW4Engine's caches),
+// MW4Engine's runtime files; restores backed-up files.
+void RemoveReforgedPack(const std::wstring& install, const std::map<std::string, std::string>& record) {
+    int removed = 0;
+    for (const auto& pair : record) {
+        if (pair.first.rfind("reforged.file.", 0) == 0) {
+            const std::wstring path = Join(install, Utf8ToWide(pair.first.substr(14)));
+            if (FileExists(path) && DeleteFileW(path.c_str())) {
+                ++removed;
+            }
+        }
+    }
+    for (const auto& pair : record) {
+        if (pair.first.rfind("reforged.root.", 0) == 0) {
+            DeleteTree(Join(install, Utf8ToWide(pair.first.substr(14))));
+        }
+    }
+    for (const wchar_t* name : kReforgedRuntimeFiles) {
+        DeleteFileW(Join(install, name).c_str());
+    }
+    for (const auto& pair : record) {
+        if (pair.first.rfind("reforged.backup.", 0) == 0) {
+            const std::wstring path = Join(install, Utf8ToWide(pair.first.substr(16)));
+            const std::wstring backup = Join(install, Utf8ToWide(pair.second));
+            if (FileExists(backup) &&
+                MoveFileExW(backup.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                Print(L"Restored your %ls\n", path.c_str() + install.size() + 1);
+            }
+        }
+    }
+    if (removed) {
+        Print(L"Removed Reforged graphics (%d files)\n", removed);
+    }
+}
+
 // Sets "key=value" inside "[section]" of an ini held as text (CRLF lines).
 // Adds the key, or the section, when missing.
 void SetIniValue(std::string& text, const std::string& section, const std::string& key,
@@ -1048,8 +1363,10 @@ void SetIniValue(std::string& text, const std::string& section, const std::strin
 // (Options > Game, saved in mw4patch.ini) is kept across re-installs.
 // movies: the upscaled movies (issue #52); -1 = keep the installed choice
 // (on for a first install). Ignored by a build without movies.
+// reforged: Reforged graphics (issue #64); -1 = keep the installed choice
+// (off for a first install). A build without the pack keeps what is there.
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
-                   int movies = -1) {
+                   int movies = -1, int reforged = -1) {
     Print(L"mw4patch %ls - install\n", kToolVersion);
     Print(L"Install: %ls\n\n", install.c_str());
 
@@ -1097,6 +1414,27 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         !LoadResourceBytes(IDR_HOOK_INI, ini)) {
         PrintError(L"error: embedded hook payload is missing\n");
         return 1;
+    }
+    // Reforged graphics (issue #64).
+    const bool hasPack = !ReforgedPack().empty();
+    const int installedReforged = InstalledReforged(install);
+    const bool useReforged =
+        hasPack ? (reforged >= 0 ? reforged != 0 : installedReforged == 1) : installedReforged == 1;
+    {
+        // The renderer: Reforged when newly installed, the player's choice
+        // (the main menu's REFORGED tick box) on an update, else Classic.
+        std::string renderer = "classic";
+        const std::wstring settings = InstalledIniPath(install);
+        if (useReforged && installedReforged == 1 && !settings.empty()) {
+            wchar_t value[32] = {};
+            GetPrivateProfileStringW(L"graphics", L"renderer", L"classic", value, 32, settings.c_str());
+            renderer = _wcsicmp(value, L"reforged") == 0 ? "reforged" : "classic";
+        } else if (useReforged) {
+            renderer = "reforged";
+        }
+        std::string text(ini.begin(), ini.end());
+        SetIniValue(text, "graphics", "renderer", renderer);
+        ini.assign(text.begin(), text.end());
     }
     {
         const int installed_mw5 = InstalledMw5(install);
@@ -1238,6 +1576,12 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
               moviesBytes >> 20);
     } else if (oldRecord.count("hd_movies") && oldRecord["hd_movies"] == "1") {
         Print(L"  - remove the upscaled movies from %ls\\\n", kHdDirName);
+    }
+    if (hasPack && useReforged) {
+        Print(L"  - install Reforged graphics: MW4Engine, its movies and the HD maps (%zu files, %llu MB)\n",
+              ReforgedPack().size(), ReforgedPackBytes() >> 20);
+    } else if (hasPack && installedReforged == 1) {
+        Print(L"  - remove Reforged graphics\n");
     }
     if (backupOptions || backupDinput || backupDdraw || backupIni) {
         Print(L"  - backups:");
@@ -1396,6 +1740,27 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         }
     }
 
+    // Reforged graphics (issue #64).
+    std::map<std::string, std::string> reforgedRecord;
+    if (hasPack && useReforged) {
+        if (!InstallReforgedPack(install, oldRecord, reforgedRecord)) {
+            RemoveReforgedPack(install, reforgedRecord);
+            Rollback(install, state);
+            return 1;
+        }
+    } else if (hasPack && installedReforged == 1) {
+        RemoveReforgedPack(install, oldRecord);
+        reforgedRecord["reforged"] = "0";
+    } else if (hasPack) {
+        reforgedRecord["reforged"] = "0";
+    } else {
+        for (const auto& pair : oldRecord) {
+            if (pair.first.rfind("reforged", 0) == 0) {
+                reforgedRecord.insert(pair);  // a build without the pack keeps it
+            }
+        }
+    }
+
     if (!CreateWindowedShortcut(install, kShortcutName, error)) {
         PrintError(L"warning: %ls\n", error.c_str());
     } else {
@@ -1461,6 +1826,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         record["hd_dir_created"] = "1";
     }
     record.insert(movieRecord.begin(), movieRecord.end());
+    record.insert(reforgedRecord.begin(), reforgedRecord.end());
     if (state.shortcutWritten) {
         record["file.shortcut"] = WideToUtf8(kShortcutName);
     }
@@ -1636,6 +2002,10 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     DeleteFileW(Join(install, L"mw4hook-pilots.ini").c_str());
     // Input devices the game closed on (issue #34).
     DeleteFileW(Join(install, L"mw4hook-input.ini").c_str());
+    // Reforged graphics (#64): MW4Engine, its movies and the HD maps.
+    if (haveRecord && record.count("reforged") && record["reforged"] == "1") {
+        RemoveReforgedPack(install, record);
+    }
     // Upscaled movies the patch installed (#52); the player's own are kept.
     if (haveRecord) {
         RemoveRecordedMovies(install, record);
@@ -1819,7 +2189,8 @@ void PrintUsage() {
     Print(L"Usage:\n");
     Print(L"  mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]\n"
           L"                         [--full-company | --no-full-company]\n"
-          L"                         [--hd-movies | --no-hd-movies]\n");
+          L"                         [--hd-movies | --no-hd-movies]\n"
+          L"                         [--reforged | --no-reforged]\n");
     Print(L"  mw4patch.exe uninstall [install-dir] [--yes]\n");
     Print(L"  mw4patch.exe verify    [install-dir]\n");
     Print(L"  mw4patch.exe info      [install-dir]\n");
@@ -1984,6 +2355,7 @@ enum : int {
     kIdClose,
     kIdMovies,  // after the others: the regression test uses the IDs above
     kIdPlay,
+    kIdReforged,  // Reforged graphics (issue #64)
 };
 constexpr UINT kMsgLog = WM_APP + 1;   // lParam: heap string (free())
 constexpr UINT kMsgDone = WM_APP + 2;  // wParam: result, lParam: 1 install, 2 uninstall
@@ -1995,8 +2367,10 @@ HWND g_status = nullptr;
 HWND g_mw5 = nullptr;
 HWND g_company = nullptr;
 HWND g_movies = nullptr;
+HWND g_reforged = nullptr;
 HWND g_play = nullptr;
 bool g_has_movies = false;  // this build embeds the upscaled movies
+bool g_has_reforged = false;  // this build carries the Reforged pack
 // The folder the optional checkboxes were last set for: a different folder
 // gets its installed choices, or the defaults (unticked) when the patch is
 // not installed there, never the previous folder's.
@@ -2074,10 +2448,13 @@ void UpdateState() {
                      InstalledFullCompany(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK,
                      g_has_movies && InstalledHdMovies(dir) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_reforged, BM_SETCHECK,
+                     g_has_reforged && InstalledReforged(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
     } else if (new_folder) {
         SendMessageW(g_mw5, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK, g_has_movies ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_reforged, BM_SETCHECK, BST_UNCHECKED, 0);
     }
     g_choices_dir = dir;
     SetWindowTextW(g_install, g_installed ? L"Update" : L"Install");
@@ -2088,6 +2465,7 @@ void UpdateState() {
     EnableWindow(g_mw5, !g_busy);
     EnableWindow(g_company, !g_busy);
     EnableWindow(g_movies, g_has_movies && !g_busy);
+    EnableWindow(g_reforged, g_has_reforged && !g_busy);
     EnableWindow(g_play, g_installed && !g_busy);
 }
 
@@ -2169,6 +2547,8 @@ bool RestartAsAdmin(const std::wstring& dir) {
     }
     params += SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-movies"
                                                                        : L" --no-hd-movies";
+    params += SendMessageW(g_reforged, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --reforged"
+                                                                         : L" --no-reforged";
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof(info);
     info.lpVerb = L"runas";
@@ -2200,13 +2580,14 @@ void Run(int action) {
     const bool mw5 = SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool company = SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool movies = SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool reforged = SendMessageW(g_reforged, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_busy = true;
     UpdateState();
     SetWindowTextW(g_log, L"");
-    std::thread([dir, mw5, company, movies, action]() {
+    std::thread([dir, mw5, company, movies, reforged, action]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         const int result = action == 1 ? CommandInstall(dir, true, mw5 ? 1 : 0, company ? 1 : 0,
-                                                        movies ? 1 : 0)
+                                                        movies ? 1 : 0, reforged ? 1 : 0)
                                        : CommandUninstall(dir, true);
         CoUninitialize();
         PostMessageW(g_wnd, kMsgDone, static_cast<WPARAM>(result), action);
@@ -2244,6 +2625,10 @@ void Finished(int result, int action) {
         text += L"\n\x2022 Full company: campaign missions with lancemates take up to 7; "
                 L"the Secondary Lance needs a lance commander";
     }
+    if (g_has_reforged && SendMessageW(g_reforged, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        text += L"\n\x2022 Reforged graphics: MW4Engine's DirectX 11 renderer and the HD maps. "
+                L"The REFORGED box on the main menu switches back to Classic (the game restarts)";
+    }
     if (g_has_movies && SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
                 L"in high resolution";
@@ -2262,7 +2647,7 @@ HWND Child(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, i
 }
 
 void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool initial_company,
-                    bool initial_movies) {
+                    bool initial_movies, bool initial_reforged) {
     // The initial choices belong to the initial folder (passed on an
     // administrator restart, or read from its install).
     g_choices_dir = initial_dir;
@@ -2331,16 +2716,31 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
           L"The intros, campaign movies and menu loops in high resolution (AI-upscaled from "
           L"the originals). The game's own movies stay as they are.",
           0, 50, 433, 530, 32, 0);
+    std::wstring reforged_label = L"Reforged graphics (optional)";
+    if (g_has_reforged) {
+        reforged_label = L"Reforged graphics (optional, " + std::to_wstring(ReforgedPackBytes() >> 20) + L" MB)";
+    } else {
+        reforged_label = L"Reforged graphics (not included in this build)";
+    }
+    g_reforged = Child(L"BUTTON", reforged_label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, 30, 474, 550,
+                       20, kIdReforged);
+    SendMessageW(g_reforged, BM_SETCHECK,
+                 g_has_reforged && initial_reforged ? BST_CHECKED : BST_UNCHECKED, 0);
+    Child(L"STATIC",
+          L"MW4Engine's DirectX 11 renderer (by DIMOSUS.X) with the HD Map Pack (by Cyber Lord). "
+          L"A REFORGED box on the main menu switches between it and the original look; the game "
+          L"restarts to switch.",
+          0, 50, 495, 530, 32, 0);
 
     g_log = Child(L"EDIT", L"",
-                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 484,
+                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 546,
                   580, 114, kIdLog, g_mono);
-    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 610, 96, 30, kIdPlay);
-    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 610, 96, 30,
+    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 672, 96, 30, kIdPlay);
+    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 672, 96, 30,
                       kIdInstall);
     g_uninstall =
-        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 610, 96, 30, kIdUninstall);
-    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 610, 96, 30, kIdClose);
+        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 672, 96, 30, kIdUninstall);
+    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 672, 96, 30, kIdClose);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -2422,6 +2822,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     bool mw5 = false;
     bool company = false;
     int movies = -1;
+    int reforged = -1;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; argv && i < argc; ++i) {
@@ -2435,6 +2836,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             movies = 1;
         } else if (_wcsicmp(argv[i], L"--no-hd-movies") == 0) {
             movies = 0;
+        } else if (_wcsicmp(argv[i], L"--reforged") == 0) {
+            reforged = 1;
+        } else if (_wcsicmp(argv[i], L"--no-reforged") == 0) {
+            reforged = 0;
         }
     }
     if (argv) {
@@ -2452,6 +2857,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         movies = dir.empty() || InstalledHdMovies(dir) != 0 ? 1 : 0;
     }
     gui::g_has_movies = !EmbeddedHdMovies().empty();
+    gui::g_has_reforged = !ReforgedPack().empty();
+    // Reforged: as installed there (off for a first install).
+    if (reforged < 0) {
+        reforged = !dir.empty() && InstalledReforged(dir) == 1 ? 1 : 0;
+    }
 
     HDC screen = GetDC(nullptr);
     gui::g_dpi = GetDeviceCaps(screen, LOGPIXELSY);
@@ -2478,7 +2888,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"MW4ModernizationPatchSetup";
     RegisterClassExW(&wc);
 
-    RECT rect = {0, 0, gui::S(612), gui::S(656)};
+    RECT rect = {0, 0, gui::S(612), gui::S(718)};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&rect, style, FALSE);
     const int width = rect.right - rect.left;
@@ -2488,7 +2898,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                  (GetSystemMetrics(SM_CYSCREEN) - height) / 2, width, height,
                                  nullptr, nullptr, instance, nullptr);
     g_output_sink = gui::Sink;
-    gui::CreateControls(dir, mw5, company, movies != 0);
+    gui::CreateControls(dir, mw5, company, movies != 0, reforged == 1);
     gui::UpdateState();
     ShowWindow(gui::g_wnd, show);
     UpdateWindow(gui::g_wnd);
@@ -2527,6 +2937,7 @@ int wmain(int argc, wchar_t** argv) {
     int mw5 = -1;
     int company = -1;
     int movies = -1;
+    int reforged = -1;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -2544,6 +2955,10 @@ int wmain(int argc, wchar_t** argv) {
             movies = 1;
         } else if (arg == L"--no-hd-movies") {
             movies = 0;
+        } else if (arg == L"--reforged") {
+            reforged = 1;
+        } else if (arg == L"--no-reforged") {
+            reforged = 0;
         } else if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
             PrintUsage();
             CoUninitialize();
@@ -2567,7 +2982,7 @@ int wmain(int argc, wchar_t** argv) {
     install = NormalizePath(install);
 
     if (command == L"install") {
-        int result = CommandInstall(install, assumeYes, mw5, company, movies);
+        int result = CommandInstall(install, assumeYes, mw5, company, movies, reforged);
         CoUninitialize();
         return result;
     }

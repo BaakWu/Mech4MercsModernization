@@ -79,7 +79,8 @@ bool Reforged();
 bool ReforgedWindowedSetting();
 void ReforgedSetWindowed(bool windowed);
 bool InstallReforgedWindow();
-void InstallReforgedMovies();  // at attach: MW4Engine opens mw4patch-hd\reforged copies
+void InstallReforgedMovies();     // at attach: MW4Engine opens mw4patch-reforged\ files
+bool InstallReforgedGameFiles();  // hook thread: the game's own opens (HD maps)
 bool ReforgedInstalled();      // mw4hook.dll is in the game folder
 bool ReforgedSetting();        // mw4patch.ini [graphics] renderer=reforged
 void SetReforgedSetting(bool reforged);
