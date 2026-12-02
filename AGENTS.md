@@ -189,7 +189,11 @@ switch away. An instant mid-game switch is not possible without MW4Engine's
 source: it replaces the game's DirectDraw and patches the game's draw code
 (`docs/HOOK.md`, "Classic / Reforged"). The owner also decided that AntiHack
 and multiplayer integrity do not block Reforged (MW4Engine keeps AntiHack on
-by default, `[game] antihack=1`).
+by default, `[game] antihack=1`). Owner direction (2026-12-01): every patch
+improvement that can be carried over must also work under Reforged (aim
+marker, roster names, upscaled movies, ...), and the Windowed checkbox stays
+because it switches instantly there too. `docs/HOOK.md` keeps the
+regression-scenario table of what works under Reforged.
 
 ### 3.2 Backlog (not first release)
 
