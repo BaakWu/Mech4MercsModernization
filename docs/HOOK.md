@@ -1631,7 +1631,7 @@ the hook installs (log) but the scenario was not run.
 | IA-1, COMP-1 Instant Action lance, full company | Game logic; not run. |
 | THR-1 Throttle Decay off holds | **Tested, works**: stock ramp (+0.06 per 0.15 s), holds at full, S through 0 into reverse and holds. |
 | THR-2 Throttle Decay on | **Tested, works**: MW5 ramp (+0.08 per 0.1 s), eases to 0 in about 0.6 s forward and 1.4 s from full reverse. Presets and X not run. |
-| OPT-1 Options > Game switches | Hooks (menu scripts); not run. |
+| OPT-1 Options > Game switches | **Tested, works** (`Test-Mw4Reforged.ps1` RF-OPT): Throttle Decay off and Gyro Aim on by scripted clicks, both logged and saved in `mw4patch.ini`. |
 | AIM-1/3..8 aim point, Gyro Aim | **Tested, works** (Vulture, the regression's commands and thresholds): AIM-1 aim point +1.74 rad, torso +1.7397; AIM-3 heading unchanged; AIM-7 torso twisted 267 degrees (`full_turn`); AIM-5 Gyro off: aim turned with the legs (-2.843 rad both), Gyro on: legs +2.854 rad, aim 0.0000 rad in the world; AIM-6 drawn aim spread 0 over 178 frames; AIM-4 settled yaw command exactly 0, off and on; AIM-8 legs carried 100 % of their turn, torso never passed the aim point, then held. The aim point reads the game's DirectInput mouse motion (controller `+0x4AC`), not the cursor, so MW4Engine's cursor mapping does not touch it. |
 | AIM-2 aim-point marker line | **Works**: drawn by GDI in a click-through, colour-keyed layered window owned by the game window over its client area (Classic's projection and colours). Measured at 2560x1440: ring at the centre when settled, a line from the centre toward the aim point while turning, ring back at the centre after. |
 | CTRL-1 joystick / gamepad | Works: device listing wrapped, Logitech Extreme 3D opened. |

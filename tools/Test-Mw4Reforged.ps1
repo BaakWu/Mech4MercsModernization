@@ -24,6 +24,7 @@ param(
 #   RF-WINDOW  Alt+Enter: framed <-> borderless, saved in mw4hook.ini
 #   RF-MENU    scripted menu clicks: Main Menu > Options > Video, the
 #              Windowed checkbox twice (saved in mw4hook.ini), OK
+#   RF-OPT     Options > Game: Throttle Decay off, Gyro Aim on, saved
 #   RF-CLASSIC renderer=classic + main menu -> the game restarts in Classic
 #   RF-SWITCH  Classic, the main menu's REFORGED box -> restarts in Reforged
 #   RF-OFF     update with --no-reforged: the pack is removed, Classic
@@ -167,6 +168,18 @@ try {
     $switches = @(Lines $p.Id '^reforged: window -> ').Count
     Result 'RF-MENU' ($opened -and $mode1 -ne $mode0 -and $mode2 -eq $mode0 -and $switches -ge 2 -and $back) `
         "Options opened: $opened; Windowed checkbox: mode $mode0 -> $mode1 -> $mode2 ($switches window switches); back on the main menu: $back"
+
+    # RF-OPT: Options > Game (the tab Options opens on): Throttle Decay off
+    # (RF-DRIVE switched it on), Gyro Aim on, OK; saved in mw4patch.ini.
+    Send @('smove 387 303', 'wait 600', 'click', 'wait 3000', 'smove 205 405', 'wait 600', 'click', 'wait 800',
+        'smove 105 455', 'wait 600', 'click', 'wait 800', 'smove 677 559', 'wait 600', 'click', 'wait 3000') 60
+    $decayLine = Lines $p.Id '^controls: throttle decay (on|off)' | Select-Object -Last 1
+    $gyroLine = Lines $p.Id '^aim: gyro aim (on|off)' | Select-Object -Last 1
+    $patchIni = [IO.File]::ReadAllText((Join-Path $Install 'mw4patch.ini'))
+    $iniDecay = [regex]::Match($patchIni, '(?m)^decay=(\S*)').Groups[1].Value
+    $iniGyro = [regex]::Match($patchIni, '(?m)^gyro=(\S*)').Groups[1].Value
+    Result 'RF-OPT' ($decayLine -match 'off' -and $gyroLine -match 'on' -and $iniDecay -eq '0' -and $iniGyro -eq '1') `
+        "Throttle Decay: '$decayLine', decay=$iniDecay; Gyro Aim: '$gyroLine', gyro=$iniGyro"
     Stop-Games
 
     # RF-CLASSIC: setting changed while Reforged runs; its main menu restarts
