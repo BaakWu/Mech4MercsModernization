@@ -6,8 +6,12 @@ param(
     # Upscaled movies (<name>.mp4, issue #52) to embed as the optional
     # component. Never committed (gitignored); a build without the folder has
     # no movies option.
-    [string]$HdMovies = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'hd-movies')
+    [string]$HdMovies = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'hd-movies'),
+    # The co-op beta (issue #16): MW4PATCH_COOP_BETA - co-op ticked by default,
+    # "-coop-beta<n>" version label. Not published to dist\mw4patch.exe.
+    [switch]$CoopBeta
 )
+$betaDefine = if ($CoopBeta) { ' /DMW4PATCH_COOP_BETA' } else { '' }
 
 $ErrorActionPreference = 'Stop'
 
@@ -116,7 +120,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $optFlags = if ($Configuration -eq 'Debug') { '/Od /Zi /RTC1' } else { '/O2' }
 $command = @(
-    'cl /nologo /MT /W4 /WX- /EHsc /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601'
+    ('cl /nologo /MT /W4 /WX- /EHsc /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601' + $betaDefine)
     $optFlags
     "/I `"$patcherSrc`""
     "/Fo:`"$objDir\\`""
@@ -145,7 +149,7 @@ $setup = Join-Path $OutDir 'MW4Mercs-ModernizationPatch-Setup.exe'
 $guiObj = Join-Path $OutDir 'patcher\obj-gui'
 New-Item -ItemType Directory -Path $guiObj -Force | Out-Null
 $guiCommand = @(
-    'cl /nologo /MT /W4 /WX- /EHsc /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 /DMW4PATCH_GUI'
+    ('cl /nologo /MT /W4 /WX- /EHsc /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 /DMW4PATCH_GUI' + $betaDefine)
     $optFlags
     "/I `"$patcherSrc`""
     "/Fo:`"$guiObj\\`""
@@ -171,7 +175,8 @@ Write-Output "Built: $exe"
 Write-Output ("Size : " + (Get-Item -LiteralPath $exe).Length + " bytes")
 Write-Output ("SHA-256: " + (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant())
 
-# Publish a copy to a stable, easy-to-find location.
+# Publish a copy to a stable, easy-to-find location (not for the co-op beta).
+if ($CoopBeta) { return }
 $dist = Join-Path $repo 'dist'
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 $published = Join-Path $dist 'mw4patch.exe'

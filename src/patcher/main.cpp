@@ -31,7 +31,16 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"2.2.0";
+// The co-op beta (issue #16, tools/New-Mw4Release.ps1 -CoopBeta): the same
+// installer with the co-op option ticked by default and its own version label.
+#ifdef MW4PATCH_COOP_BETA
+#define MW4PATCH_VERSION_SUFFIX L"-coop-beta1"
+constexpr bool kCoopDefault = true;
+#else
+#define MW4PATCH_VERSION_SUFFIX L""
+constexpr bool kCoopDefault = false;
+#endif
+constexpr const wchar_t* kToolVersion = L"2.2.0" MW4PATCH_VERSION_SUFFIX;
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -930,6 +939,13 @@ int InstalledCoop(const std::wstring& install) {
     return InstalledIniInt(install, L"coop", L"enabled");
 }
 
+// The co-op choice to offer: the install's own, else this build's default
+// (ticked in the co-op beta).
+bool DefaultCoop(const std::wstring& install) {
+    const int installed = InstalledCoop(install);
+    return installed < 0 ? kCoopDefault : installed == 1;
+}
+
 // The co-op campaign's screens, new script files the game reads from
 // Content\MercsShellScripts (resources from IDR_COOP_SCRIPT_BASE, in order).
 constexpr const char* kCoopScripts[] = {"MW4Coop.script", "MW4CoopLobby.script",
@@ -1092,7 +1108,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         const bool use_mw5 = mw5 >= 0 ? mw5 != 0 : installed_mw5 == 1;
         const bool use_company =
             company >= 0 ? company != 0 : InstalledFullCompany(install) == 1;
-        const bool use_coop = coop >= 0 ? coop != 0 : InstalledCoop(install) == 1;
+        const bool use_coop = coop >= 0 ? coop != 0 : DefaultCoop(install);
         const std::wstring existing = Join(install, kIniName);
         const int decay = FileExists(existing)
                               ? static_cast<int>(GetPrivateProfileIntW(L"controls", L"decay", 0,
@@ -1132,7 +1148,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         Print(L"Full company in campaign missions: %ls\n", use_company ? L"on" : L"off");
         Print(L"Co-op campaign (LAN): %ls\n", use_coop ? L"on" : L"off");
     }
-    const bool useCoop = coop >= 0 ? coop != 0 : InstalledCoop(install) == 1;
+    const bool useCoop = coop >= 0 ? coop != 0 : DefaultCoop(install);
     std::string dinputHash;
     std::string ddrawHash;
     std::string iniHash;
@@ -2092,12 +2108,11 @@ void UpdateState() {
                      InstalledFullCompany(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK,
                      g_has_movies && InstalledHdMovies(dir) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(g_coop, BM_SETCHECK, InstalledCoop(dir) == 1 ? BST_CHECKED : BST_UNCHECKED,
-                     0);
+        SendMessageW(g_coop, BM_SETCHECK, DefaultCoop(dir) ? BST_CHECKED : BST_UNCHECKED, 0);
     } else if (new_folder) {
         SendMessageW(g_mw5, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_coop, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(g_coop, BM_SETCHECK, kCoopDefault ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK, g_has_movies ? BST_CHECKED : BST_UNCHECKED, 0);
     }
     g_choices_dir = dir;
@@ -2189,9 +2204,7 @@ bool RestartAsAdmin(const std::wstring& dir) {
     if (SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         params += L" --full-company";
     }
-    if (SendMessageW(g_coop, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-        params += L" --coop";
-    }
+    params += SendMessageW(g_coop, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --coop" : L" --no-coop";
     params += SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-movies"
                                                                        : L" --no-hd-movies";
     SHELLEXECUTEINFOW info{};
@@ -2458,7 +2471,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     std::wstring dir;
     bool mw5 = false;
     bool company = false;
-    bool coop = false;
+    bool coop = kCoopDefault;
+    bool coop_given = false;
     int movies = -1;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -2471,6 +2485,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             company = true;
         } else if (_wcsicmp(argv[i], L"--coop") == 0) {
             coop = true;
+            coop_given = true;
+        } else if (_wcsicmp(argv[i], L"--no-coop") == 0) {
+            coop = false;
+            coop_given = true;
         } else if (_wcsicmp(argv[i], L"--hd-movies") == 0) {
             movies = 1;
         } else if (_wcsicmp(argv[i], L"--no-hd-movies") == 0) {
@@ -2485,7 +2503,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (!dir.empty()) {
             mw5 = InstalledMw5(dir) == 1;
             company = InstalledFullCompany(dir) == 1;
-            coop = InstalledCoop(dir) == 1;
+            coop = coop_given ? coop : DefaultCoop(dir);
         }
     }
     // Movies: on unless the install there has them switched off.

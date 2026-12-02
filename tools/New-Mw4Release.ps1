@@ -3,7 +3,11 @@ param(
     # Skip rebuilding (use what is in artifacts\).
     [switch]$NoBuild,
     # Build without the upscaled movies (issue #52). A release needs them.
-    [switch]$NoHdMovies
+    [switch]$NoHdMovies,
+    # The co-op beta (issue #16): co-op ticked by default, no movies (a small
+    # download), "<version>-coop-beta<n>". Output in dist\coop-beta\ with the
+    # testers' guide (docs\COOP-BETA.md).
+    [switch]$CoopBeta
 )
 
 # Builds the release: the GUI installer with the hook embedded.
@@ -17,6 +21,11 @@ Set-Location $repo
 $main = Get-Content (Join-Path $repo 'src\patcher\main.cpp') -Raw
 if ($main -notmatch 'kToolVersion\s*=\s*L"([^"]+)"') { throw 'kToolVersion not found in src\patcher\main.cpp' }
 $version = $Matches[1]
+if ($CoopBeta) {
+    if ($main -notmatch 'MW4PATCH_VERSION_SUFFIX L"(-coop-beta\d+)"') { throw 'co-op beta suffix not found in src\patcher\main.cpp' }
+    $version += $Matches[1]
+    $NoHdMovies = $true
+}
 
 # The upscaled movies (issue #52): one <name>.mp4 for each of the game's 21
 # movies, in hd-movies\ (gitignored; made with tools\hdmovies, docs\HOOK.md).
@@ -34,7 +43,11 @@ if ($NoHdMovies) {
 if (-not $NoBuild) {
     pwsh (Join-Path $repo 'src\hook\build.ps1')
     if ($LASTEXITCODE) { throw 'Hook build failed.' }
-    pwsh (Join-Path $repo 'src\patcher\build.ps1') -HdMovies $hdMovies
+    if ($CoopBeta) {
+        pwsh (Join-Path $repo 'src\patcher\build.ps1') -HdMovies $hdMovies -CoopBeta
+    } else {
+        pwsh (Join-Path $repo 'src\patcher\build.ps1') -HdMovies $hdMovies
+    }
     if ($LASTEXITCODE) { throw 'Installer build failed.' }
 }
 
@@ -48,9 +61,16 @@ if ($ini -match '(?ims)^\[coop\][^\[]*^\s*enabled\s*=\s*1') { throw 'mw4hook.ini
 $setup = Join-Path $repo 'artifacts\MW4Mercs-ModernizationPatch-Setup.exe'
 if (-not (Test-Path $setup)) { throw "Missing build output: $setup" }
 $dist = Join-Path $repo 'dist'
+if ($CoopBeta) { $dist = Join-Path $dist 'coop-beta' }
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 $out = Join-Path $dist "MW4Mercs-ModernizationPatch-Setup-$version.exe"
 Copy-Item $setup $out -Force
+if ($CoopBeta) {
+    # The testers' guide next to the installer, as plain text.
+    $guide = Join-Path $dist "MW4Mercs-CoopBeta-$version-ReadMe.txt"
+    Copy-Item (Join-Path $repo 'docs\COOP-BETA.md') $guide -Force
+    Write-Host "Guide: $guide"
+}
 
 Write-Host "Release: $out"
 Write-Host ("SHA-256: {0}" -f (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant())
