@@ -106,12 +106,30 @@ allow **7**, so you can field 8 'Mechs. The pre-mission screen opens the
 **Secondary Lance**; it needs a lance commander, and the pilots and 'Mechs
 come from your company as usual. Missions are not rebalanced for it.
 
-The patch does **not** replace the renderer, reimplement the engine, or
-change the single-player campaign.
+The patch does **not** reimplement the engine or change the single-player
+campaign.
 
-### Not a renderer replacement
+### Optional: Reforged graphics
 
-The game must continue to look like the original 2002 release:
+Ticked in the installer (issue #64), the game can also run with
+**MW4Engine**, the DirectX 11 renderer by DIMOSUS.X (shadows, lighting,
+water, grass and plants, high-resolution skies and terrain), together with
+the **HD Map Pack** by Cyber Lord (high-resolution textures for five maps:
+New Exford, Hesperus II, two factories and the training ground) and the
+upscaled movies in a form MW4Engine plays. A **REFORGED** box on the main
+menu, under the Modernization badge, switches between Reforged and the
+original look; the game restarts to switch. The patch's features carry over:
+windowed / borderless (Options > Video and Alt+Enter switch at once),
+MW5-style controls, Throttle Decay, the mouse aim point and Gyro Aim, the
+aim-point marker, the sharp roster names, the campaign options. The stock
+maps and movies are never changed; the HD copies sit in
+`mw4patch-reforged\`. Both mods are redistributed with their authors'
+permission; MW4Engine's third-party licenses are in `mw4hook_licenses\`.
+
+### Classic: not a renderer replacement
+
+Without Reforged (the default, and always one click away), the game must
+continue to look like the original 2002 release:
 
 - original DirectX 7 rendering path
 - original textures, models, lighting, water, terrain, skies, effects, and HUD

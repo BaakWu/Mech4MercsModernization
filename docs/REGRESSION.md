@@ -8,6 +8,19 @@ pwsh ./tools/Test-Mw4Regression.ps1      # ~25-45 min, mostly the full-company m
 ```
 
 The release may be published only when the summary says **0 failed**.
+
+This covers Classic. Reforged (issue #64) has its own test, because menu
+clicks are not delivered under MW4Engine yet (`docs/HOOK.md`, "Classic /
+Reforged"); it needs a command-line installer with the pack appended:
+
+```powershell
+pwsh ./src/patcher/build.ps1 -HdMovies none
+Copy-Item artifacts\mw4patch.exe artifacts\mw4patch-reforged-test.exe
+pwsh ./tools/Add-Mw4ReforgedPack.ps1 -Installer artifacts\mw4patch-reforged-test.exe
+pwsh ./tools/Test-Mw4Reforged.ps1 -Installer artifacts\mw4patch-reforged-test.exe   # ~10 min
+```
+
+It must also report 0 failed (11 checks, listed at the top of the script).
 Skipped is allowed only for the controller scenario when no controller is
 plugged in (and say so in the release notes of a controller change), and
 for MOV-1 when the installer was built with `-NoHdMovies`.

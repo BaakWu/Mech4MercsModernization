@@ -49,6 +49,10 @@ or asks for the game folder, verifies 3.1c, and installs:
   full_company`, issue #21, experimental): 7 lancemates where a mission
   allows any.
 - optionally (ticked by default) the upscaled movies (issue #52).
+- optionally Reforged graphics (issue #64): MW4Engine's DirectX 11
+  renderer, the HD Map Pack and the movies for it, switched against the
+  original look by the main menu's REFORGED box (a restart). About 1 GB,
+  appended to the installer.
 
 Its **Play** button starts the game through the patch's windowed shortcut.
 
@@ -369,6 +373,8 @@ dinput.dll / ddraw.dll          native runtime hook
 | `src/patcher/` | Installer: GUI release build and command-line `mw4patch.exe` |
 | `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`) |
 | `tools/Test-Mw4Regression.ps1` | Release regression test: fresh extraction, installer, every feature in the real game, uninstall (issue #45) |
+| `tools/Test-Mw4Reforged.ps1` | Reforged test (issue #64): install with the pack, MW4Engine, HD map, controls, aim, marker, window, Classic/Reforged restarts, uninstall; needs a command-line installer with the pack appended |
+| `tools/Add-Mw4ReforgedPack.ps1` | Appends the Reforged pack (MW4Engine, its movies, the HD maps) to an installer; run by `New-Mw4Release.ps1` |
 | `tools/Get-Mw4InstallInfo.ps1` | Identify a build and validate options.ini |
 | `tools/Test-Mw4Manifest.ps1` | Verify files against a manifest |
 | `tools/Repair-Mw4Config.ps1` | Write a safe options.ini with backup |
