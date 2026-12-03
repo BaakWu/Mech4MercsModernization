@@ -168,6 +168,15 @@ of those images, shipped as `.d3f` fonts) at the screen resolution. Same
 face, place and colour; only the sharpness changes. `[hud] names=0` turns it
 off.
 
+Owner decision (2026-12-03, issue #70): a Direct3D 11 backend may replace
+the game's Direct3D 7 path, on the condition that it draws **the same
+picture** (no new shaders; checked by frame comparison against the Direct3D 7
+path, `docs/D3D11.md`). It stays opt-in (`[graphics] backend=d3d11`) until
+that check passes, and the rules above still apply to what it draws. New
+visuals on top of it (#71) and upscaled textures (#69) are separate,
+switchable layers. Reforged (MW4Engine, #64) is tabled: its look clashed with
+the original art.
+
 The windowed 1024x768 mode and working in-game resolution menu are
 compatibility requirements, not a visual overhaul. Keep the original 4:3
 presentation and original assets.
@@ -334,6 +343,7 @@ dinput.dll / ddraw.dll          native runtime hook
 | `docs/REBIRTH.md` | Rebirth status and the unverified Phase 2 claim |
 | `docs/ROADMAP.md` | Milestones and non-goals |
 | `docs/HOOK.md` | Development `dinput.dll` hook: windowed mode, Windowed checkbox, frontend scaling |
+| `docs/D3D11.md` | Direct3D 11 backend (issue #70): what the game uses of DirectDraw / Direct3D 7 (API census), the backend design and plan |
 | `docs/KNOWN-ISSUES.md` | Open problems from play testing (rendering, audio, fullscreen) |
 | `docs/PATCHER.md` | Development `mw4patch.exe`: verification, install, backups, uninstall |
 | `docs/REGRESSION.md` | Release regression test (`tools/Test-Mw4Regression.ps1`): scenarios, output, failures |
@@ -343,6 +353,7 @@ dinput.dll / ddraw.dll          native runtime hook
 | `src/patcher/` | Installer: GUI release build and command-line `mw4patch.exe` |
 | `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`) |
 | `tools/Test-Mw4Regression.ps1` | Release regression test: fresh extraction, installer, every feature in the real game, uninstall (issue #45) |
+| `tools/Invoke-Mw4D3DCensus.ps1` | Development: DirectDraw / Direct3D 7 API census through menus, MechLab and two missions (issue #70) |
 | `tools/Get-Mw4InstallInfo.ps1` | Identify a build and validate options.ini |
 | `tools/Test-Mw4Manifest.ps1` | Verify files against a manifest |
 | `tools/Repair-Mw4Config.ps1` | Write a safe options.ini with backup |

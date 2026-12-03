@@ -33,6 +33,8 @@
 #include <cstdio>
 #include <vector>
 
+#include "d3d_census.h"
+
 namespace mw4scale {
 // menu_scaler.cpp: separable Lanczos-3, 32-bit pixels.
 bool ScaleLanczos(const unsigned char* src, int src_pitch, int sw, int sh, unsigned char* dst,
@@ -57,6 +59,7 @@ bool g_depth_fix = true;
 bool g_resolution_hack = true;
 bool g_d3d_limit_removed = false;
 bool g_d3d_trace = false;
+bool g_d3d_census = false;  // [debug] d3d_census=1, issue #70 (d3d_census.cpp)
 // Trace counters: DP, DIP, DPVB, DIPVB, skipped, devices created.
 volatile LONG g_draw_counts[6] = {};
 int g_tex_queue_count = 0;
@@ -165,6 +168,7 @@ void LoadConfig() {
     g_depth_fix = GetPrivateProfileIntW(L"display", L"depth_fix", 1, path) != 0;
     g_resolution_hack = GetPrivateProfileIntW(L"display", L"resolution_hack", 1, path) != 0;
     g_d3d_trace = GetPrivateProfileIntW(L"debug", L"d3d_trace", 0, path) != 0;
+    g_d3d_census = GetPrivateProfileIntW(L"debug", L"d3d_census", 0, path) != 0;
     if (GetPrivateProfileIntW(L"log", L"enabled", 1, path) == 0) {
         return;
     }
@@ -493,8 +497,30 @@ void PatchSurfaceVtable(IDirectDrawSurface7* surface) {
 
 HRESULT WINAPI Hook_SurfaceQueryInterface(void* self, REFIID iid, void** out) {
     HRESULT result = g_original_surface_qi(self, iid, out);
+    mw4census::NoteQueryInterface("DirectDrawSurface7", iid);
     if (SUCCEEDED(result) && out && *out) {
         PatchSurfaceVtable(reinterpret_cast<IDirectDrawSurface7*>(*out));
+    }
+    if (g_d3d_census && SUCCEEDED(result) && out && *out) {
+        // After this hook's own slots, so the census counts the game's calls
+        // to them too.
+        static const GUID kIID_Gamma = {0x69C11C3E, 0xB46B, 0x11D1,
+                                        {0xAD, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x9B, 0x4E}};
+        static const GUID kIID_Surface7 = {0x06675a80, 0x3b9b, 0x11d2,
+                                           {0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b}};
+        static const GUID kIID_Surface1 = {0x6C14DB81, 0xA733, 0x11CE,
+                                           {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
+        static const GUID kIID_Surface2 = {0x57805885, 0x6eec, 0x11cf,
+                                           {0x94, 0x41, 0xa8, 0x23, 0x03, 0xc1, 0x0e, 0x27}};
+        if (IsEqualGUID(iid, kIID_Gamma)) {
+            mw4census::Interface(mw4census::Kind::GammaControl, *out);
+        } else if (IsEqualGUID(iid, kIID_Surface7)) {
+            mw4census::Interface(mw4census::Kind::Surface7, *out);
+        } else if (IsEqualGUID(iid, kIID_Surface1)) {
+            mw4census::Interface(mw4census::Kind::Surface1, *out);
+        } else if (IsEqualGUID(iid, kIID_Surface2)) {
+            mw4census::Interface(mw4census::Kind::Surface2, *out);
+        }
     }
     return result;
 }
@@ -505,6 +531,7 @@ HRESULT WINAPI Hook_GetAttachedSurface(IDirectDrawSurface7* self,
     HRESULT result = g_original_get_attached(self, caps, out);
     if (SUCCEEDED(result) && out && *out) {
         PatchSurfaceVtable(*out);
+        mw4census::Interface(mw4census::Kind::Surface7, *out);
     }
     return result;
 }
@@ -753,6 +780,7 @@ HRESULT WINAPI Hook_Blt(IDirectDrawSurface7* self, LPRECT dest_rect,
             if (g_d3d_trace && g_tex_queue_count) {
                 InspectQueuedTextures();  // between frames, outside the scene
             }
+            mw4census::Present(ShellModeFromHook());
             if (g_d3d_trace) {
                 static LONG max_draws = 0;
                 if (g_frame_draw > max_draws + 50 || g_frame_draw * 2 < max_draws) {
@@ -1131,8 +1159,11 @@ HRESULT WINAPI Hook_CreateSurface(IDirectDraw7* self, DDSURFACEDESC2* desc,
     }
     if (SUCCEEDED(result) && surface && *surface) {
         PatchSurfaceVtable(*surface);
+        // After this hook's own slots, so the census counts the game's calls
+        // to them too.
+        mw4census::Interface(mw4census::Kind::Surface7, *surface);
     }
-    if (desc && !zbuffer && (FAILED(result) || g_d3d_trace)) {
+    if (desc && !zbuffer && (FAILED(result) || g_d3d_trace || g_d3d_census)) {
         // Failed surfaces always; with the trace, each distinct format once.
         const DDPIXELFORMAT& pf = desc->ddpfPixelFormat;
         static unsigned long long seen[256];
@@ -1191,6 +1222,7 @@ HRESULT WINAPI Hook_GetGDISurface(IDirectDraw7* self,
     HRESULT result = g_original_get_gdi_surface(self, surface);
     if (SUCCEEDED(result) && surface && *surface) {
         PatchSurfaceVtable(*surface);
+        mw4census::Interface(mw4census::Kind::Surface7, *surface);
     }
     return result;
 }
@@ -2010,8 +2042,14 @@ HRESULT WINAPI Hook_D3DCreateDevice(void* d3d, REFCLSID clsid, IDirectDrawSurfac
             const bool ok = PatchSlot(vtable, 10, reinterpret_cast<void*>(&Hook_D3DClear));
             Log("d3d device created: Clear hook %s\n", ok ? "ok" : "failed");
         }
+        // After the Clear and trace hooks, so the census counts the game's
+        // calls to them too.
         if (g_d3d_trace) {
             PatchTraceDevice(*device);
+        }
+        mw4census::Interface(mw4census::Kind::Device7, *device);
+        mw4census::NoteDevice(*device, clsid.Data1, target);
+        if (g_d3d_trace) {
             ++g_draw_counts[5];
             Log("d3d device %p vtable %p clsid %08lX via d3d %p (vtable %p); DP %p DIP %p\n",
                 *device, vtable, clsid.Data1, d3d, *reinterpret_cast<void***>(d3d), vtable[25],
@@ -2033,6 +2071,20 @@ void PatchTraceDevice(void* device) {
     void** vtable = *reinterpret_cast<void***>(device);
     if (vtable[26] == reinterpret_cast<void*>(&Hook_DrawIndexedPrimitive)) {
         return;
+    }
+    // With the census on, each vtable once: its thunks sit in the slots
+    // (wrapping the hooks below), so the slot check above does not match.
+    static void** patched_vtables[64];
+    static int patched_count = 0;
+    if (g_d3d_census) {
+        for (int i = 0; i < patched_count; ++i) {
+            if (patched_vtables[i] == vtable) {
+                return;
+            }
+        }
+        if (patched_count < 64) {
+            patched_vtables[patched_count++] = vtable;
+        }
     }
     PatchTrace(vtable, 37, reinterpret_cast<void*>(&Hook_SetTextureStageState),
                reinterpret_cast<void**>(&g_original_set_tss));
@@ -2063,7 +2115,26 @@ HRESULT WINAPI Hook_DDQueryInterface(void* self, REFIID iid, void** out) {
         Log("DD QI %p iid %08lX -> %p vtable %p\n", self, iid.Data1, *out,
             *reinterpret_cast<void***>(*out));
     }
+    mw4census::NoteQueryInterface("DirectDraw7", iid);
+    static const GUID kIID_DirectDraw1 = {0x6C14DB80, 0xA733, 0x11CE,
+                                          {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
+    if (g_d3d_census && SUCCEEDED(result) && out && *out && IsEqualGUID(iid, kIID_DirectDraw1)) {
+        mw4census::Interface(mw4census::Kind::DirectDraw1, *out);
+    }
+    if (g_d3d_census && SUCCEEDED(result) && out && *out && IsEqualGUID(iid, kIID_IDirect3D7)) {
+        // A vertex buffer of our own reveals that interface's vtable (made
+        // before IDirect3D7 is instrumented, so it is not counted).
+        auto* d3d = static_cast<IDirect3D7*>(*out);
+        D3DVERTEXBUFFERDESC vb_desc = {sizeof(vb_desc), D3DVBCAPS_SYSTEMMEMORY, D3DFVF_XYZRHW, 4};
+        IDirect3DVertexBuffer7* vb = nullptr;
+        if (SUCCEEDED(d3d->CreateVertexBuffer(&vb_desc, &vb, 0)) && vb) {
+            mw4census::Interface(mw4census::Kind::VertexBuffer7, vb);
+            vb->Release();
+        }
+    }
     if (SUCCEEDED(result) && out && *out && IsEqualGUID(iid, kIID_IDirect3D7)) {
+        // A slot the census wrapped does not hold the hook itself; it is set
+        // again here and wrapped again below (the same thunk).
         void** vtable = *reinterpret_cast<void***>(*out);
         if (vtable[4] != reinterpret_cast<void*>(&Hook_D3DCreateDevice)) {
             if (!g_original_create_device) {
@@ -2077,6 +2148,7 @@ HRESULT WINAPI Hook_DDQueryInterface(void* self, REFIID iid, void** out) {
             }
             PatchSlot(vtable, 3, reinterpret_cast<void*>(&Hook_D3DEnumDevices));
         }
+        mw4census::Interface(mw4census::Kind::Direct3D7, *out);
     }
     return result;
 }
@@ -2259,6 +2331,22 @@ extern "C" HRESULT WINAPI Proxy_DirectDrawCreateEx(GUID* guid, void** out,
         return E_FAIL;
     }
     HRESULT result = fn(guid, out, iid, outer);
+    static const GUID kIID_DirectDraw7 = {0x15e65ec0, 0x3b9c, 0x11d2,
+                                          {0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b}};
+    if (g_d3d_census && SUCCEEDED(result) && out && *out && IsEqualGUID(iid, kIID_DirectDraw7)) {
+        auto* ddraw = static_cast<IDirectDraw7*>(*out);
+        static bool clipper_seen = false;
+        if (!clipper_seen) {
+            // A clipper of our own reveals that interface's vtable (made
+            // before IDirectDraw7 is instrumented, so it is not counted).
+            IDirectDrawClipper* clipper = nullptr;
+            if (SUCCEEDED(ddraw->CreateClipper(0, &clipper, nullptr)) && clipper) {
+                clipper_seen = true;
+                mw4census::Interface(mw4census::Kind::Clipper, clipper);
+                clipper->Release();
+            }
+        }
+    }
     if (SUCCEEDED(result) && out && *out) {
         PatchDirectDrawVtable(reinterpret_cast<IDirectDraw7*>(*out));
         if (g_d3d_trace) {
@@ -2266,6 +2354,13 @@ extern "C" HRESULT WINAPI Proxy_DirectDrawCreateEx(GUID* guid, void** out,
             Log("DirectDrawCreateEx -> %p vtable %p (QI slot %s)\n", *out, vt,
                 vt[0] == reinterpret_cast<void*>(&Hook_DDQueryInterface) ? "hooked" : "NOT hooked");
         }
+    }
+    if (g_d3d_census && SUCCEEDED(result) && out && *out && IsEqualGUID(iid, kIID_DirectDraw7)) {
+        // After this hook's own slots, so the census counts the game's calls
+        // to them too. (PatchDirectDrawVtable then finds a thunk where it
+        // looks for its QueryInterface hook, sets the hooks again, and they
+        // are wrapped again here with the same thunks.)
+        mw4census::Interface(mw4census::Kind::DirectDraw7, *out);
     }
     return result;
 }
@@ -2280,6 +2375,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         InitializeCriticalSection(&g_view_lock);
         LoadConfig();
         Log("ddraw proxy attached\n");
+        if (g_d3d_census) {
+            mw4census::Init(&Log, instance);
+        }
         PatchD3DimLimit();
         Resolve("DirectDrawCreate");
         g_pfn_AcquireDDThreadLock = reinterpret_cast<void*>(Resolve("AcquireDDThreadLock"));
@@ -2302,6 +2400,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         g_pfn_RegisterSpecialCase = reinterpret_cast<void*>(Resolve("RegisterSpecialCase"));
         g_pfn_ReleaseDDThreadLock = reinterpret_cast<void*>(Resolve("ReleaseDDThreadLock"));
         g_pfn_SetAppCompatData = reinterpret_cast<void*>(Resolve("SetAppCompatData"));
+    } else if (reason == DLL_PROCESS_DETACH) {
+        mw4census::Finish();
     }
     return TRUE;
 }
