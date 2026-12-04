@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "d3d_census.h"
+#include "d3d11_backend.h"
 
 namespace mw4scale {
 // menu_scaler.cpp: separable Lanczos-3, 32-bit pixels.
@@ -60,6 +61,9 @@ bool g_resolution_hack = true;
 bool g_d3d_limit_removed = false;
 bool g_d3d_trace = false;
 bool g_d3d_census = false;  // [debug] d3d_census=1, issue #70 (d3d_census.cpp)
+// [graphics] backend=d3d11 (issue #70): DirectDraw / Direct3D 7 are served by
+// the Direct3D 11 backend (d3d11_backend.cpp) instead of the system DLL.
+bool g_backend_d3d11 = false;
 // Trace counters: DP, DIP, DPVB, DIPVB, skipped, devices created.
 volatile LONG g_draw_counts[6] = {};
 int g_tex_queue_count = 0;
@@ -169,6 +173,9 @@ void LoadConfig() {
     g_resolution_hack = GetPrivateProfileIntW(L"display", L"resolution_hack", 1, path) != 0;
     g_d3d_trace = GetPrivateProfileIntW(L"debug", L"d3d_trace", 0, path) != 0;
     g_d3d_census = GetPrivateProfileIntW(L"debug", L"d3d_census", 0, path) != 0;
+    wchar_t backend[32] = {};
+    GetPrivateProfileStringW(L"graphics", L"backend", L"d3d7", backend, 32, path);
+    g_backend_d3d11 = _wcsicmp(backend, L"d3d11") == 0;
     if (GetPrivateProfileIntW(L"log", L"enabled", 1, path) == 0) {
         return;
     }
@@ -323,76 +330,97 @@ int AimMarkerFromHook(float* yaw, float* pitch) {
 constexpr float kViewScaleX = 2.02f;
 constexpr float kViewScaleY = 2.32f;
 
-// Draws a small circle (the aim point) on the finished frame before it is
-// presented: a green ring with a 1-pixel dark outline for contrast, scaled
-// with the frame height, shown all the time in aim mode; and a green line
-// from the reticle to the ring while the torso is still turning toward it.
-void DrawAimMarker(IDirectDrawSurface7* frame, const RECT* frame_rect,
-                   HRESULT(WINAPI* blt)(IDirectDrawSurface7*, LPRECT, IDirectDrawSurface7*,
-                                        LPRECT, DWORD, LPDDBLTFX)) {
+// Where the aim marker goes on a frame whose picture is |area| (issue #15):
+// a ring around the aim point and, while the aim point is away from the
+// reticle (issue #23), a line from the reticle (the view centre) to the
+// ring's edge. False when there is nothing to draw.
+bool ComputeAimMarker(const RECT& area, mw4ddraw::AimGeometry* g) {
     float yaw = 0.0f;
     float pitch = 0.0f;
     if (AimMarkerFromHook(&yaw, &pitch) != 1) {
-        return;
+        return false;
     }
-    const float m00 = kViewScaleX;
-    const float m11 = kViewScaleY;
-    DDSURFACEDESC2 desc{};
-    desc.dwSize = sizeof(desc);
-    if (FAILED(frame->GetSurfaceDesc(&desc))) {
-        return;
-    }
-    RECT area = frame_rect ? *frame_rect
-                           : RECT{0, 0, static_cast<LONG>(desc.dwWidth),
-                                  static_cast<LONG>(desc.dwHeight)};
     const int w = area.right - area.left;
     const int h = area.bottom - area.top;
     if (w <= 0 || h <= 0) {
-        return;
+        return false;
     }
     // Yaw + = left of the torso aim; pitch + = below it (the torso's pitch
     // grows downward).
     const float clamp_angle = 1.4f;
     yaw = yaw > clamp_angle ? clamp_angle : (yaw < -clamp_angle ? -clamp_angle : yaw);
     pitch = pitch > clamp_angle ? clamp_angle : (pitch < -clamp_angle ? -clamp_angle : pitch);
-    const int cx = area.left + w / 2 - static_cast<int>(w * 0.5f * m00 * std::tan(yaw));
-    const int cy = area.top + h / 2 + static_cast<int>(h * 0.5f * m11 * std::tan(pitch));
-
+    g->area = area;
+    g->cx = area.left + w / 2 - static_cast<int>(w * 0.5f * kViewScaleX * std::tan(yaw));
+    g->cy = area.top + h / 2 + static_cast<int>(h * 0.5f * kViewScaleY * std::tan(pitch));
     const int unit = h >= 900 ? 2 : 1;
-    const int radius = unit == 2 ? 5 : 3;  // a third of the original 8 * unit
+    g->radius = unit == 2 ? 5 : 3;  // a third of the original 8 * unit
     // Line and ring strokes: half the original unit + 1, with a 1-pixel dark
     // outline around each.
-    const int thick = (unit + 1) / 2 > 0 ? (unit + 1) / 2 : 1;
+    g->thick = (unit + 1) / 2 > 0 ? (unit + 1) / 2 : 1;
+    g->rx = area.left + w / 2;
+    g->ry = area.top + h / 2;
+    const float dx = static_cast<float>(g->cx - g->rx);
+    const float dy = static_cast<float>(g->cy - g->ry);
+    const float dist = std::sqrt(dx * dx + dy * dy);
+    g->line = dist > g->radius * 1.5f;
+    g->ex = g->cx;
+    g->ey = g->cy;
+    if (g->line) {
+        g->ex = g->cx - static_cast<int>(std::lround(dx / dist * g->radius));
+        g->ey = g->cy - static_cast<int>(std::lround(dy / dist * g->radius));
+    }
+    // A ring: small squares along the circle, enough that they touch.
+    for (int k = 0; k < mw4ddraw::AimGeometry::kDots; ++k) {
+        const float a = 6.2831853f * k / mw4ddraw::AimGeometry::kDots;
+        const int x = g->cx + static_cast<int>(std::lround(g->radius * std::cos(a))) - g->thick / 2;
+        const int y = g->cy + static_cast<int>(std::lround(g->radius * std::sin(a))) - g->thick / 2;
+        g->dots[k] = {x, y, x + g->thick, y + g->thick};
+    }
+    return true;
+}
+
+// Draws the aim marker on the finished frame before it is presented: a
+// green ring with a 1-pixel dark outline for contrast, scaled with the frame
+// height, shown all the time in aim mode; and a green line from the reticle
+// to the ring while the torso is still turning toward it.
+void DrawAimMarker(IDirectDrawSurface7* frame, const RECT* frame_rect,
+                   HRESULT(WINAPI* blt)(IDirectDrawSurface7*, LPRECT, IDirectDrawSurface7*,
+                                        LPRECT, DWORD, LPDDBLTFX)) {
+    DDSURFACEDESC2 desc{};
+    desc.dwSize = sizeof(desc);
+    if (FAILED(frame->GetSurfaceDesc(&desc))) {
+        return;
+    }
+    const RECT area = frame_rect ? *frame_rect
+                                 : RECT{0, 0, static_cast<LONG>(desc.dwWidth),
+                                        static_cast<LONG>(desc.dwHeight)};
+    mw4ddraw::AimGeometry g;
+    if (!ComputeAimMarker(area, &g)) {
+        return;
+    }
     auto color = [&](DWORD rgb) -> DWORD {
         const DDPIXELFORMAT& pf = desc.ddpfPixelFormat;
         if (pf.dwRGBBitCount == 16) {
-            const DWORD r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
-            return pf.dwGBitMask == 0x07E0 ? ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
-                                           : ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+            const DWORD r = (rgb >> 16) & 0xFF, gg = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+            return pf.dwGBitMask == 0x07E0 ? ((r >> 3) << 11) | ((gg >> 2) << 5) | (b >> 3)
+                                           : ((r >> 3) << 10) | ((gg >> 3) << 5) | (b >> 3);
         }
         return rgb;
     };
-    // A line from the torso reticle (view centre) to the circle's edge, while
-    // the aim point is away from the reticle (issue #23): one GDI line, a dark
-    // outline pen first and the green pen on top.
-    const int rx = area.left + w / 2;
-    const int ry = area.top + h / 2;
-    const float dx = static_cast<float>(cx - rx);
-    const float dy = static_cast<float>(cy - ry);
-    const float dist = std::sqrt(dx * dx + dy * dy);
-    if (dist > radius * 1.5f) {
-        const int ex = cx - static_cast<int>(std::lround(dx / dist * radius));
-        const int ey = cy - static_cast<int>(std::lround(dy / dist * radius));
+    // The line: one GDI line, a dark outline pen first and the green pen on
+    // top.
+    if (g.line) {
         HDC dc = nullptr;
         if (SUCCEEDED(frame->GetDC(&dc)) && dc) {
             const int save = SaveDC(dc);
             IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
             for (int pass = 0; pass < 2; ++pass) {
-                HPEN pen = CreatePen(PS_SOLID, pass == 0 ? thick + 2 : thick,
+                HPEN pen = CreatePen(PS_SOLID, pass == 0 ? g.thick + 2 : g.thick,
                                      pass == 0 ? RGB(0x10, 0x10, 0x10) : RGB(0x40, 0xFF, 0x40));
                 HGDIOBJ old = SelectObject(dc, pen);
-                MoveToEx(dc, rx, ry, nullptr);
-                LineTo(dc, ex, ey);
+                MoveToEx(dc, g.rx, g.ry, nullptr);
+                LineTo(dc, g.ex, g.ey);
                 SelectObject(dc, old);
                 DeleteObject(pen);
             }
@@ -400,21 +428,13 @@ void DrawAimMarker(IDirectDrawSurface7* frame, const RECT* frame_rect,
             frame->ReleaseDC(dc);
         }
     }
-    // A ring: small squares along the circle, enough that they touch.
-    constexpr int kDots = 48;
-    RECT dots[kDots];
-    for (int k = 0; k < kDots; ++k) {
-        const float a = 6.2831853f * k / kDots;
-        const int x = cx + static_cast<int>(std::lround(radius * std::cos(a))) - thick / 2;
-        const int y = cy + static_cast<int>(std::lround(radius * std::sin(a))) - thick / 2;
-        dots[k] = {x, y, x + thick, y + thick};
-    }
     DDBLTFX fx{};
     fx.dwSize = sizeof(fx);
     for (int pass = 0; pass < 2; ++pass) {
         // A dark outline first, then the green ring on top.
-        fx.dwFillColor = color(pass == 0 ? 0x00101010 : 0x0040FF40);
-        for (RECT dot : dots) {
+        fx.dwFillColor = color(pass == 0 ? mw4ddraw::AimGeometry::kOutline
+                                         : mw4ddraw::AimGeometry::kGreen);
+        for (RECT dot : g.dots) {
             if (pass == 0) {
                 InflateRect(&dot, 1, 1);
             }
@@ -611,10 +631,16 @@ void WriteShot(const wchar_t* path, HDC src_dc, int width, int height,
     HGDIOBJ old = SelectObject(mem, dib);
     RECT all = {0, 0, width, height};
     FillRect(mem, &all, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-    SetStretchBltMode(mem, HALFTONE);
-    StretchBlt(mem, dest.left, dest.top, dest.right - dest.left, dest.bottom - dest.top,
-               src_dc, src_rect.left, src_rect.top,
-               src_rect.right - src_rect.left, src_rect.bottom - src_rect.top, SRCCOPY);
+    if (dest.right - dest.left == src_rect.right - src_rect.left &&
+        dest.bottom - dest.top == src_rect.bottom - src_rect.top) {
+        BitBlt(mem, dest.left, dest.top, dest.right - dest.left, dest.bottom - dest.top, src_dc,
+               src_rect.left, src_rect.top, SRCCOPY);
+    } else {
+        SetStretchBltMode(mem, HALFTONE);
+        StretchBlt(mem, dest.left, dest.top, dest.right - dest.left, dest.bottom - dest.top,
+                   src_dc, src_rect.left, src_rect.top,
+                   src_rect.right - src_rect.left, src_rect.bottom - src_rect.top, SRCCOPY);
+    }
     GdiFlush();
     const DWORD stride = ((width * 3 + 3) & ~3u);
     const DWORD image = stride * height;
@@ -672,6 +698,23 @@ void MaybeCaptureFrame(IDirectDrawSurface7* self, IDirectDrawSurface7* src,
         desc.dwSize = sizeof(desc);
         src->GetSurfaceDesc(&desc);
         from = {0, 0, static_cast<LONG>(desc.dwWidth), static_cast<LONG>(desc.dwHeight)};
+    }
+    // "<name>.raw.bmp": the render target itself, 1:1, before any scaling
+    // (for comparing the Direct3D 7 and Direct3D 11 paths, issue #70).
+    const size_t path_len = wcslen(path);
+    if (path_len > 8 && _wcsicmp(path + path_len - 8, L".raw.bmp") == 0) {
+        RECT raw = src_rect ? *src_rect : from;
+        if (!src_rect) {
+            DDSURFACEDESC2 desc{};
+            desc.dwSize = sizeof(desc);
+            src->GetSurfaceDesc(&desc);
+            raw = {0, 0, static_cast<LONG>(desc.dwWidth), static_cast<LONG>(desc.dwHeight)};
+        }
+        const int rw = raw.right - raw.left;
+        const int rh = raw.bottom - raw.top;
+        WriteShot(path, dc, rw, rh, raw, RECT{0, 0, rw, rh});
+        src->ReleaseDC(dc);
+        return;
     }
     // Map the present rectangle (screen coordinates) into the window's client
     // area via the primary surface's clipper window.
@@ -2307,6 +2350,9 @@ extern "C" BOOL WINAPI Mw4FrontendViewport(RECT* view, SIZE* content) {
 
 extern "C" HRESULT WINAPI Proxy_DirectDrawCreate(GUID* guid, IDirectDraw** out,
                                                  IUnknown* outer) {
+    if (g_backend_d3d11) {
+        return mw4d3d11::CreateDirectDrawV1(guid, out);
+    }
     auto fn = reinterpret_cast<DirectDrawCreate_t>(Resolve("DirectDrawCreate"));
     if (!fn) {
         return E_FAIL;
@@ -2325,6 +2371,9 @@ extern "C" HRESULT WINAPI Proxy_DirectDrawCreate(GUID* guid, IDirectDraw** out,
 
 extern "C" HRESULT WINAPI Proxy_DirectDrawCreateEx(GUID* guid, void** out,
                                                    REFIID iid, IUnknown* outer) {
+    if (g_backend_d3d11) {
+        return mw4d3d11::CreateDirectDraw(guid, iid, out);
+    }
     auto fn =
         reinterpret_cast<DirectDrawCreateEx_t>(Resolve("DirectDrawCreateEx"));
     if (!fn) {
@@ -2366,7 +2415,8 @@ extern "C" HRESULT WINAPI Proxy_DirectDrawCreateEx(GUID* guid, void** out,
 }
 
 extern "C" __declspec(dllexport) int Mw4D3DLimitRemoved() {
-    return g_d3d_limit_removed ? 1 : 0;
+    // Direct3D 11 has no 2048-pixel render target limit.
+    return (g_d3d_limit_removed || g_backend_d3d11) ? 1 : 0;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
@@ -2420,3 +2470,29 @@ void DdrawLog(const char* fmt, ...) {
         WriteFile(g_log, buffer, static_cast<DWORD>(n), &written, nullptr);
     }
 }
+
+// Services for the Direct3D 11 backend (d3d11_backend.h).
+namespace mw4ddraw {
+void Log(const char* fmt, ...) {
+    char buffer[1024];
+    va_list args;
+    va_start(args, fmt);
+    int n = _vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, fmt, args);
+    va_end(args);
+    if (n != 0) {  // -1: truncated, still logged
+        ::Log("%s", buffer);
+    }
+}
+FARPROC RealExport(const char* name) { return ::Resolve(name); }
+RECT FitAspect(int width, int height, int content_w, int content_h) {
+    return ::FitAspect(width, height, content_w, content_h);
+}
+void PublishFrontendView(const RECT& view, int content_w, int content_h) {
+    ::PublishFrontendView(view, content_w, content_h);
+}
+int ShellMode() { return ::ShellModeFromHook(); }
+bool CaptureEnabled() { return g_capture_enabled; }
+bool TakeShotRequest(wchar_t* out_path, size_t cch) { return ::TakeShotRequest(out_path, cch); }
+bool AimMarker(const RECT& area, AimGeometry* out) { return ::ComputeAimMarker(area, out); }
+bool MenuLanczos() { return g_stretch_enabled && g_filter_lanczos; }
+}  // namespace mw4ddraw
