@@ -31,7 +31,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"2.2.0";
+constexpr const wchar_t* kToolVersion = L"2.3.0";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -925,6 +925,18 @@ int InstalledFullCompany(const std::wstring& install) {
     return InstalledIniInt(install, L"campaign", L"full_company");
 }
 
+// [graphics] backend: 1 = the Direct3D 11 renderer (issue #70), 0 = the
+// original Direct3D 7 path, -1 when the patch is not installed.
+int InstalledD3d11(const std::wstring& install) {
+    const std::wstring path = Join(install, kIniName);
+    if (!FileExists(path)) {
+        return -1;
+    }
+    wchar_t value[32] = {};
+    GetPrivateProfileStringW(L"graphics", L"backend", L"d3d7", value, 32, path.c_str());
+    return _wcsicmp(value, L"d3d11") == 0 ? 1 : 0;
+}
+
 // The upscaled movies component (issue #52): 1 / 0 from the install record,
 // -1 when the patch is not installed or the record predates the option.
 int InstalledHdMovies(const std::wstring& install) {
@@ -1002,8 +1014,10 @@ void SetIniValue(std::string& text, const std::string& section, const std::strin
 // (Options > Game, saved in mw4hook.ini) is kept across re-installs.
 // movies: the upscaled movies (issue #52); -1 = keep the installed choice
 // (on for a first install). Ignored by a build without movies.
+// d3d11: the Direct3D 11 renderer (issue #70, experimental); -1 = keep the
+// installed choice (off for a first install).
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
-                   int movies = -1) {
+                   int movies = -1, int d3d11 = -1) {
     Print(L"mw4patch %ls - install\n", kToolVersion);
     Print(L"Install: %ls\n\n", install.c_str());
 
@@ -1057,6 +1071,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         const bool use_mw5 = mw5 >= 0 ? mw5 != 0 : installed_mw5 == 1;
         const bool use_company =
             company >= 0 ? company != 0 : InstalledFullCompany(install) == 1;
+        const bool use_d3d11 = d3d11 >= 0 ? d3d11 != 0 : InstalledD3d11(install) == 1;
         const std::wstring existing = Join(install, kIniName);
         const int decay = FileExists(existing)
                               ? static_cast<int>(GetPrivateProfileIntW(L"controls", L"decay", 0,
@@ -1075,6 +1090,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
             mw5_unchanged && installed_track >= 0 ? installed_track != 0 : use_mw5;
         SetIniValue(text, "aim", "track_pointer", use_track ? "1" : "0");
         SetIniValue(text, "campaign", "full_company", use_company ? "1" : "0");
+        SetIniValue(text, "graphics", "backend", use_d3d11 ? "d3d11" : "d3d7");
         // Player tuning kept from an existing install.
         if (FileExists(existing)) {
             for (const wchar_t* key : {L"sensitivity", L"marker", L"gyro", L"gyro_carry", L"auto_center"}) {
@@ -1093,6 +1109,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         Print(L"MechWarrior 5-style controls: %ls\n", use_mw5 ? L"on" : L"off");
         Print(L"Mouse aim point and Gyro Aim: %ls\n", use_track ? L"on" : L"off");
         Print(L"Full company in campaign missions: %ls\n", use_company ? L"on" : L"off");
+        Print(L"Direct3D 11 renderer: %ls\n", use_d3d11 ? L"on" : L"off");
     }
     std::string dinputHash;
     std::string ddrawHash;
@@ -1765,7 +1782,8 @@ void PrintUsage() {
     Print(L"Usage:\n");
     Print(L"  mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]\n"
           L"                         [--full-company | --no-full-company]\n"
-          L"                         [--hd-movies | --no-hd-movies]\n");
+          L"                         [--hd-movies | --no-hd-movies]\n"
+          L"                         [--d3d11 | --no-d3d11]\n");
     Print(L"  mw4patch.exe uninstall [install-dir] [--yes]\n");
     Print(L"  mw4patch.exe verify    [install-dir]\n");
     Print(L"  mw4patch.exe info      [install-dir]\n");
@@ -1930,6 +1948,7 @@ enum : int {
     kIdClose,
     kIdMovies,  // after the others: the regression test uses the IDs above
     kIdPlay,
+    kIdD3d11,
 };
 constexpr UINT kMsgLog = WM_APP + 1;   // lParam: heap string (free())
 constexpr UINT kMsgDone = WM_APP + 2;  // wParam: result, lParam: 1 install, 2 uninstall
@@ -1941,6 +1960,7 @@ HWND g_status = nullptr;
 HWND g_mw5 = nullptr;
 HWND g_company = nullptr;
 HWND g_movies = nullptr;
+HWND g_d3d11 = nullptr;
 HWND g_play = nullptr;
 bool g_has_movies = false;  // this build embeds the upscaled movies
 // The folder the optional checkboxes were last set for: a different folder
@@ -2020,9 +2040,12 @@ void UpdateState() {
                      InstalledFullCompany(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK,
                      g_has_movies && InstalledHdMovies(dir) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_d3d11, BM_SETCHECK, InstalledD3d11(dir) == 1 ? BST_CHECKED : BST_UNCHECKED,
+                     0);
     } else if (new_folder) {
         SendMessageW(g_mw5, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(g_d3d11, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK, g_has_movies ? BST_CHECKED : BST_UNCHECKED, 0);
     }
     g_choices_dir = dir;
@@ -2034,6 +2057,7 @@ void UpdateState() {
     EnableWindow(g_mw5, !g_busy);
     EnableWindow(g_company, !g_busy);
     EnableWindow(g_movies, g_has_movies && !g_busy);
+    EnableWindow(g_d3d11, !g_busy);
     EnableWindow(g_play, g_installed && !g_busy);
 }
 
@@ -2115,6 +2139,7 @@ bool RestartAsAdmin(const std::wstring& dir) {
     }
     params += SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-movies"
                                                                        : L" --no-hd-movies";
+    params += SendMessageW(g_d3d11, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --d3d11" : L" --no-d3d11";
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof(info);
     info.lpVerb = L"runas";
@@ -2146,13 +2171,14 @@ void Run(int action) {
     const bool mw5 = SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool company = SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool movies = SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool d3d11 = SendMessageW(g_d3d11, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_busy = true;
     UpdateState();
     SetWindowTextW(g_log, L"");
-    std::thread([dir, mw5, company, movies, action]() {
+    std::thread([dir, mw5, company, movies, d3d11, action]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         const int result = action == 1 ? CommandInstall(dir, true, mw5 ? 1 : 0, company ? 1 : 0,
-                                                        movies ? 1 : 0)
+                                                        movies ? 1 : 0, d3d11 ? 1 : 0)
                                        : CommandUninstall(dir, true);
         CoUninitialize();
         PostMessageW(g_wnd, kMsgDone, static_cast<WPARAM>(result), action);
@@ -2194,6 +2220,10 @@ void Finished(int result, int action) {
         text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
                 L"in high resolution";
     }
+    if (SendMessageW(g_d3d11, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        text += L"\n\x2022 Direct3D 11 renderer (experimental): the same picture through "
+                L"Direct3D 11; untick it and Update to go back";
+    }
     text += L"\n\nPress Play to start the game.";
     MessageBoxW(g_wnd, text.c_str(), L"Installed", MB_OK | MB_ICONINFORMATION);
 }
@@ -2208,7 +2238,7 @@ HWND Child(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, i
 }
 
 void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool initial_company,
-                    bool initial_movies) {
+                    bool initial_movies, bool initial_d3d11) {
     // The initial choices belong to the initial folder (passed on an
     // administrator restart, or read from its install).
     g_choices_dir = initial_dir;
@@ -2227,7 +2257,7 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                      kIdBrowse);
     g_status = Child(L"STATIC", L"", 0, 16, 126, 580, 20, kIdStatus);
 
-    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 318, 0);
+    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 378, 0);
     HWND windowed = Child(L"BUTTON", L"Windowed mode and display fixes (required)",
                           BS_AUTOCHECKBOX, 30, 176, 550, 20, kIdWindowed);
     SendMessageW(windowed, BM_SETCHECK, BST_CHECKED, 0);
@@ -2277,16 +2307,23 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
           L"The intros, campaign movies and menu loops in high resolution (AI-upscaled from "
           L"the originals). The game's own movies stay as they are.",
           0, 50, 433, 530, 32, 0);
+    g_d3d11 = Child(L"BUTTON", L"Direct3D 11 renderer (optional, experimental)",
+                    WS_TABSTOP | BS_AUTOCHECKBOX, 30, 472, 550, 20, kIdD3d11);
+    SendMessageW(g_d3d11, BM_SETCHECK, initial_d3d11 ? BST_CHECKED : BST_UNCHECKED, 0);
+    Child(L"STATIC",
+          L"Draws the game through Direct3D 11 instead of its 2002 Direct3D 7 path - the same "
+          L"picture, for newer graphics cards. Untick and Update to go back.",
+          0, 50, 493, 530, 32, 0);
 
     g_log = Child(L"EDIT", L"",
-                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 484,
+                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 544,
                   580, 114, kIdLog, g_mono);
-    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 610, 96, 30, kIdPlay);
-    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 610, 96, 30,
+    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 670, 96, 30, kIdPlay);
+    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 670, 96, 30,
                       kIdInstall);
     g_uninstall =
-        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 610, 96, 30, kIdUninstall);
-    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 610, 96, 30, kIdClose);
+        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 670, 96, 30, kIdUninstall);
+    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 670, 96, 30, kIdClose);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -2368,6 +2405,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     bool mw5 = false;
     bool company = false;
     int movies = -1;
+    int d3d11 = -1;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; argv && i < argc; ++i) {
@@ -2381,6 +2419,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             movies = 1;
         } else if (_wcsicmp(argv[i], L"--no-hd-movies") == 0) {
             movies = 0;
+        } else if (_wcsicmp(argv[i], L"--d3d11") == 0) {
+            d3d11 = 1;
+        } else if (_wcsicmp(argv[i], L"--no-d3d11") == 0) {
+            d3d11 = 0;
         }
     }
     if (argv) {
@@ -2392,6 +2434,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             mw5 = InstalledMw5(dir) == 1;
             company = InstalledFullCompany(dir) == 1;
         }
+    }
+    // Direct3D 11: off unless the install there has it on.
+    if (d3d11 < 0) {
+        d3d11 = !dir.empty() && InstalledD3d11(dir) == 1 ? 1 : 0;
     }
     // Movies: on unless the install there has them switched off.
     if (movies < 0) {
@@ -2424,7 +2470,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"MW4ModernizationPatchSetup";
     RegisterClassExW(&wc);
 
-    RECT rect = {0, 0, gui::S(612), gui::S(656)};
+    RECT rect = {0, 0, gui::S(612), gui::S(716)};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&rect, style, FALSE);
     const int width = rect.right - rect.left;
@@ -2434,7 +2480,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                  (GetSystemMetrics(SM_CYSCREEN) - height) / 2, width, height,
                                  nullptr, nullptr, instance, nullptr);
     g_output_sink = gui::Sink;
-    gui::CreateControls(dir, mw5, company, movies != 0);
+    gui::CreateControls(dir, mw5, company, movies != 0, d3d11 != 0);
     gui::UpdateState();
     ShowWindow(gui::g_wnd, show);
     UpdateWindow(gui::g_wnd);
@@ -2473,6 +2519,7 @@ int wmain(int argc, wchar_t** argv) {
     int mw5 = -1;
     int company = -1;
     int movies = -1;
+    int d3d11 = -1;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -2490,6 +2537,10 @@ int wmain(int argc, wchar_t** argv) {
             movies = 1;
         } else if (arg == L"--no-hd-movies") {
             movies = 0;
+        } else if (arg == L"--d3d11") {
+            d3d11 = 1;
+        } else if (arg == L"--no-d3d11") {
+            d3d11 = 0;
         } else if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
             PrintUsage();
             CoUninitialize();
@@ -2513,7 +2564,7 @@ int wmain(int argc, wchar_t** argv) {
     install = NormalizePath(install);
 
     if (command == L"install") {
-        int result = CommandInstall(install, assumeYes, mw5, company, movies);
+        int result = CommandInstall(install, assumeYes, mw5, company, movies, d3d11);
         CoUninitialize();
         return result;
     }

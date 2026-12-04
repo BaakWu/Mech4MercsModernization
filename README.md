@@ -106,14 +106,25 @@ allow **7**, so you can field 8 'Mechs. The pre-mission screen opens the
 **Secondary Lance**; it needs a lance commander, and the pilots and 'Mechs
 come from your company as usual. Missions are not rebalanced for it.
 
-The patch does **not** replace the renderer, reimplement the engine, or
-change the single-player campaign.
+### Optional: Direct3D 11 renderer (experimental)
+
+Ticked in the installer (issue #70, off by default): the game draws through
+Direct3D 11 instead of its 2002 Direct3D 7 path. It draws **the same
+picture** - the same textures, colours, fog and HUD, checked frame by frame
+against the Direct3D 7 path - only through a modern graphics API. The
+Windowed checkbox, borderless, the aim marker and the upscaled movies all
+work with it. Untick it and press Update to go back. Not yet tested with
+MekTek's online play.
+
+The patch does **not** reimplement the engine or change the single-player
+campaign.
 
 ### Not a renderer replacement
 
 The game must continue to look like the original 2002 release:
 
-- original DirectX 7 rendering path
+- the original DirectX 7 rendering path (the optional Direct3D 11 renderer
+  draws the same picture)
 - original textures, models, lighting, water, terrain, skies, effects, and HUD
 - original 4:3 display modes
 - no HDR, TAA, baked GI, new shadows, new water, terrain or texture replacement,

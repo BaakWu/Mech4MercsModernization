@@ -1308,7 +1308,7 @@ try {
             Assert (-not (Test-Path -LiteralPath $imagehlp)) 'Assets\Binaries\imagehlp.dll is still in place'
             Assert (Test-Path -LiteralPath "$imagehlp.mw4patch-disabled") 'imagehlp.dll.mw4patch-disabled missing'
             $ini = Join-Path $install 'mw4hook.ini'
-            foreach ($k in @(@('controls', 'mw5', '1'), @('aim', 'track_pointer', '1'), @('campaign', 'full_company', '1'), @('controls', 'decay', '0'))) {
+            foreach ($k in @(@('controls', 'mw5', '1'), @('aim', 'track_pointer', '1'), @('campaign', 'full_company', '1'), @('controls', 'decay', '0'), @('graphics', 'backend', 'd3d7'))) {
                 $v = Get-IniValue $ini $k[0] $k[1]
                 Assert ($v -eq $k[2]) "mw4hook.ini [$($k[0])] $($k[1])=$v (expected $($k[2]))"
             }
@@ -1323,7 +1323,7 @@ try {
                 Assert ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -eq $sha) "movie hash differs: mw4patch-hd\$name"
             }
             Assert ($movies.Count -eq 21) "$($movies.Count) upscaled movies installed (expected 21)"
-            "installed $(Get-IniValue $record '' 'tool_version'); imagehlp.dll set aside; mw5=1 track_pointer=1 full_company=1 decay=0; 21 upscaled movies"
+            "installed $(Get-IniValue $record '' 'tool_version'); imagehlp.dll set aside; mw5=1 track_pointer=1 full_company=1 decay=0 backend=d3d7; 21 upscaled movies"
         }
         if (-not $ok) { throw 'install failed; nothing else can run' }
     }

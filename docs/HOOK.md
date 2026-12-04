@@ -1603,6 +1603,9 @@ sound_lost_all=1 ; with sound_lost: its replacement too (silent buffers);
                  ; with sound_lost_play: Restore fails too
 sound_lost_play=S ; every existing buffer is lost S s after start (-1: with abl_crash) (#44)
 abl_crash=S   ; damage the ABL frame's return address after S s: the #44 crash
+d3d_trace=1   ; log render states, draw categories, texture checksums (ddraw_proxy.cpp)
+d3d_census=1  ; count every DirectDraw/Direct3D 7 call by caller and phase (#70,
+              ; docs/D3D11.md); tools/Invoke-Mw4D3DCensus.ps1 runs it
 ```
 
 ## Build and install

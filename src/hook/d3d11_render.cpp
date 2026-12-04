@@ -1,0 +1,1824 @@
+// Direct3D 11 renderer for the backend (issue #70, docs/D3D11.md).
+//
+// Draws what the game sends through Direct3D 7 with Direct3D 11:
+//
+// - pre-transformed vertices (XYZRHW | DIFFUSE | SPECULAR | TEX1, the only
+//   format the game uses) go to a vertex shader that only turns screen
+//   coordinates into clip space. Direct3D 7 puts pixel centres at integer
+//   coordinates and Direct3D 10+ at half-integers, so every position moves
+//   by half a pixel; 1/RHW is the w for perspective-correct interpolation.
+// - one pixel shader evaluates Direct3D 7's texture stage cascade (colour /
+//   alpha op and arguments of stages 0 and 1, the texture factor), adds the
+//   specular colour when enabled, applies the alpha test and blends vertex
+//   fog (the specular alpha) toward FOGCOLOR. Flat shading is a second
+//   variant with the colours not interpolated (both APIs take the first
+//   vertex).
+// - blend, depth, rasterizer and sampler states are built from the D3D7
+//   render and texture stage states and cached.
+//
+// Render targets are B8G8R8A8; the game's are X8R8G8B8, so only RGB is ever
+// written and the alpha stays 1 (destination alpha reads as 1, as on an X8
+// target). Textures are expanded to B8G8R8A8 when they are uploaded.
+#include "d3d11_backend.h"
+
+#include <d3dcompiler.h>
+#include <dxgi1_2.h>
+
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace mw4d3d11 {
+namespace {
+
+using mw4ddraw::Log;
+
+ID3D11Device* g_device = nullptr;
+ID3D11DeviceContext* g_ctx = nullptr;
+IDXGIFactory2* g_factory = nullptr;
+bool g_init_tried = false;
+bool g_ready = false;
+
+ID3D11VertexShader* g_vs_main = nullptr;
+ID3D11VertexShader* g_vs_quad = nullptr;
+ID3D11PixelShader* g_ps_gouraud = nullptr;
+ID3D11PixelShader* g_ps_flat = nullptr;
+ID3D11PixelShader* g_ps_blt = nullptr;
+ID3D11PixelShader* g_ps_fill = nullptr;
+ID3D11InputLayout* g_layout = nullptr;
+
+ID3D11Buffer* g_cb_frame = nullptr;   // VS b0: render target size
+ID3D11Buffer* g_cb_stages = nullptr;  // PS b0: texture stages, fog, alpha test
+ID3D11Buffer* g_cb_quad = nullptr;    // VS/PS b1: quad position, uv, colour
+
+ID3D11Buffer* g_vb = nullptr;
+UINT g_vb_size = 0;
+UINT g_vb_pos = 0;
+ID3D11Buffer* g_ib = nullptr;
+UINT g_ib_size = 0;
+UINT g_ib_pos = 0;
+
+GpuTexture g_white;
+ID3D11SamplerState* g_smp_point = nullptr;
+ID3D11SamplerState* g_smp_linear = nullptr;
+ID3D11BlendState* g_blend_copy_rgb = nullptr;   // no blending, RGB only
+ID3D11BlendState* g_blend_copy_all = nullptr;   // no blending, RGBA
+ID3D11BlendState* g_blend_none = nullptr;       // writes nothing
+ID3D11DepthStencilState* g_depth_off = nullptr;
+ID3D11DepthStencilState* g_depth_always = nullptr;
+ID3D11RasterizerState* g_raster_quad = nullptr;
+
+// What is bound on the context, so draws only change what differs. Reset
+// (Invalidate) after the quad paths, which bind their own pipeline.
+struct Bound {
+    ID3D11RenderTargetView* rtv;
+    ID3D11DepthStencilView* dsv;
+    UINT vp_w, vp_h;
+    ID3D11BlendState* blend;
+    ID3D11DepthStencilState* depth;
+    ID3D11RasterizerState* raster;
+    ID3D11SamplerState* smp[2];
+    ID3D11ShaderResourceView* srv[2];
+    ID3D11PixelShader* ps;
+    D3D11_RECT scissor;
+    D3D11_PRIMITIVE_TOPOLOGY topology;
+    bool main_pipeline;
+    float frame[4];
+    unsigned char stages[112];
+} g_bound;
+
+void Invalidate() {
+    memset(&g_bound, 0, sizeof(g_bound));
+}
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+
+const char kShaders[] = R"HLSL(
+cbuffer Frame : register(b0) { float4 rt_size; };
+cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color; float4 quad_depth; };
+
+Texture2D tex0 : register(t0);
+Texture2D tex1 : register(t1);
+SamplerState smp0 : register(s0);
+SamplerState smp1 : register(s1);
+
+struct VSIn {
+    float4 pos : POSITION;
+    float4 diff : COLOR0;
+    float4 spec : COLOR1;
+    float2 uv : TEXCOORD0;
+};
+
+struct VSOut {
+    float4 pos : SV_Position;
+    INTERP float4 diff : COLOR0;
+    INTERP float4 spec : COLOR1;
+    float2 uv : TEXCOORD0;
+    float fog : TEXCOORD1;
+};
+
+VSOut vs_main(VSIn i) {
+    VSOut o;
+    float rhw = i.pos.w;
+    float w = (rhw > 0.0 && rhw < 3.0e38) ? 1.0 / rhw : 1.0;
+    float x = (i.pos.x + 0.5) * 2.0 / rt_size.x - 1.0;
+    float y = 1.0 - (i.pos.y + 0.5) * 2.0 / rt_size.y;
+    o.pos = float4(x * w, y * w, i.pos.z * w, w);
+    o.diff = i.diff.bgra;  // D3DCOLOR bytes are B, G, R, A
+    o.spec = i.spec.bgra;
+    o.uv = i.uv;
+    o.fog = o.spec.a;
+    return o;
+}
+
+cbuffer Stages : register(b0) {
+    int4 s0c;   // colour op, colour arg 1, colour arg 2, alpha op
+    int4 s0a;   // alpha arg 1, alpha arg 2
+    int4 s1c;
+    int4 s1a;
+    float4 tfactor;
+    float4 fog_color;
+    int4 misc;  // alpha test func (0 = off), alpha ref, fog on, specular on
+};
+
+float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
+    int s = a & 15;
+    float4 v = spec;
+    if (s == 0) v = diff;
+    else if (s == 1) v = cur;
+    else if (s == 2) v = tex;
+    else if (s == 3) v = tfactor;
+    if (a & 16) v = 1.0 - v;
+    if (a & 32) v = v.aaaa;
+    return v;
+}
+
+float4 Op(int op, float4 a1, float4 a2, float4 diff, float4 cur, float4 tex) {
+    float4 r = a1;
+    if (op == 3) r = a2;
+    else if (op == 4) r = a1 * a2;
+    else if (op == 5) r = a1 * a2 * 2.0;
+    else if (op == 6) r = a1 * a2 * 4.0;
+    else if (op == 7) r = a1 + a2;
+    else if (op == 8) r = a1 + a2 - 0.5;
+    else if (op == 9) r = (a1 + a2 - 0.5) * 2.0;
+    else if (op == 10) r = a1 - a2;
+    else if (op == 11) r = a1 + a2 - a1 * a2;
+    else if (op == 12) r = lerp(a2, a1, diff.a);
+    else if (op == 13) r = lerp(a2, a1, tex.a);
+    else if (op == 14) r = lerp(a2, a1, tfactor.a);
+    else if (op == 15) r = a1 + a2 * (1.0 - tex.a);
+    else if (op == 16) r = lerp(a2, a1, cur.a);
+    else if (op == 18) r = float4(a1.rgb + a1.a * a2.rgb, a1.a);
+    else if (op == 19) r = float4(a1.rgb * a2.rgb + a1.a, a1.a * a2.a);
+    else if (op == 20) r = float4((1.0 - a1.a) * a2.rgb + a1.rgb, a1.a);
+    else if (op == 21) r = float4((1.0 - a1.rgb) * a2.rgb + a1.a, a1.a * a2.a);
+    else if (op == 24) r = saturate(dot((a1.rgb - 0.5) * 2.0, (a2.rgb - 0.5) * 2.0)).xxxx;
+    return saturate(r);
+}
+
+float4 Stage(int4 c, int4 a, float4 diff, float4 cur, float4 tex, float4 spec) {
+    float3 rgb = Op(c.x, Arg(c.y, diff, cur, tex, spec), Arg(c.z, diff, cur, tex, spec),
+                    diff, cur, tex).rgb;
+    float alpha = cur.a;
+    if (c.w != 1) {
+        alpha = Op(c.w, Arg(a.x, diff, cur, tex, spec), Arg(a.y, diff, cur, tex, spec),
+                   diff, cur, tex).a;
+    }
+    return float4(rgb, alpha);
+}
+
+float4 ps_main(VSOut i) : SV_Target {
+    float4 t0 = tex0.Sample(smp0, i.uv);
+    float4 t1 = tex1.Sample(smp1, i.uv);
+    float4 cur = i.diff;
+    if (s0c.x != 1) {
+        cur = Stage(s0c, s0a, i.diff, cur, t0, i.spec);
+        if (s1c.x != 1) {
+            cur = Stage(s1c, s1a, i.diff, cur, t1, i.spec);
+        }
+    }
+    if (misc.w != 0) {
+        cur.rgb = saturate(cur.rgb + i.spec.rgb);
+    }
+    if (misc.x != 0) {
+        int a = (int)round(cur.a * 255.0);
+        int r = misc.y;
+        bool ok = true;
+        if (misc.x == 1) ok = false;
+        else if (misc.x == 2) ok = a < r;
+        else if (misc.x == 3) ok = a == r;
+        else if (misc.x == 4) ok = a <= r;
+        else if (misc.x == 5) ok = a > r;
+        else if (misc.x == 6) ok = a != r;
+        else if (misc.x == 7) ok = a >= r;
+        if (!ok) discard;
+    }
+    if (misc.z != 0) {
+        cur.rgb = lerp(fog_color.rgb, cur.rgb, saturate(i.fog));
+    }
+    return cur;
+}
+
+struct QuadOut {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+QuadOut vs_quad(uint id : SV_VertexID) {
+    float2 t = float2(id & 1, id >> 1);
+    QuadOut o;
+    o.pos = float4(lerp(quad_pos.x, quad_pos.z, t.x), lerp(quad_pos.y, quad_pos.w, t.y),
+                   quad_depth.x, 1.0);
+    o.uv = lerp(quad_uv.xy, quad_uv.zw, t);
+    return o;
+}
+
+float4 ps_blt(QuadOut i) : SV_Target { return tex0.Sample(smp0, i.uv); }
+float4 ps_fill(QuadOut i) : SV_Target { return quad_color; }
+)HLSL";
+
+ID3DBlob* Compile(pD3DCompile compile, const char* entry, const char* target, bool flat) {
+    D3D_SHADER_MACRO macros[] = {{"INTERP", flat ? "nointerpolation" : ""}, {nullptr, nullptr}};
+    ID3DBlob* code = nullptr;
+    ID3DBlob* errors = nullptr;
+    HRESULT hr = compile(kShaders, sizeof(kShaders) - 1, "mw4d3d11", macros, nullptr, entry,
+                         target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+    if (errors) {
+        Log("d3d11: shader %s: %s\n", entry,
+            static_cast<const char*>(errors->GetBufferPointer()));
+        errors->Release();
+    }
+    if (FAILED(hr)) {
+        Log("d3d11: shader %s failed (%08lX)\n", entry, hr);
+        if (code) {
+            code->Release();
+        }
+        return nullptr;
+    }
+    return code;
+}
+
+bool CreateShaders() {
+    HMODULE dll = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto compile = dll ? reinterpret_cast<pD3DCompile>(GetProcAddress(dll, "D3DCompile")) : nullptr;
+    if (!compile) {
+        Log("d3d11: d3dcompiler_47.dll not available\n");
+        return false;
+    }
+    ID3DBlob* vs = Compile(compile, "vs_main", "vs_4_0", false);
+    ID3DBlob* vsq = Compile(compile, "vs_quad", "vs_4_0", false);
+    ID3DBlob* psg = Compile(compile, "ps_main", "ps_4_0", false);
+    ID3DBlob* psf = Compile(compile, "ps_main", "ps_4_0", true);
+    ID3DBlob* psb = Compile(compile, "ps_blt", "ps_4_0", false);
+    ID3DBlob* psl = Compile(compile, "ps_fill", "ps_4_0", false);
+    bool ok = vs && vsq && psg && psf && psb && psl;
+    if (ok) {
+        ok = SUCCEEDED(g_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(),
+                                                    nullptr, &g_vs_main)) &&
+             SUCCEEDED(g_device->CreateVertexShader(vsq->GetBufferPointer(),
+                                                    vsq->GetBufferSize(), nullptr, &g_vs_quad)) &&
+             SUCCEEDED(g_device->CreatePixelShader(psg->GetBufferPointer(), psg->GetBufferSize(),
+                                                   nullptr, &g_ps_gouraud)) &&
+             SUCCEEDED(g_device->CreatePixelShader(psf->GetBufferPointer(), psf->GetBufferSize(),
+                                                   nullptr, &g_ps_flat)) &&
+             SUCCEEDED(g_device->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(),
+                                                   nullptr, &g_ps_blt)) &&
+             SUCCEEDED(g_device->CreatePixelShader(psl->GetBufferPointer(), psl->GetBufferSize(),
+                                                   nullptr, &g_ps_fill));
+    }
+    if (ok) {
+        const D3D11_INPUT_ELEMENT_DESC layout[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        ok = SUCCEEDED(g_device->CreateInputLayout(layout, 4, vs->GetBufferPointer(),
+                                                   vs->GetBufferSize(), &g_layout));
+    }
+    for (ID3DBlob* blob : {vs, vsq, psg, psf, psb, psl}) {
+        if (blob) {
+            blob->Release();
+        }
+    }
+    return ok;
+}
+
+ID3D11Buffer* MakeConstantBuffer(UINT size) {
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = size;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    ID3D11Buffer* buffer = nullptr;
+    g_device->CreateBuffer(&desc, nullptr, &buffer);
+    return buffer;
+}
+
+bool MakeRing(UINT bind, UINT size, ID3D11Buffer** buffer, UINT* buffer_size) {
+    if (*buffer) {
+        (*buffer)->Release();
+        *buffer = nullptr;
+    }
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = size;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
+    desc.BindFlags = bind;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(g_device->CreateBuffer(&desc, nullptr, buffer))) {
+        *buffer_size = 0;
+        return false;
+    }
+    *buffer_size = size;
+    return true;
+}
+
+// Writes |size| bytes into a ring buffer; returns the byte offset or ~0u.
+UINT RingWrite(UINT bind, ID3D11Buffer** buffer, UINT* buffer_size, UINT* pos, const void* data,
+               UINT size) {
+    if (size > *buffer_size) {
+        UINT grow = *buffer_size;
+        while (grow < size) {
+            grow *= 2;
+        }
+        if (!MakeRing(bind, grow, buffer, buffer_size)) {
+            return ~0u;
+        }
+        *pos = *buffer_size;  // forces a discard below
+    }
+    D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
+    if (*pos + size > *buffer_size) {
+        mode = D3D11_MAP_WRITE_DISCARD;
+        *pos = 0;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(g_ctx->Map(*buffer, 0, mode, 0, &mapped))) {
+        return ~0u;
+    }
+    memcpy(static_cast<BYTE*>(mapped.pData) + *pos, data, size);
+    g_ctx->Unmap(*buffer, 0);
+    const UINT offset = *pos;
+    *pos += (size + 15) & ~15u;
+    return offset;
+}
+
+// ---------------------------------------------------------------------------
+// State objects, cached by their Direct3D 7 key.
+// ---------------------------------------------------------------------------
+
+template <typename T>
+struct Cache {
+    struct Entry {
+        unsigned long long key;
+        T* object;
+    };
+    std::vector<Entry> entries;
+    T* Find(unsigned long long key) {
+        for (const Entry& e : entries) {
+            if (e.key == key) {
+                return e.object;
+            }
+        }
+        return nullptr;
+    }
+};
+Cache<ID3D11BlendState> g_blends;
+Cache<ID3D11DepthStencilState> g_depths;
+Cache<ID3D11RasterizerState> g_rasters;
+Cache<ID3D11SamplerState> g_samplers;
+
+D3D11_BLEND MapBlend(DWORD b) {
+    // D3DBLEND_ZERO..SRCALPHASAT (1..11) have the same values in Direct3D 11.
+    if (b >= 1 && b <= 11) {
+        return static_cast<D3D11_BLEND>(b);
+    }
+    return D3D11_BLEND_ONE;
+}
+
+D3D11_BLEND AlphaFactor(D3D11_BLEND b) {
+    switch (b) {
+        case D3D11_BLEND_SRC_COLOR: return D3D11_BLEND_SRC_ALPHA;
+        case D3D11_BLEND_INV_SRC_COLOR: return D3D11_BLEND_INV_SRC_ALPHA;
+        case D3D11_BLEND_DEST_COLOR: return D3D11_BLEND_DEST_ALPHA;
+        case D3D11_BLEND_INV_DEST_COLOR: return D3D11_BLEND_INV_DEST_ALPHA;
+        default: return b;
+    }
+}
+
+ID3D11BlendState* BlendFor(const DrawState& s) {
+    const bool enable = s.rs[D3DRENDERSTATE_ALPHABLENDENABLE] != 0;
+    DWORD src = s.rs[D3DRENDERSTATE_SRCBLEND];
+    DWORD dst = s.rs[D3DRENDERSTATE_DESTBLEND];
+    if (src == D3DBLEND_BOTHSRCALPHA) {
+        src = D3DBLEND_SRCALPHA;
+        dst = D3DBLEND_INVSRCALPHA;
+    } else if (src == D3DBLEND_BOTHINVSRCALPHA) {
+        src = D3DBLEND_INVSRCALPHA;
+        dst = D3DBLEND_SRCALPHA;
+    }
+    if (!enable) {
+        return g_blend_copy_rgb;
+    }
+    const unsigned long long key = (static_cast<unsigned long long>(src) << 8) | dst;
+    if (ID3D11BlendState* found = g_blends.Find(key)) {
+        return found;
+    }
+    D3D11_BLEND_DESC desc{};
+    D3D11_RENDER_TARGET_BLEND_DESC& rt = desc.RenderTarget[0];
+    rt.BlendEnable = TRUE;
+    rt.SrcBlend = MapBlend(src);
+    rt.DestBlend = MapBlend(dst);
+    rt.BlendOp = D3D11_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = AlphaFactor(rt.SrcBlend);
+    rt.DestBlendAlpha = AlphaFactor(rt.DestBlend);
+    rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN |
+                               D3D11_COLOR_WRITE_ENABLE_BLUE;
+    ID3D11BlendState* state = nullptr;
+    if (FAILED(g_device->CreateBlendState(&desc, &state))) {
+        return g_blend_copy_rgb;
+    }
+    g_blends.entries.push_back({key, state});
+    return state;
+}
+
+ID3D11DepthStencilState* DepthFor(const DrawState& s) {
+    const bool enable = s.rs[D3DRENDERSTATE_ZENABLE] != 0 && s.depth;
+    if (!enable) {
+        return g_depth_off;
+    }
+    const DWORD write = s.rs[D3DRENDERSTATE_ZWRITEENABLE] ? 1 : 0;
+    DWORD func = s.rs[D3DRENDERSTATE_ZFUNC];
+    if (func < 1 || func > 8) {
+        func = D3DCMP_LESSEQUAL;
+    }
+    const unsigned long long key = (write << 8) | func;
+    if (ID3D11DepthStencilState* found = g_depths.Find(key)) {
+        return found;
+    }
+    D3D11_DEPTH_STENCIL_DESC desc{};
+    desc.DepthEnable = TRUE;
+    desc.DepthWriteMask = write ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+    desc.DepthFunc = static_cast<D3D11_COMPARISON_FUNC>(func);  // same values
+    ID3D11DepthStencilState* state = nullptr;
+    if (FAILED(g_device->CreateDepthStencilState(&desc, &state))) {
+        return g_depth_off;
+    }
+    g_depths.entries.push_back({key, state});
+    return state;
+}
+
+ID3D11RasterizerState* RasterFor(const DrawState& s) {
+    const DWORD cull = s.rs[D3DRENDERSTATE_CULLMODE];
+    const DWORD fill = s.rs[D3DRENDERSTATE_FILLMODE];
+    const unsigned long long key = (static_cast<unsigned long long>(cull) << 8) | fill;
+    if (ID3D11RasterizerState* found = g_rasters.Find(key)) {
+        return found;
+    }
+    D3D11_RASTERIZER_DESC desc{};
+    desc.FillMode = fill == D3DFILL_WIREFRAME ? D3D11_FILL_WIREFRAME : D3D11_FILL_SOLID;
+    // Screen space keeps D3D7's orientation; D3D7 CW culls clockwise faces.
+    desc.CullMode = cull == D3DCULL_CW    ? D3D11_CULL_FRONT
+                    : cull == D3DCULL_CCW ? D3D11_CULL_BACK
+                                          : D3D11_CULL_NONE;
+    desc.FrontCounterClockwise = FALSE;
+    // Pre-transformed vertices are not clipped in depth by Direct3D 7
+    // hardware; clamp instead of clip.
+    desc.DepthClipEnable = FALSE;
+    desc.ScissorEnable = TRUE;
+    ID3D11RasterizerState* state = nullptr;
+    if (FAILED(g_device->CreateRasterizerState(&desc, &state))) {
+        return nullptr;
+    }
+    g_rasters.entries.push_back({key, state});
+    return state;
+}
+
+float AsFloat(DWORD v) {
+    float f;
+    memcpy(&f, &v, sizeof(f));
+    return f;
+}
+
+void ColorToFloat4(DWORD argb, float* out) {
+    out[0] = ((argb >> 16) & 0xFF) / 255.0f;
+    out[1] = ((argb >> 8) & 0xFF) / 255.0f;
+    out[2] = (argb & 0xFF) / 255.0f;
+    out[3] = ((argb >> 24) & 0xFF) / 255.0f;
+}
+
+ID3D11SamplerState* SamplerFor(const DWORD* t) {
+    DWORD mag = t[D3DTSS_MAGFILTER];
+    DWORD min = t[D3DTSS_MINFILTER];
+    DWORD mip = t[D3DTSS_MIPFILTER];
+    DWORD u = t[D3DTSS_ADDRESSU];
+    DWORD v = t[D3DTSS_ADDRESSV];
+    const DWORD max_level = t[D3DTSS_MAXMIPLEVEL] & 0xFF;
+    // Border colour in the high half; filters, address modes, max level and
+    // the LOD bias (the top 14 bits of its float) in the low half.
+    const DWORD packed = (mag & 7) | ((min & 7) << 3) | ((mip & 3) << 6) | ((u & 7) << 8) |
+                        ((v & 7) << 11) | ((max_level & 0xF) << 14) |
+                        ((t[D3DTSS_MIPMAPLODBIAS] >> 18) << 18);
+    const unsigned long long key =
+        (static_cast<unsigned long long>(t[D3DTSS_BORDERCOLOR]) << 32) | packed;
+    if (ID3D11SamplerState* found = g_samplers.Find(key)) {
+        return found;
+    }
+    D3D11_SAMPLER_DESC desc{};
+    const bool mag_linear = mag != D3DTFG_POINT;
+    const bool min_linear = min != D3DTFN_POINT;
+    const bool mip_linear = mip == D3DTFP_LINEAR;
+    desc.Filter = static_cast<D3D11_FILTER>((min_linear ? 0x10 : 0) | (mag_linear ? 0x4 : 0) |
+                                            (mip_linear ? 0x1 : 0));
+    auto address = [](DWORD a) {
+        return (a >= 1 && a <= 4) ? static_cast<D3D11_TEXTURE_ADDRESS_MODE>(a)
+                                  : D3D11_TEXTURE_ADDRESS_WRAP;
+    };
+    desc.AddressU = address(u);
+    desc.AddressV = address(v);
+    desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    desc.MipLODBias = AsFloat(t[D3DTSS_MIPMAPLODBIAS]);
+    desc.MaxAnisotropy = 1;
+    desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    ColorToFloat4(t[D3DTSS_BORDERCOLOR], desc.BorderColor);
+    desc.MinLOD = static_cast<float>(max_level);
+    desc.MaxLOD = (mip == D3DTFP_NONE || mip == 0) ? desc.MinLOD : D3D11_FLOAT32_MAX;
+    ID3D11SamplerState* state = nullptr;
+    if (FAILED(g_device->CreateSamplerState(&desc, &state))) {
+        return g_smp_point;
+    }
+    g_samplers.entries.push_back({key, state});
+    return state;
+}
+
+bool CreateFixedStates() {
+    D3D11_BLEND_DESC blend{};
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED |
+                                                  D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                                  D3D11_COLOR_WRITE_ENABLE_BLUE;
+    if (FAILED(g_device->CreateBlendState(&blend, &g_blend_copy_rgb))) {
+        return false;
+    }
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(g_device->CreateBlendState(&blend, &g_blend_copy_all))) {
+        return false;
+    }
+    blend.RenderTarget[0].RenderTargetWriteMask = 0;
+    if (FAILED(g_device->CreateBlendState(&blend, &g_blend_none))) {
+        return false;
+    }
+    D3D11_DEPTH_STENCIL_DESC depth{};
+    if (FAILED(g_device->CreateDepthStencilState(&depth, &g_depth_off))) {
+        return false;
+    }
+    depth.DepthEnable = TRUE;
+    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    depth.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    if (FAILED(g_device->CreateDepthStencilState(&depth, &g_depth_always))) {
+        return false;
+    }
+    D3D11_RASTERIZER_DESC raster{};
+    raster.FillMode = D3D11_FILL_SOLID;
+    raster.CullMode = D3D11_CULL_NONE;
+    raster.DepthClipEnable = FALSE;
+    raster.ScissorEnable = FALSE;
+    if (FAILED(g_device->CreateRasterizerState(&raster, &g_raster_quad))) {
+        return false;
+    }
+    D3D11_SAMPLER_DESC smp{};
+    smp.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    smp.MaxLOD = 0;
+    smp.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    if (FAILED(g_device->CreateSamplerState(&smp, &g_smp_point))) {
+        return false;
+    }
+    smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    if (FAILED(g_device->CreateSamplerState(&smp, &g_smp_linear))) {
+        return false;
+    }
+    if (!CreateGpuTexture(GpuKind::Texture, 1, 1, 1, &g_white)) {
+        return false;
+    }
+    const DWORD white = 0xFFFFFFFF;
+    UploadBgra(&g_white, 0, nullptr, &white, 4);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Swap chain (the primary surface's window)
+// ---------------------------------------------------------------------------
+
+struct Swap {
+    HWND hwnd = nullptr;
+    IDXGISwapChain1* chain = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    UINT width = 0;
+    UINT height = 0;
+} g_swap;
+
+void ReleaseSwap() {
+    if (g_swap.rtv) {
+        g_swap.rtv->Release();
+    }
+    if (g_swap.chain) {
+        g_swap.chain->Release();
+    }
+    g_swap = Swap{};
+}
+
+bool EnsureSwap(HWND hwnd, UINT width, UINT height) {
+    if (g_swap.chain && g_swap.hwnd == hwnd && g_swap.width == width && g_swap.height == height) {
+        return true;
+    }
+    g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    Invalidate();
+    if (g_swap.chain && g_swap.hwnd == hwnd) {
+        if (g_swap.rtv) {
+            g_swap.rtv->Release();
+            g_swap.rtv = nullptr;
+        }
+        HRESULT hr = g_swap.chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+        if (FAILED(hr)) {
+            Log("d3d11: ResizeBuffers %ux%u failed (%08lX)\n", width, height, hr);
+            ReleaseSwap();
+        }
+    } else {
+        ReleaseSwap();
+    }
+    if (!g_swap.chain) {
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        HRESULT hr = g_factory->CreateSwapChainForHwnd(g_device, hwnd, &desc, nullptr, nullptr,
+                                                       &g_swap.chain);
+        if (FAILED(hr)) {
+            Log("d3d11: CreateSwapChainForHwnd failed (%08lX)\n", hr);
+            g_swap.chain = nullptr;
+            return false;
+        }
+        // The game and the hook handle Alt+Enter and window changes.
+        g_factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+        Log("d3d11: swap chain %ux%u on window %p\n", width, height, hwnd);
+    }
+    g_swap.hwnd = hwnd;
+    g_swap.width = width;
+    g_swap.height = height;
+    ID3D11Texture2D* back = nullptr;
+    if (FAILED(g_swap.chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                       reinterpret_cast<void**>(&back)))) {
+        return false;
+    }
+    HRESULT hr = g_device->CreateRenderTargetView(back, nullptr, &g_swap.rtv);
+    back->Release();
+    return SUCCEEDED(hr);
+}
+
+// ---------------------------------------------------------------------------
+// Quads (Blt onto a render target, colour fill, depth clear, present)
+// ---------------------------------------------------------------------------
+
+struct QuadConstants {
+    float pos[4];
+    float uv[4];
+    float color[4];
+    float depth[4];
+};
+
+void SetViewport(UINT width, UINT height) {
+    D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f,
+                      1.0f};
+    g_ctx->RSSetViewports(1, &vp);
+}
+
+// Draws a quad covering |rect| (pixels of a width x height target).
+void DrawQuad(const RECT& rect, UINT width, UINT height, const float* uv, const float* color,
+              float depth) {
+    QuadConstants q{};
+    q.pos[0] = rect.left * 2.0f / width - 1.0f;
+    q.pos[1] = 1.0f - rect.top * 2.0f / height;
+    q.pos[2] = rect.right * 2.0f / width - 1.0f;
+    q.pos[3] = 1.0f - rect.bottom * 2.0f / height;
+    if (uv) {
+        memcpy(q.uv, uv, sizeof(q.uv));
+    }
+    if (color) {
+        memcpy(q.color, color, sizeof(q.color));
+    }
+    q.depth[0] = depth;
+    g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g_ctx->VSSetShader(g_vs_quad, nullptr, 0);
+    g_ctx->VSSetConstantBuffers(1, 1, &g_cb_quad);
+    g_ctx->PSSetConstantBuffers(1, 1, &g_cb_quad);
+    g_ctx->RSSetState(g_raster_quad);
+    g_ctx->Draw(4, 0);
+}
+
+void UnbindTextures() {
+    ID3D11ShaderResourceView* none[2] = {};
+    g_ctx->PSSetShaderResources(0, 2, none);
+}
+
+bool ClipRect(RECT* r, UINT width, UINT height) {
+    RECT all = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    return IntersectRect(r, r, &all) != FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// Frame capture (development, [debug] automation=1): the client area as
+// shown, like the Direct3D 7 path's capture.
+// ---------------------------------------------------------------------------
+
+// Writes |rect| of |texture| (nullptr = the swap chain's back buffer) as a
+// 24-bit BMP.
+void WriteShot(const wchar_t* path, ID3D11Texture2D* texture, RECT rect) {
+    ID3D11Texture2D* back = texture;
+    if (back) {
+        back->AddRef();
+    } else if (FAILED(g_swap.chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                              reinterpret_cast<void**>(&back)))) {
+        return;
+    }
+    D3D11_TEXTURE2D_DESC desc;
+    back->GetDesc(&desc);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    if (IsRectEmpty(&rect)) {
+        rect = {0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)};
+    }
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ID3D11Texture2D* staging = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &staging))) {
+        back->Release();
+        return;
+    }
+    g_ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, back, 0, nullptr);
+    back->Release();
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (SUCCEEDED(g_ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+        const int width = rect.right - rect.left;
+        const int height = rect.bottom - rect.top;
+        const DWORD stride = (width * 3 + 3) & ~3u;
+        std::vector<BYTE> image(static_cast<size_t>(stride) * height);
+        for (int y = 0; y < height; ++y) {
+            const BYTE* src = static_cast<const BYTE*>(mapped.pData) +
+                              mapped.RowPitch * (rect.top + y) + rect.left * 4;
+            BYTE* dst = image.data() + static_cast<size_t>(stride) * (height - 1 - y);
+            for (int x = 0; x < width; ++x) {
+                dst[x * 3 + 0] = src[x * 4 + 0];
+                dst[x * 3 + 1] = src[x * 4 + 1];
+                dst[x * 3 + 2] = src[x * 4 + 2];
+            }
+        }
+        g_ctx->Unmap(staging, 0);
+        BITMAPINFOHEADER info{};
+        info.biSize = sizeof(info);
+        info.biWidth = width;
+        info.biHeight = height;
+        info.biPlanes = 1;
+        info.biBitCount = 24;
+        info.biCompression = BI_RGB;
+        BITMAPFILEHEADER header{};
+        header.bfType = 0x4D42;
+        header.bfOffBits = sizeof(header) + sizeof(info);
+        header.bfSize = header.bfOffBits + static_cast<DWORD>(image.size());
+        HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(file, &header, sizeof(header), &written, nullptr);
+            WriteFile(file, &info, sizeof(info), &written, nullptr);
+            WriteFile(file, image.data(), static_cast<DWORD>(image.size()), &written, nullptr);
+            CloseHandle(file);
+            Log("shot: %ls (%dx%d, d3d11)\n", path, width, height);
+        }
+    }
+    staging->Release();
+}
+
+// ---------------------------------------------------------------------------
+// Vertices
+// ---------------------------------------------------------------------------
+
+#pragma pack(push, 1)
+struct Vertex {  // FVF 0x1C4
+    float x, y, z, rhw;
+    DWORD diffuse;
+    DWORD specular;
+    float u, v;
+};
+#pragma pack(pop)
+static_assert(sizeof(Vertex) == 32, "vertex layout");
+
+constexpr DWORD kGameFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1;
+
+// Stride of a flexible vertex format, or 0 when it is not pre-transformed.
+UINT FvfLayout(DWORD fvf, UINT* diffuse, UINT* specular, UINT* tex) {
+    if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW) {
+        return 0;
+    }
+    UINT offset = 16;
+    if (fvf & D3DFVF_RESERVED1) {
+        offset += 4;
+    }
+    *diffuse = *specular = *tex = ~0u;
+    if (fvf & D3DFVF_DIFFUSE) {
+        *diffuse = offset;
+        offset += 4;
+    }
+    if (fvf & D3DFVF_SPECULAR) {
+        *specular = offset;
+        offset += 4;
+    }
+    const UINT count = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+    for (UINT i = 0; i < count; ++i) {
+        const UINT format = (fvf >> (16 + i * 2)) & 3;  // 0 = 2 floats, 1 = 3, 2 = 4, 3 = 1
+        const UINT floats = format == 0 ? 2 : format == 1 ? 3 : format == 2 ? 4 : 1;
+        if (i == 0) {
+            *tex = offset;
+        }
+        offset += floats * 4;
+    }
+    return offset;
+}
+
+std::vector<Vertex> g_convert;
+std::vector<WORD> g_fan;
+
+const void* GameVertices(DWORD fvf, const void* vertices, DWORD count) {
+    if (fvf == kGameFvf) {
+        return vertices;
+    }
+    UINT diffuse, specular, tex;
+    const UINT stride = FvfLayout(fvf, &diffuse, &specular, &tex);
+    if (!stride) {
+        return nullptr;
+    }
+    g_convert.resize(count);
+    const BYTE* src = static_cast<const BYTE*>(vertices);
+    for (DWORD i = 0; i < count; ++i, src += stride) {
+        Vertex& v = g_convert[i];
+        memcpy(&v.x, src, 16);
+        v.diffuse = diffuse != ~0u ? *reinterpret_cast<const DWORD*>(src + diffuse) : 0xFFFFFFFF;
+        v.specular = specular != ~0u ? *reinterpret_cast<const DWORD*>(src + specular) : 0;
+        if (tex != ~0u) {
+            memcpy(&v.u, src + tex, 8);
+        } else {
+            v.u = v.v = 0.0f;
+        }
+    }
+    return g_convert.data();
+}
+
+void LogOnce(const char* what, DWORD value) {
+    static unsigned long long seen[64];
+    static int count = 0;
+    const unsigned long long key =
+        (static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(what)) << 32) | value;
+    for (int i = 0; i < count; ++i) {
+        if (seen[i] == key) {
+            return;
+        }
+    }
+    if (count < 64) {
+        seen[count++] = key;
+    }
+    Log("d3d11: %s %lu (0x%lX)\n", what, value, value);
+}
+
+// Binds the device's pipeline for a draw. Returns false when it cannot draw.
+bool ApplyState(DrawState* s) {
+    GpuTexture* rt = s->target;
+    if (!rt || !rt->rtv) {
+        return false;
+    }
+    ID3D11DepthStencilView* dsv = s->depth ? s->depth->dsv : nullptr;
+    if (g_bound.rtv != rt->rtv || g_bound.dsv != dsv) {
+        g_ctx->OMSetRenderTargets(1, &rt->rtv, dsv);
+        g_bound.rtv = rt->rtv;
+        g_bound.dsv = dsv;
+    }
+    if (g_bound.vp_w != rt->width || g_bound.vp_h != rt->height) {
+        SetViewport(rt->width, rt->height);
+        g_bound.vp_w = rt->width;
+        g_bound.vp_h = rt->height;
+    }
+    if (!g_bound.main_pipeline) {
+        g_ctx->IASetInputLayout(g_layout);
+        g_ctx->VSSetShader(g_vs_main, nullptr, 0);
+        g_ctx->VSSetConstantBuffers(0, 1, &g_cb_frame);
+        g_ctx->PSSetConstantBuffers(0, 1, &g_cb_stages);
+        UINT stride = sizeof(Vertex);
+        UINT offset = 0;
+        g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &offset);
+        g_ctx->IASetIndexBuffer(g_ib, DXGI_FORMAT_R16_UINT, 0);
+        g_bound.main_pipeline = true;
+        g_bound.ps = nullptr;
+        g_bound.topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        g_bound.blend = nullptr;
+        g_bound.depth = nullptr;
+        g_bound.raster = nullptr;
+    }
+    const float frame[4] = {static_cast<float>(rt->width), static_cast<float>(rt->height), 0, 0};
+    if (memcmp(frame, g_bound.frame, sizeof(frame)) != 0) {
+        g_ctx->UpdateSubresource(g_cb_frame, 0, nullptr, frame, 0, 0);
+        memcpy(g_bound.frame, frame, sizeof(frame));
+    }
+    // Viewport: Direct3D 7 clips pre-transformed primitives to it.
+    D3D11_RECT sc;
+    sc.left = static_cast<LONG>(s->viewport.dwX);
+    sc.top = static_cast<LONG>(s->viewport.dwY);
+    sc.right = static_cast<LONG>(s->viewport.dwX + s->viewport.dwWidth);
+    sc.bottom = static_cast<LONG>(s->viewport.dwY + s->viewport.dwHeight);
+    if (s->viewport.dwWidth == 0 || s->viewport.dwHeight == 0) {
+        sc = {0, 0, static_cast<LONG>(rt->width), static_cast<LONG>(rt->height)};
+    }
+    if (memcmp(&sc, &g_bound.scissor, sizeof(sc)) != 0) {
+        g_ctx->RSSetScissorRects(1, &sc);
+        g_bound.scissor = sc;
+    }
+
+    ID3D11PixelShader* ps = s->rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT ? g_ps_flat
+                                                                             : g_ps_gouraud;
+    if (ps != g_bound.ps) {
+        g_ctx->PSSetShader(ps, nullptr, 0);
+        g_bound.ps = ps;
+    }
+    ID3D11BlendState* blend = BlendFor(*s);
+    if (blend != g_bound.blend) {
+        g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+        g_bound.blend = blend;
+    }
+    ID3D11DepthStencilState* depth = DepthFor(*s);
+    if (depth != g_bound.depth) {
+        g_ctx->OMSetDepthStencilState(depth, 0);
+        g_bound.depth = depth;
+    }
+    ID3D11RasterizerState* raster = RasterFor(*s);
+    if (raster != g_bound.raster) {
+        g_ctx->RSSetState(raster);
+        g_bound.raster = raster;
+    }
+
+    struct {
+        int s0c[4], s0a[4], s1c[4], s1a[4];
+        float tfactor[4];
+        float fog[4];
+        int misc[4];
+    } c{};
+    static_assert(sizeof(c) == 112, "stage constants");
+    const DWORD* t0 = s->tss[0];
+    const DWORD* t1 = s->tss[1];
+    c.s0c[0] = static_cast<int>(t0[D3DTSS_COLOROP]);
+    c.s0c[1] = static_cast<int>(t0[D3DTSS_COLORARG1]);
+    c.s0c[2] = static_cast<int>(t0[D3DTSS_COLORARG2]);
+    c.s0c[3] = static_cast<int>(t0[D3DTSS_ALPHAOP]);
+    c.s0a[0] = static_cast<int>(t0[D3DTSS_ALPHAARG1]);
+    c.s0a[1] = static_cast<int>(t0[D3DTSS_ALPHAARG2]);
+    c.s1c[0] = static_cast<int>(t1[D3DTSS_COLOROP]);
+    c.s1c[1] = static_cast<int>(t1[D3DTSS_COLORARG1]);
+    c.s1c[2] = static_cast<int>(t1[D3DTSS_COLORARG2]);
+    c.s1c[3] = static_cast<int>(t1[D3DTSS_ALPHAOP]);
+    c.s1a[0] = static_cast<int>(t1[D3DTSS_ALPHAARG1]);
+    c.s1a[1] = static_cast<int>(t1[D3DTSS_ALPHAARG2]);
+    ColorToFloat4(s->rs[D3DRENDERSTATE_TEXTUREFACTOR], c.tfactor);
+    ColorToFloat4(s->rs[D3DRENDERSTATE_FOGCOLOR], c.fog);
+    if (s->rs[D3DRENDERSTATE_ALPHATESTENABLE]) {
+        DWORD func = s->rs[D3DRENDERSTATE_ALPHAFUNC];
+        c.misc[0] = (func >= 1 && func <= 8) ? static_cast<int>(func) : 8;
+        if (c.misc[0] == 8) {
+            c.misc[0] = 0;  // ALWAYS
+        }
+        c.misc[1] = static_cast<int>(s->rs[D3DRENDERSTATE_ALPHAREF] & 0xFF);
+    }
+    c.misc[2] = s->rs[D3DRENDERSTATE_FOGENABLE] ? 1 : 0;
+    c.misc[3] = s->rs[D3DRENDERSTATE_SPECULARENABLE] ? 1 : 0;
+    if (s->rs[D3DRENDERSTATE_FOGENABLE] && s->rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE) {
+        LogOnce("table fog mode (not emulated)", s->rs[D3DRENDERSTATE_FOGTABLEMODE]);
+    }
+    if (memcmp(&c, g_bound.stages, sizeof(c)) != 0) {
+        g_ctx->UpdateSubresource(g_cb_stages, 0, nullptr, &c, 0, 0);
+        memcpy(g_bound.stages, &c, sizeof(c));
+    }
+
+    for (int stage = 0; stage < 2; ++stage) {
+        GpuTexture* tex = s->texture[stage];
+        ID3D11ShaderResourceView* srv = (tex && tex->srv) ? tex->srv : g_white.srv;
+        if (tex && tex == s->target) {
+            srv = g_white.srv;  // cannot sample the target being drawn
+        }
+        if (srv != g_bound.srv[stage]) {
+            g_ctx->PSSetShaderResources(stage, 1, &srv);
+            g_bound.srv[stage] = srv;
+        }
+        ID3D11SamplerState* smp = SamplerFor(s->tss[stage]);
+        if (smp != g_bound.smp[stage]) {
+            g_ctx->PSSetSamplers(stage, 1, &smp);
+            g_bound.smp[stage] = smp;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Public
+// ---------------------------------------------------------------------------
+
+bool RenderInit() {
+    if (g_init_tried) {
+        return g_ready;
+    }
+    g_init_tried = true;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    D3D_FEATURE_LEVEL got{};
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 4,
+                                   D3D11_SDK_VERSION, &g_device, &got, &g_ctx);
+    if (hr == E_INVALIDARG) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels + 1, 3,
+                               D3D11_SDK_VERSION, &g_device, &got, &g_ctx);
+    }
+    if (FAILED(hr)) {
+        Log("d3d11: D3D11CreateDevice failed (%08lX)\n", hr);
+        return false;
+    }
+    IDXGIDevice* dxgi = nullptr;
+    IDXGIAdapter* adapter = nullptr;
+    if (SUCCEEDED(g_device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi)))) {
+        if (SUCCEEDED(dxgi->GetAdapter(&adapter))) {
+            DXGI_ADAPTER_DESC desc{};
+            adapter->GetDesc(&desc);
+            Log("d3d11: device on %ls, feature level %x\n", desc.Description, got);
+            adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&g_factory));
+            adapter->Release();
+        }
+        dxgi->Release();
+    }
+    if (!g_factory) {
+        Log("d3d11: no DXGI 1.2 factory\n");
+        return false;
+    }
+    if (!CreateShaders()) {
+        return false;
+    }
+    g_cb_frame = MakeConstantBuffer(16);
+    g_cb_stages = MakeConstantBuffer(112);
+    g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
+    if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
+        !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||
+        !MakeRing(D3D11_BIND_INDEX_BUFFER, 1 << 20, &g_ib, &g_ib_size) || !CreateFixedStates()) {
+        Log("d3d11: resource setup failed\n");
+        return false;
+    }
+    Invalidate();
+    g_ready = true;
+    return true;
+}
+
+void InitDrawState(DrawState* s, bool has_depth) {
+    memset(s, 0, sizeof(*s));
+    DWORD* rs = s->rs;
+    rs[D3DRENDERSTATE_ZENABLE] = has_depth ? D3DZB_TRUE : D3DZB_FALSE;
+    rs[D3DRENDERSTATE_FILLMODE] = D3DFILL_SOLID;
+    rs[D3DRENDERSTATE_SHADEMODE] = D3DSHADE_GOURAUD;
+    rs[D3DRENDERSTATE_ZWRITEENABLE] = TRUE;
+    rs[D3DRENDERSTATE_LASTPIXEL] = TRUE;
+    rs[D3DRENDERSTATE_SRCBLEND] = D3DBLEND_ONE;
+    rs[D3DRENDERSTATE_DESTBLEND] = D3DBLEND_ZERO;
+    rs[D3DRENDERSTATE_CULLMODE] = D3DCULL_CCW;
+    rs[D3DRENDERSTATE_ZFUNC] = D3DCMP_LESSEQUAL;
+    rs[D3DRENDERSTATE_ALPHAFUNC] = D3DCMP_ALWAYS;
+    rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE] = TRUE;
+    rs[D3DRENDERSTATE_TEXTUREFACTOR] = 0xFFFFFFFF;
+    rs[D3DRENDERSTATE_CLIPPING] = TRUE;
+    rs[D3DRENDERSTATE_LIGHTING] = TRUE;
+    rs[D3DRENDERSTATE_COLORVERTEX] = TRUE;
+    for (int stage = 0; stage < 8; ++stage) {
+        DWORD* t = s->tss[stage];
+        t[D3DTSS_COLOROP] = stage == 0 ? D3DTOP_MODULATE : D3DTOP_DISABLE;
+        t[D3DTSS_COLORARG1] = D3DTA_TEXTURE;
+        t[D3DTSS_COLORARG2] = D3DTA_CURRENT;
+        t[D3DTSS_ALPHAOP] = stage == 0 ? D3DTOP_SELECTARG1 : D3DTOP_DISABLE;
+        t[D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+        t[D3DTSS_ALPHAARG2] = D3DTA_CURRENT;
+        t[D3DTSS_TEXCOORDINDEX] = stage;
+        t[D3DTSS_ADDRESS] = D3DTADDRESS_WRAP;
+        t[D3DTSS_ADDRESSU] = D3DTADDRESS_WRAP;
+        t[D3DTSS_ADDRESSV] = D3DTADDRESS_WRAP;
+        t[D3DTSS_MAGFILTER] = D3DTFG_POINT;
+        t[D3DTSS_MINFILTER] = D3DTFN_POINT;
+        t[D3DTSS_MIPFILTER] = D3DTFP_NONE;
+        t[D3DTSS_MAXANISOTROPY] = 1;
+    }
+}
+
+bool CreateGpuTexture(GpuKind kind, UINT width, UINT height, UINT levels, GpuTexture* out) {
+    *out = GpuTexture{};
+    if (!g_device || width == 0 || height == 0) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = levels ? levels : 1;
+    desc.ArraySize = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    switch (kind) {
+        case GpuKind::Depth:
+            desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+            desc.MipLevels = 1;
+            break;
+        case GpuKind::RenderTarget:
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            desc.MipLevels = 1;
+            break;
+        default:
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            break;
+    }
+    HRESULT hr = g_device->CreateTexture2D(&desc, nullptr, &out->tex);
+    if (FAILED(hr)) {
+        Log("d3d11: CreateTexture2D %ux%u (%u levels, kind %d) failed (%08lX)\n", width, height,
+            desc.MipLevels, static_cast<int>(kind), hr);
+        return false;
+    }
+    if (kind == GpuKind::Depth) {
+        hr = g_device->CreateDepthStencilView(out->tex, nullptr, &out->dsv);
+    } else {
+        hr = g_device->CreateShaderResourceView(out->tex, nullptr, &out->srv);
+        if (SUCCEEDED(hr) && kind == GpuKind::RenderTarget) {
+            hr = g_device->CreateRenderTargetView(out->tex, nullptr, &out->rtv);
+        }
+    }
+    out->width = width;
+    out->height = height;
+    out->levels = desc.MipLevels;
+    out->kind = kind;
+    if (FAILED(hr)) {
+        ReleaseGpuTexture(out);
+        return false;
+    }
+    if (kind == GpuKind::RenderTarget) {
+        const float black[4] = {0, 0, 0, 1};
+        g_ctx->ClearRenderTargetView(out->rtv, black);
+    } else if (kind == GpuKind::Depth) {
+        g_ctx->ClearDepthStencilView(out->dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
+    return true;
+}
+
+void ReleaseGpuTexture(GpuTexture* t) {
+    if (g_ctx && (t->rtv || t->dsv || t->srv)) {
+        // Do not leave a released view bound.
+        if ((t->rtv && g_bound.rtv == t->rtv) || (t->dsv && g_bound.dsv == t->dsv)) {
+            g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            g_bound.rtv = nullptr;
+            g_bound.dsv = nullptr;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (t->srv && g_bound.srv[i] == t->srv) {
+                ID3D11ShaderResourceView* none = nullptr;
+                g_ctx->PSSetShaderResources(i, 1, &none);
+                g_bound.srv[i] = nullptr;
+            }
+        }
+    }
+    if (t->srv) t->srv->Release();
+    if (t->rtv) t->rtv->Release();
+    if (t->dsv) t->dsv->Release();
+    if (t->tex) t->tex->Release();
+    *t = GpuTexture{};
+}
+
+void UploadBgra(GpuTexture* t, UINT level, const RECT* rect, const void* pixels, UINT pitch) {
+    if (!t->tex || level >= t->levels) {
+        return;
+    }
+    const UINT lw = (t->width >> level) ? (t->width >> level) : 1;
+    const UINT lh = (t->height >> level) ? (t->height >> level) : 1;
+    D3D11_BOX box{0, 0, 0, lw, lh, 1};
+    if (rect) {
+        RECT r = *rect;
+        if (!ClipRect(&r, lw, lh)) {
+            return;
+        }
+        box.left = r.left;
+        box.top = r.top;
+        box.right = r.right;
+        box.bottom = r.bottom;
+    }
+    g_ctx->UpdateSubresource(t->tex, level, &box, pixels, pitch, 0);
+}
+
+bool ReadBgra(GpuTexture* t, void* pixels, UINT pitch) {
+    if (!t->tex || t->kind == GpuKind::Depth) {
+        return false;
+    }
+    // One staging texture, kept while reads keep the same size (the menu
+    // present and the HD movie snapshots read the 800x600 frame often).
+    static ID3D11Texture2D* staging = nullptr;
+    static UINT staging_w = 0, staging_h = 0;
+    if (!staging || staging_w != t->width || staging_h != t->height) {
+        if (staging) {
+            staging->Release();
+            staging = nullptr;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = t->width;
+        desc.Height = t->height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &staging))) {
+            staging = nullptr;
+            return false;
+        }
+        staging_w = t->width;
+        staging_h = t->height;
+    }
+    g_ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, t->tex, 0, nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    bool ok = SUCCEEDED(g_ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped));
+    if (ok) {
+        for (UINT y = 0; y < t->height; ++y) {
+            memcpy(static_cast<BYTE*>(pixels) + static_cast<size_t>(pitch) * y,
+                   static_cast<const BYTE*>(mapped.pData) + static_cast<size_t>(mapped.RowPitch) * y,
+                   t->width * 4);
+        }
+        g_ctx->Unmap(staging, 0);
+    }
+    return ok;
+}
+
+void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT& src_rect,
+             bool linear) {
+    if (!dst->rtv || !src->srv || src == dst) {
+        return;
+    }
+    RECT dr = dst_rect;
+    if (IsRectEmpty(&dr)) {
+        return;
+    }
+    const float uv[4] = {static_cast<float>(src_rect.left) / src->width,
+                         static_cast<float>(src_rect.top) / src->height,
+                         static_cast<float>(src_rect.right) / src->width,
+                         static_cast<float>(src_rect.bottom) / src->height};
+    g_ctx->OMSetRenderTargets(1, &dst->rtv, nullptr);
+    SetViewport(dst->width, dst->height);
+    g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
+    g_ctx->PSSetShaderResources(0, 1, &src->srv);
+    ID3D11SamplerState* smp = linear ? g_smp_linear : g_smp_point;
+    g_ctx->PSSetSamplers(0, 1, &smp);
+    DrawQuad(dr, dst->width, dst->height, uv, nullptr, 0.0f);
+    UnbindTextures();
+    Invalidate();
+}
+
+void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb) {
+    if (!dst->rtv) {
+        return;
+    }
+    RECT r = rect;
+    if (!ClipRect(&r, dst->width, dst->height)) {
+        return;
+    }
+    float color[4];
+    ColorToFloat4(argb, color);
+    color[3] = 1.0f;
+    if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(dst->width) &&
+        r.bottom == static_cast<LONG>(dst->height)) {
+        g_ctx->ClearRenderTargetView(dst->rtv, color);
+        return;
+    }
+    g_ctx->OMSetRenderTargets(1, &dst->rtv, nullptr);
+    SetViewport(dst->width, dst->height);
+    g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_fill, nullptr, 0);
+    DrawQuad(r, dst->width, dst->height, nullptr, color, 0.0f);
+    Invalidate();
+}
+
+void ClearDepth(GpuTexture* depth, const RECT* rect, float z) {
+    if (!depth->dsv) {
+        return;
+    }
+    RECT r = rect ? *rect : RECT{0, 0, static_cast<LONG>(depth->width),
+                                 static_cast<LONG>(depth->height)};
+    if (!ClipRect(&r, depth->width, depth->height)) {
+        return;
+    }
+    if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(depth->width) &&
+        r.bottom == static_cast<LONG>(depth->height)) {
+        g_ctx->ClearDepthStencilView(depth->dsv, D3D11_CLEAR_DEPTH, z, 0);
+        return;
+    }
+    g_ctx->OMSetRenderTargets(0, nullptr, depth->dsv);
+    SetViewport(depth->width, depth->height);
+    g_ctx->OMSetBlendState(g_blend_none, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_always, 0);
+    g_ctx->PSSetShader(g_ps_fill, nullptr, 0);
+    DrawQuad(r, depth->width, depth->height, nullptr, nullptr, z);
+    Invalidate();
+}
+
+HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertices,
+             DWORD vertex_count, const WORD* indices, DWORD index_count) {
+    if (!g_ready || !vertices || vertex_count == 0) {
+        return D3D_OK;
+    }
+    const void* data = GameVertices(fvf, vertices, vertex_count);
+    if (!data) {
+        LogOnce("draw with an unsupported vertex format", fvf);
+        return D3D_OK;
+    }
+    D3D11_PRIMITIVE_TOPOLOGY topology;
+    switch (type) {
+        case D3DPT_POINTLIST: topology = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST; break;
+        case D3DPT_LINELIST: topology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST; break;
+        case D3DPT_LINESTRIP: topology = D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
+        case D3DPT_TRIANGLELIST: topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST; break;
+        case D3DPT_TRIANGLESTRIP: topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
+        case D3DPT_TRIANGLEFAN: {
+            // No fans in Direct3D 11: make a triangle list.
+            const DWORD n = indices ? index_count : vertex_count;
+            if (n < 3) {
+                return D3D_OK;
+            }
+            g_fan.resize((n - 2) * 3);
+            for (DWORD i = 0; i + 2 < n; ++i) {
+                g_fan[i * 3 + 0] = indices ? indices[0] : 0;
+                g_fan[i * 3 + 1] = indices ? indices[i + 1] : static_cast<WORD>(i + 1);
+                g_fan[i * 3 + 2] = indices ? indices[i + 2] : static_cast<WORD>(i + 2);
+            }
+            indices = g_fan.data();
+            index_count = static_cast<DWORD>(g_fan.size());
+            topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            break;
+        }
+        default:
+            LogOnce("unsupported primitive type", type);
+            return D3D_OK;
+    }
+    if (!ApplyState(s)) {
+        return D3D_OK;
+    }
+    const UINT voffset = RingWrite(D3D11_BIND_VERTEX_BUFFER, &g_vb, &g_vb_size, &g_vb_pos, data,
+                                   vertex_count * sizeof(Vertex));
+    if (voffset == ~0u) {
+        return D3D_OK;
+    }
+    if (g_bound.topology != topology) {
+        g_ctx->IASetPrimitiveTopology(topology);
+        g_bound.topology = topology;
+    }
+    // The ring may have been re-created at a larger size.
+    static ID3D11Buffer* bound_vb = nullptr;
+    static ID3D11Buffer* bound_ib = nullptr;
+    if (bound_vb != g_vb) {
+        UINT stride = sizeof(Vertex);
+        UINT zero = 0;
+        g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &zero);
+        bound_vb = g_vb;
+    }
+    const UINT base = voffset / sizeof(Vertex);
+    if (indices) {
+        if (index_count == 0) {
+            return D3D_OK;
+        }
+        const UINT ioffset = RingWrite(D3D11_BIND_INDEX_BUFFER, &g_ib, &g_ib_size, &g_ib_pos,
+                                       indices, index_count * sizeof(WORD));
+        if (ioffset == ~0u) {
+            return D3D_OK;
+        }
+        if (bound_ib != g_ib) {
+            g_ctx->IASetIndexBuffer(g_ib, DXGI_FORMAT_R16_UINT, 0);
+            bound_ib = g_ib;
+        }
+        g_ctx->DrawIndexed(index_count, ioffset / sizeof(WORD), static_cast<INT>(base));
+    } else {
+        g_ctx->Draw(vertex_count, base);
+    }
+    return D3D_OK;
+}
+
+HRESULT Clear(DrawState* s, DWORD count, const D3DRECT* rects, DWORD flags, DWORD color,
+              float z, DWORD) {
+    if (!g_ready || !s->target) {
+        return D3D_OK;
+    }
+    RECT vp = {static_cast<LONG>(s->viewport.dwX), static_cast<LONG>(s->viewport.dwY),
+               static_cast<LONG>(s->viewport.dwX + s->viewport.dwWidth),
+               static_cast<LONG>(s->viewport.dwY + s->viewport.dwHeight)};
+    if (s->viewport.dwWidth == 0 || s->viewport.dwHeight == 0) {
+        vp = {0, 0, static_cast<LONG>(s->target->width), static_cast<LONG>(s->target->height)};
+    }
+    const DWORD n = (count && rects) ? count : 1;
+    for (DWORD i = 0; i < n; ++i) {
+        RECT r = vp;
+        if (count && rects) {
+            RECT want = {rects[i].x1, rects[i].y1, rects[i].x2, rects[i].y2};
+            if (!IntersectRect(&r, &want, &vp)) {
+                continue;
+            }
+        }
+        if (flags & D3DCLEAR_TARGET) {
+            FillRect(s->target, r, color);
+        }
+        if ((flags & D3DCLEAR_ZBUFFER) && s->depth) {
+            ClearDepth(s->depth, &r, z);
+        }
+    }
+    return D3D_OK;
+}
+
+namespace {
+
+// The 800x600 shell scaled into the window the way the Direct3D 7 path does
+// it (ddraw_proxy.cpp PresentLanczos): the frame is read back, an HD movie
+// covering the whole picture replaces the scale, the rest is scaled with
+// Lanczos-3 (menu_scaler.cpp), and movies drawn in boxes get their HD
+// copies painted over the scaled picture (hdmovie.cpp, issue #52). The
+// result is uploaded and drawn 1:1 into |view|.
+std::vector<BYTE> g_menu_full;
+std::vector<BYTE> g_menu_src;
+std::vector<BYTE> g_menu_view;
+GpuTexture g_menu_tex;
+
+bool PresentMenu(GpuTexture* src, const RECT& content, const RECT& view) {
+    const int sw = content.right - content.left;
+    const int sh = content.bottom - content.top;
+    const int vw = view.right - view.left;
+    const int vh = view.bottom - view.top;
+    if (sw <= 0 || sh <= 0 || vw <= 0 || vh <= 0 || content.right > static_cast<LONG>(src->width) ||
+        content.bottom > static_cast<LONG>(src->height)) {
+        return false;
+    }
+    g_menu_full.resize(static_cast<size_t>(src->width) * src->height * 4);
+    if (!ReadBgra(src, g_menu_full.data(), src->width * 4)) {
+        return false;
+    }
+    g_menu_src.resize(static_cast<size_t>(sw) * sh * 4);
+    for (int y = 0; y < sh; ++y) {
+        memcpy(&g_menu_src[static_cast<size_t>(y) * sw * 4],
+               &g_menu_full[(static_cast<size_t>(content.top + y) * src->width + content.left) * 4],
+               static_cast<size_t>(sw) * 4);
+    }
+    g_menu_view.resize(static_cast<size_t>(vw) * vh * 4);
+    const bool hd_frame =
+        mw4movie::Present(g_menu_view.data(), vw, vh, content, g_menu_src.data(), sw * 4, true);
+    if (!hd_frame && !mw4scale::ScaleLanczos(g_menu_src.data(), sw * 4, sw, sh,
+                                             g_menu_view.data(), vw * 4, vw, vh)) {
+        return false;
+    }
+    mw4movie::Present(g_menu_view.data(), vw, vh, content, g_menu_src.data(), sw * 4, false);
+    if (g_menu_tex.width != static_cast<UINT>(vw) || g_menu_tex.height != static_cast<UINT>(vh)) {
+        ReleaseGpuTexture(&g_menu_tex);
+        if (!CreateGpuTexture(GpuKind::Upload, vw, vh, 1, &g_menu_tex)) {
+            return false;
+        }
+        Log("d3d11: menu present Lanczos %dx%d -> %dx%d\n", sw, sh, vw, vh);
+    }
+    UploadBgra(&g_menu_tex, 0, nullptr, g_menu_view.data(), vw * 4);
+    const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    g_ctx->OMSetRenderTargets(1, &g_swap.rtv, nullptr);
+    SetViewport(g_swap.width, g_swap.height);
+    g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
+    g_ctx->PSSetShaderResources(0, 1, &g_menu_tex.srv);
+    g_ctx->PSSetSamplers(0, 1, &g_smp_point);
+    DrawQuad(view, g_swap.width, g_swap.height, uv, nullptr, 0.0f);
+    UnbindTextures();
+    Invalidate();
+    return true;
+}
+
+// Solid-colour triangles through the normal draw path (no texture, no
+// blending, no depth), clipped to |clip|.
+void DrawSolid(GpuTexture* dst, const RECT& clip, const Vertex* vertices, UINT count) {
+    static DrawState state;
+    static bool ready = false;
+    if (!ready) {
+        InitDrawState(&state, false);
+        state.tss[0][D3DTSS_COLOROP] = D3DTOP_SELECTARG2;
+        state.tss[0][D3DTSS_COLORARG2] = D3DTA_DIFFUSE;
+        state.tss[0][D3DTSS_ALPHAOP] = D3DTOP_SELECTARG2;
+        state.tss[0][D3DTSS_ALPHAARG2] = D3DTA_DIFFUSE;
+        state.rs[D3DRENDERSTATE_CULLMODE] = D3DCULL_NONE;
+        state.rs[D3DRENDERSTATE_ZENABLE] = FALSE;
+        ready = true;
+    }
+    RECT r = clip;
+    if (!ClipRect(&r, dst->width, dst->height)) {
+        return;
+    }
+    state.target = dst;
+    state.depth = nullptr;
+    state.viewport = {static_cast<DWORD>(r.left), static_cast<DWORD>(r.top),
+                      static_cast<DWORD>(r.right - r.left), static_cast<DWORD>(r.bottom - r.top),
+                      0.0f, 1.0f};
+    Draw(&state, D3DPT_TRIANGLELIST, kGameFvf, vertices, count, nullptr, 0);
+}
+
+void PushQuad(std::vector<Vertex>* out, const float (&x)[4], const float (&y)[4], DWORD argb) {
+    const int order[6] = {0, 1, 2, 2, 1, 3};
+    for (int i : order) {
+        out->push_back({x[i], y[i], 0.0f, 1.0f, argb, 0xFF000000, 0.0f, 0.0f});
+    }
+}
+
+}  // namespace
+
+void FillRects(GpuTexture* dst, const RECT& clip, const RECT* rects, int count, int grow,
+               DWORD rgb) {
+    if (!g_ready || !dst || !dst->rtv || count <= 0) {
+        return;
+    }
+    std::vector<Vertex> v;
+    v.reserve(static_cast<size_t>(count) * 6);
+    for (int i = 0; i < count; ++i) {
+        // Pixels left..right-1 have their centres at integer coordinates in
+        // Direct3D 7 terms, so the quad's edges are half a pixel outside.
+        const float l = rects[i].left - grow - 0.5f, t = rects[i].top - grow - 0.5f;
+        const float r = rects[i].right + grow - 0.5f, b = rects[i].bottom + grow - 0.5f;
+        PushQuad(&v, {l, r, l, r}, {t, t, b, b}, 0xFF000000 | rgb);
+    }
+    DrawSolid(dst, clip, v.data(), static_cast<UINT>(v.size()));
+}
+
+void DrawLine(GpuTexture* dst, const RECT& clip, float x0, float y0, float x1, float y1,
+              float width, DWORD rgb) {
+    if (!g_ready || !dst || !dst->rtv) {
+        return;
+    }
+    float dx = x1 - x0, dy = y1 - y0;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.5f) {
+        return;
+    }
+    dx /= len;
+    dy /= len;
+    // A rectangle along the line, half the width to each side and past each
+    // end (GDI's wide pens end round; square ends at these widths).
+    const float h = width * 0.5f;
+    const float ax = x0 - dx * h, ay = y0 - dy * h;
+    const float bx = x1 + dx * h, by = y1 + dy * h;
+    const float nx = -dy * h, ny = dx * h;
+    std::vector<Vertex> v;
+    PushQuad(&v, {ax + nx, bx + nx, ax - nx, bx - nx}, {ay + ny, by + ny, ay - ny, by - ny},
+             0xFF000000 | rgb);
+    DrawSolid(dst, clip, v.data(), static_cast<UINT>(v.size()));
+}
+
+HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
+    if (!g_ready || !hwnd || !src || !src->srv) {
+        return DD_OK;
+    }
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    if (client.right <= 0 || client.bottom <= 0 || IsIconic(hwnd)) {
+        return DD_OK;
+    }
+    if (!EnsureSwap(hwnd, client.right, client.bottom)) {
+        return DD_OK;
+    }
+    const int content_w = src_rect.right - src_rect.left;
+    const int content_h = src_rect.bottom - src_rect.top;
+    if (content_w <= 0 || content_h <= 0) {
+        return DD_OK;
+    }
+    const bool same = content_w == client.right && content_h == client.bottom;
+    const RECT view = same ? client : mw4ddraw::FitAspect(client.right, client.bottom, content_w,
+                                                          content_h);
+    const float black[4] = {0, 0, 0, 1};
+    g_ctx->ClearRenderTargetView(g_swap.rtv, black);
+    // Menus (anything but a mission) scaled like the Direct3D 7 path: Lanczos
+    // and the HD movies. Missions are scaled on the GPU.
+    const bool menu = !same && mw4ddraw::MenuLanczos() && mw4ddraw::ShellMode() != 0 &&
+                      PresentMenu(src, src_rect, view);
+    if (!menu) {
+    const float uv[4] = {static_cast<float>(src_rect.left) / src->width,
+                         static_cast<float>(src_rect.top) / src->height,
+                         static_cast<float>(src_rect.right) / src->width,
+                         static_cast<float>(src_rect.bottom) / src->height};
+    g_ctx->OMSetRenderTargets(1, &g_swap.rtv, nullptr);
+    SetViewport(g_swap.width, g_swap.height);
+    g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
+    g_ctx->PSSetShaderResources(0, 1, &src->srv);
+    ID3D11SamplerState* smp = same ? g_smp_point : g_smp_linear;
+    g_ctx->PSSetSamplers(0, 1, &smp);
+    DrawQuad(view, g_swap.width, g_swap.height, uv, nullptr, 0.0f);
+    UnbindTextures();
+    Invalidate();
+    }
+    if (!same) {
+        mw4ddraw::PublishFrontendView(view, content_w, content_h);
+    }
+    if (mw4ddraw::CaptureEnabled()) {
+        static wchar_t pending[MAX_PATH] = {};
+        if (pending[0] || mw4ddraw::TakeShotRequest(pending, MAX_PATH)) {
+            // "<name>.raw.bmp": the render target 1:1, as the Direct3D 7 path.
+            const size_t len = wcslen(pending);
+            const bool raw = len > 8 && _wcsicmp(pending + len - 8, L".raw.bmp") == 0;
+            WriteShot(pending, raw ? src->tex : nullptr, raw ? src_rect : RECT{});
+            pending[0] = L'\0';
+        }
+    }
+    HRESULT hr = g_swap.chain->Present(0, 0);
+    if (FAILED(hr)) {
+        static HRESULT logged = S_OK;
+        if (hr != logged) {
+            logged = hr;
+            Log("d3d11: Present failed (%08lX)\n", hr);
+        }
+    }
+    return DD_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Pixel formats
+// ---------------------------------------------------------------------------
+
+int BitsPerPixel(const DDPIXELFORMAT& f) {
+    if (f.dwFlags & DDPF_ZBUFFER) {
+        return static_cast<int>(f.dwZBufferBitDepth);
+    }
+    if (f.dwFlags & DDPF_PALETTEINDEXED8) {
+        return 8;
+    }
+    if (f.dwFlags & (DDPF_RGB | DDPF_ALPHA | DDPF_LUMINANCE)) {
+        return static_cast<int>(f.dwRGBBitCount);
+    }
+    return 32;
+}
+
+namespace {
+
+struct Channel {
+    DWORD mask;
+    int shift;
+    int bits;
+};
+
+Channel MakeChannel(DWORD mask) {
+    Channel c{mask, 0, 0};
+    if (!mask) {
+        return c;
+    }
+    while (!((mask >> c.shift) & 1)) {
+        ++c.shift;
+    }
+    while ((mask >> (c.shift + c.bits)) & 1) {
+        ++c.bits;
+    }
+    return c;
+}
+
+// n-bit value to 8 bits as a UNORM conversion: round(v * 255 / (2^n - 1)).
+// Measured against the Direct3D 7 path (menu frames, 2026-12-03): bit
+// replication was off by one in about a third of the dark texels.
+inline BYTE Expand(DWORD v, int bits) {
+    if (bits >= 8) {
+        return static_cast<BYTE>(v >> (bits - 8));
+    }
+    if (bits <= 0) {
+        return 0xFF;
+    }
+    const DWORD max = (1u << bits) - 1;
+    return static_cast<BYTE>((v * 255 + max / 2) / max);
+}
+
+inline DWORD Pack(BYTE v, const Channel& c) {
+    if (!c.mask) {
+        return 0;
+    }
+    const DWORD value = c.bits >= 8 ? (static_cast<DWORD>(v) << (c.bits - 8)) : (v >> (8 - c.bits));
+    return (value << c.shift) & c.mask;
+}
+
+}  // namespace
+
+void ToBgra(const DDPIXELFORMAT& f, const BYTE* src, int src_pitch, int width, int height,
+            BYTE* dst, int dst_pitch) {
+    const int bpp = BitsPerPixel(f);
+    const bool has_alpha = (f.dwFlags & DDPF_ALPHAPIXELS) && f.dwRGBAlphaBitMask;
+    if (bpp == 32 && f.dwRBitMask == 0xFF0000 && f.dwGBitMask == 0xFF00 && f.dwBBitMask == 0xFF) {
+        for (int y = 0; y < height; ++y) {
+            const DWORD* s = reinterpret_cast<const DWORD*>(src + static_cast<size_t>(src_pitch) * y);
+            DWORD* d = reinterpret_cast<DWORD*>(dst + static_cast<size_t>(dst_pitch) * y);
+            if (has_alpha && f.dwRGBAlphaBitMask == 0xFF000000) {
+                memcpy(d, s, static_cast<size_t>(width) * 4);
+            } else {
+                for (int x = 0; x < width; ++x) {
+                    d[x] = s[x] | 0xFF000000;
+                }
+            }
+        }
+        return;
+    }
+    if (bpp != 16 && bpp != 32 && bpp != 24) {
+        // Palettized or unknown: grey so it is visible in a comparison.
+        for (int y = 0; y < height; ++y) {
+            memset(dst + static_cast<size_t>(dst_pitch) * y, 0x80, static_cast<size_t>(width) * 4);
+        }
+        return;
+    }
+    const Channel r = MakeChannel(f.dwRBitMask);
+    const Channel g = MakeChannel(f.dwGBitMask);
+    const Channel b = MakeChannel(f.dwBBitMask);
+    const Channel a = MakeChannel(has_alpha ? f.dwRGBAlphaBitMask : 0);
+    if (bpp == 16) {
+        for (int y = 0; y < height; ++y) {
+            const WORD* s = reinterpret_cast<const WORD*>(src + static_cast<size_t>(src_pitch) * y);
+            DWORD* d = reinterpret_cast<DWORD*>(dst + static_cast<size_t>(dst_pitch) * y);
+            for (int x = 0; x < width; ++x) {
+                const DWORD p = s[x];
+                const DWORD rr = Expand((p & r.mask) >> r.shift, r.bits);
+                const DWORD gg = Expand((p & g.mask) >> g.shift, g.bits);
+                const DWORD bb = Expand((p & b.mask) >> b.shift, b.bits);
+                const DWORD aa = a.mask ? Expand((p & a.mask) >> a.shift, a.bits) : 0xFF;
+                d[x] = (aa << 24) | (rr << 16) | (gg << 8) | bb;
+            }
+        }
+        return;
+    }
+    const int bytes = bpp / 8;
+    for (int y = 0; y < height; ++y) {
+        const BYTE* s = src + static_cast<size_t>(src_pitch) * y;
+        DWORD* d = reinterpret_cast<DWORD*>(dst + static_cast<size_t>(dst_pitch) * y);
+        for (int x = 0; x < width; ++x, s += bytes) {
+            DWORD p = s[0] | (s[1] << 8) | (s[2] << 16) | (bytes == 4 ? (s[3] << 24) : 0);
+            const DWORD rr = Expand((p & r.mask) >> r.shift, r.bits);
+            const DWORD gg = Expand((p & g.mask) >> g.shift, g.bits);
+            const DWORD bb = Expand((p & b.mask) >> b.shift, b.bits);
+            const DWORD aa = a.mask ? Expand((p & a.mask) >> a.shift, a.bits) : 0xFF;
+            d[x] = (aa << 24) | (rr << 16) | (gg << 8) | bb;
+        }
+    }
+}
+
+void FromBgra(const DDPIXELFORMAT& f, const BYTE* src, int src_pitch, int width, int height,
+              BYTE* dst, int dst_pitch) {
+    const int bpp = BitsPerPixel(f);
+    if (bpp == 32 && f.dwRBitMask == 0xFF0000 && f.dwGBitMask == 0xFF00 && f.dwBBitMask == 0xFF) {
+        for (int y = 0; y < height; ++y) {
+            memcpy(dst + static_cast<size_t>(dst_pitch) * y, src + static_cast<size_t>(src_pitch) * y,
+                   static_cast<size_t>(width) * 4);
+        }
+        return;
+    }
+    if (bpp != 16 && bpp != 32 && bpp != 24) {
+        return;
+    }
+    const bool has_alpha = (f.dwFlags & DDPF_ALPHAPIXELS) && f.dwRGBAlphaBitMask;
+    const Channel r = MakeChannel(f.dwRBitMask);
+    const Channel g = MakeChannel(f.dwGBitMask);
+    const Channel b = MakeChannel(f.dwBBitMask);
+    const Channel a = MakeChannel(has_alpha ? f.dwRGBAlphaBitMask : 0);
+    const int bytes = bpp / 8;
+    for (int y = 0; y < height; ++y) {
+        const BYTE* s = src + static_cast<size_t>(src_pitch) * y;
+        BYTE* d = dst + static_cast<size_t>(dst_pitch) * y;
+        for (int x = 0; x < width; ++x, s += 4, d += bytes) {
+            const DWORD p = Pack(s[2], r) | Pack(s[1], g) | Pack(s[0], b) | Pack(s[3], a);
+            d[0] = static_cast<BYTE>(p);
+            d[1] = static_cast<BYTE>(p >> 8);
+            if (bytes >= 3) {
+                d[2] = static_cast<BYTE>(p >> 16);
+            }
+            if (bytes == 4) {
+                d[3] = static_cast<BYTE>(p >> 24);
+            }
+        }
+    }
+}
+
+}  // namespace mw4d3d11

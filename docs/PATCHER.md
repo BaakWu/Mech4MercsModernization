@@ -33,6 +33,10 @@ One window:
     which the ddraw proxy shows in place of the game's movies
     (`docs/HOOK.md`). A build without `hd-movies\` has no movies and the
     checkbox is disabled.
+  - *Direct3D 11 renderer* (optional, experimental, unticked by default;
+    issue #70): writes `[graphics] backend=d3d11` (unticked: `d3d7`), so the
+    ddraw proxy draws through its Direct3D 11 backend (`docs/D3D11.md`).
+    An update keeps the installed choice unless the checkbox is changed.
 - **Play** (enabled when the patch is installed) starts the game through the
   patch's windowed shortcut, or `MW4Mercs.exe -window` when the shortcut is
   missing, and closes the installer.
@@ -42,7 +46,8 @@ One window:
 Install/uninstall run on a worker thread; the result is shown in a message
 box. If the folder is not writable (Program Files), the installer offers to
 restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
-`--full-company` and `--hd-movies` / `--no-hd-movies`).
+`--full-company`, `--hd-movies` / `--no-hd-movies` and `--d3d11` /
+`--no-d3d11`).
 
 **Update** re-runs install over an existing install:
 
@@ -86,7 +91,8 @@ On install it:
    `docs/HOOK.md`),
 6. extracts `dinput.dll`, `ddraw.dll`, and `mw4hook.ini` (with `[controls]
    mw5` set from the MW5 choice, `[campaign] full_company` from the full
-   company choice, and `decay` carried over from an existing install),
+   company choice, `[graphics] backend` from the Direct3D 11 choice, and
+   `decay` carried over from an existing install),
 7. creates `MechWarrior 4 Mercenaries (Windowed).lnk` and updates the existing
    `Shortcut to MW4Mercs.exe.lnk` to use `-window`,
 8. sets the game's `Assets\Binaries\imagehlp.dll` (2003) aside as
@@ -144,6 +150,8 @@ The console waits for Enter before closing so the result can be read.
 ```text
 mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]
                        [--full-company | --no-full-company]
+                       [--hd-movies | --no-hd-movies]
+                       [--d3d11 | --no-d3d11]
 mw4patch.exe uninstall [install-dir] [--yes]
 mw4patch.exe verify    [install-dir]
 mw4patch.exe info      [install-dir]
@@ -151,7 +159,8 @@ mw4patch.exe info      [install-dir]
 
 If `install-dir` is omitted, the current directory is used. Without `--mw5` /
 `--no-mw5`, install keeps the installed MW5 setting (off on a first install);
-the same for `--full-company` / `--no-full-company`. A new `--mw5` /
+the same for `--full-company` / `--no-full-company` and `--d3d11` /
+`--no-d3d11` (`[graphics] backend`, off on a first install). A new `--mw5` /
 `--no-mw5` also sets `[aim] track_pointer` to match; otherwise an existing
 `track_pointer` is kept, so an update never turns off the aim point on its
 own.

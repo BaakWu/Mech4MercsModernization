@@ -43,6 +43,7 @@ if (-not $NoBuild) {
 $ini = Get-Content (Join-Path $repo 'artifacts\hook\mw4hook.ini') -Raw
 if ($ini -match '(?im)^\s*\[debug\]') { throw 'mw4hook.ini contains a [debug] section.' }
 if ($ini -match '(?im)^\s*(mw5|decay|track_pointer|gyro|full_company)\s*=\s*1') { throw 'mw4hook.ini enables an opt-in feature by default.' }
+if ($ini -match '(?im)^\s*backend\s*=\s*d3d11') { throw 'mw4hook.ini turns on the Direct3D 11 backend.' }
 
 $setup = Join-Path $repo 'artifacts\MW4Mercs-ModernizationPatch-Setup.exe'
 if (-not (Test-Path $setup)) { throw "Missing build output: $setup" }
