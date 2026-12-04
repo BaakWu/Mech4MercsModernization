@@ -180,6 +180,28 @@ visuals on top of it (#71) and upscaled textures (#69) are separate,
 switchable layers. Reforged (MW4Engine, #64) is tabled: its look clashed with
 the original art.
 
+Owner decision (2026-12-04, issue #69): **upscaled textures** are allowed as
+an exception to the texture-replacement rule above, on these conditions:
+
+- **Player's choice, Classic always available.** It is an opt-in mode the
+  player can switch on and off while playing (first version: a hotkey,
+  `[graphics] hd_textures_key`, default Ctrl+F11). Switched off, the game
+  draws exactly the stock textures.
+- **Same art, more resolution.** Every replacement is made from the game's
+  own texture, never a new or photoreal asset. Each one must pass a
+  shrink-back check (scaled back to the original size it matches the
+  original within a stated tolerance; otherwise it falls back to a plain
+  upscale), keep the original's colours, and keep alpha-tested edges hard.
+  The original texture stays a mip level, so distant surfaces look as stock.
+- **Direct3D 11 only.** Replacements are swapped in at the texture upload in
+  the Direct3D 11 backend and live only on the GPU (no large-address-aware
+  change to `MW4Mercs.exe`; see the #69 comment).
+- **Not committed.** The pack is built locally (`tools/hdtextures/`, into a
+  gitignored folder), like the movies. How it ships to players (installer
+  component or separate download) is a separate owner decision.
+- Owner approval of each texture category from side-by-side screenshots
+  before it is enabled.
+
 The windowed 1024x768 mode and working in-game resolution menu are
 compatibility requirements, not a visual overhaul. Keep the original 4:3
 presentation and original assets.
@@ -358,6 +380,8 @@ dinput.dll / ddraw.dll          native runtime hook
 | `tools/Test-Mw4Regression.ps1` | Release regression test: fresh extraction, installer, every feature in the real game, uninstall (issue #45) |
 | `tools/Invoke-Mw4D3DCensus.ps1` | Development: DirectDraw / Direct3D 7 API census through menus, MechLab and two missions (issue #70) |
 | `tools/Invoke-Mw4D3D11Compare.ps1` | Development: the same menu route on the Direct3D 7 path and the Direct3D 11 backend, raw frames compared (issue #70) |
+| `tools/hdtextures/` | Upscaled texture pack: extract, upscale, pack (issue #69; README) |
+| `tools/Invoke-Mw4HdTextures.ps1` | Development: MechLab and a mission with the upscaled textures, captured both ways; `-Dump` checks the lookup keys (issue #69) |
 | `tools/Get-Mw4InstallInfo.ps1` | Identify a build and validate options.ini |
 | `tools/Test-Mw4Manifest.ps1` | Verify files against a manifest |
 | `tools/Repair-Mw4Config.ps1` | Write a safe options.ini with backup |

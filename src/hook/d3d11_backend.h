@@ -73,6 +73,11 @@ struct GpuTexture {
     UINT height = 0;
     UINT levels = 0;
     GpuKind kind = GpuKind::Texture;
+    // Upscaled copy of this texture's picture (issue #69, hdtex_pack.cpp);
+    // shared, owned by the pack cache.
+    ID3D11ShaderResourceView* hd = nullptr;
+    unsigned long long hd_key = 0;
+    bool hd_alpha = false;
 };
 
 // Device state as Direct3D 7 holds it (only what the shaders and state
@@ -87,6 +92,9 @@ struct DrawState {
 };
 
 bool RenderInit();
+ID3D11Device* RenderDevice();
+// Drops |srv| from the bound-state cache (it is about to be released).
+void ForgetBound(ID3D11ShaderResourceView* srv);
 void InitDrawState(DrawState* state, bool has_depth);
 
 bool CreateGpuTexture(GpuKind kind, UINT width, UINT height, UINT levels, GpuTexture* out);
@@ -101,6 +109,11 @@ bool ReadBgra(GpuTexture* texture, void* pixels, UINT pitch);
 void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT& src_rect,
              bool linear);
 void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb);
+// A new size x size texture (with mips): lerp(camo, base, base alpha), the
+// game's painted 'Mech skin (issue #69). nullptr if it cannot be made.
+ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
+                                      ID3D11ShaderResourceView* base, UINT size,
+                                      unsigned long long* bytes);
 void ClearDepth(GpuTexture* depth, const RECT* rect, float z);
 
 HRESULT Draw(DrawState* state, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertices,
@@ -126,3 +139,25 @@ void FromBgra(const DDPIXELFORMAT& format, const BYTE* src, int src_pitch, int w
               BYTE* dst, int dst_pitch);
 
 }  // namespace mw4d3d11
+
+// hdtex_pack.cpp: upscaled textures (issue #69).
+namespace mw4hdtex {
+unsigned long long HdKey(const BYTE* bgra, int width, int height, int pitch);
+// The game wrote |rect| of mip |level| of |t| (BGRA, rect-sized, tightly packed).
+void OnUpload(mw4d3d11::GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int bpp);
+// The game changed |level| of |t| some other way (fill, Lock).
+void OnChanged(mw4d3d11::GpuTexture* t, UINT level);
+void OnRelease(mw4d3d11::GpuTexture* t);
+// The view to sample for |t|; *hd tells whether it is the upscaled copy.
+ID3D11ShaderResourceView* Pick(const mw4d3d11::GpuTexture* t, bool* hd);
+// True while the upscaled mode is shown (a pack is loaded and the switch is
+// on): the draw path then also filters anisotropically.
+bool Enhanced();
+// [debug] tex_dump: |t| is the 'Mech shadow mask (its draws are logged).
+bool Traced(const mw4d3d11::GpuTexture* t);
+bool Tracing();  // [debug] tex_dump is on
+// [debug] tex_dump: writes |t|'s level 0 among the dumps (5ba9<tag>.bmp).
+void Snapshot(mw4d3d11::GpuTexture* t, unsigned tag);
+// Once per presented frame: the switch hotkey and its badge.
+void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area);
+}  // namespace mw4hdtex

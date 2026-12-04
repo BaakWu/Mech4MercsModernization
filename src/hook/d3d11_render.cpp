@@ -45,6 +45,10 @@ ID3D11PixelShader* g_ps_gouraud = nullptr;
 ID3D11PixelShader* g_ps_flat = nullptr;
 ID3D11PixelShader* g_ps_blt = nullptr;
 ID3D11PixelShader* g_ps_fill = nullptr;
+ID3D11PixelShader* g_ps_camo = nullptr;
+ID3D11PixelShader* g_ps_shadow = nullptr;  // 'Mech shadows at 4x (issue #69)
+unsigned g_frame = 0;                      // presented frames
+ID3D11ShaderResourceView* g_shadow_srv = nullptr;  // this draw's stage-0 view
 ID3D11InputLayout* g_layout = nullptr;
 
 ID3D11Buffer* g_cb_frame = nullptr;   // VS b0: render target size
@@ -238,6 +242,35 @@ QuadOut vs_quad(uint id : SV_VertexID) {
 
 float4 ps_blt(QuadOut i) : SV_Target { return tex0.Sample(smp0, i.uv); }
 float4 ps_fill(QuadOut i) : SV_Target { return quad_color; }
+// A painted 'Mech skin again from upscaled parts (issue #69): the game's own
+// mix, camouflage (tex0) where the base (tex1) is transparent.
+float4 ps_camo(QuadOut i) : SV_Target {
+    float4 c = tex0.Sample(smp0, i.uv);
+    float4 b = tex1.Sample(smp1, i.uv);
+    return float4(lerp(c.rgb, b.rgb, b.a), 1.0);
+}
+// A 'Mech shadow again at 4x (issue #69): the game draws the silhouette into
+// a 64x64 texture with on/off alpha; stretched over the ground its pixel
+// steps showed. Cubic B-spline (four bilinear taps, smp0 linear clamp) turns
+// the steps into curves, the smoothstep gives the edge back its shape.
+// quad_color.xy: the source size.
+float4 ps_shadow(QuadOut i) : SV_Target {
+    float2 size = quad_color.xy;
+    float2 st = i.uv * size - 0.5;
+    float2 b = floor(st);
+    float2 f = st - b;
+    float2 f2 = f * f, f3 = f2 * f;
+    float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    float2 w3 = f3 / 6.0;
+    float2 g0 = w0 + w1, g1 = w2 + w3;
+    float2 p0 = (b - 0.5 + w1 / g0) / size;
+    float2 p1 = (b + 1.5 + w3 / g1) / size;
+    float4 c = g0.y * (g0.x * tex0.Sample(smp0, p0) + g1.x * tex0.Sample(smp0, float2(p1.x, p0.y))) +
+               g1.y * (g0.x * tex0.Sample(smp0, float2(p0.x, p1.y)) + g1.x * tex0.Sample(smp0, p1));
+    return float4(c.rgb, smoothstep(0.2, 0.8, c.a));
+}
 )HLSL";
 
 ID3DBlob* Compile(pD3DCompile compile, const char* entry, const char* target, bool flat) {
@@ -274,6 +307,21 @@ bool CreateShaders() {
     ID3DBlob* psf = Compile(compile, "ps_main", "ps_4_0", true);
     ID3DBlob* psb = Compile(compile, "ps_blt", "ps_4_0", false);
     ID3DBlob* psl = Compile(compile, "ps_fill", "ps_4_0", false);
+    ID3DBlob* psc = Compile(compile, "ps_camo", "ps_4_0", false);
+    if (ID3DBlob* pss = Compile(compile, "ps_shadow", "ps_4_0", false)) {
+        if (FAILED(g_device->CreatePixelShader(pss->GetBufferPointer(), pss->GetBufferSize(), nullptr,
+                                               &g_ps_shadow))) {
+            g_ps_shadow = nullptr;  // only the smoothed shadows need it
+        }
+        pss->Release();
+    }
+    if (psc) {
+        if (FAILED(g_device->CreatePixelShader(psc->GetBufferPointer(), psc->GetBufferSize(),
+                                               nullptr, &g_ps_camo))) {
+            g_ps_camo = nullptr;  // only the painted skins need it
+        }
+        psc->Release();
+    }
     bool ok = vs && vsq && psg && psf && psb && psl;
     if (ok) {
         ok = SUCCEEDED(g_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(),
@@ -388,6 +436,7 @@ Cache<ID3D11BlendState> g_blends;
 Cache<ID3D11DepthStencilState> g_depths;
 Cache<ID3D11RasterizerState> g_rasters;
 Cache<ID3D11SamplerState> g_samplers;
+Cache<ID3D11SamplerState> g_samplers_aniso;  // the upscaled mode's (issue #69)
 
 D3D11_BLEND MapBlend(DWORD b) {
     // D3DBLEND_ZERO..SRCALPHASAT (1..11) have the same values in Direct3D 11.
@@ -509,7 +558,10 @@ void ColorToFloat4(DWORD argb, float* out) {
     out[3] = ((argb >> 24) & 0xFF) / 255.0f;
 }
 
-ID3D11SamplerState* SamplerFor(const DWORD* t) {
+// |aniso|: 16x anisotropic filtering in place of the game's linear filter
+// (the upscaled mode, issue #69: ground seen at a low angle smeared along the
+// view; the switch shows the game's own filtering again).
+ID3D11SamplerState* SamplerFor(const DWORD* t, bool aniso = false) {
     DWORD mag = t[D3DTSS_MAGFILTER];
     DWORD min = t[D3DTSS_MINFILTER];
     DWORD mip = t[D3DTSS_MIPFILTER];
@@ -523,7 +575,8 @@ ID3D11SamplerState* SamplerFor(const DWORD* t) {
                         ((t[D3DTSS_MIPMAPLODBIAS] >> 18) << 18);
     const unsigned long long key =
         (static_cast<unsigned long long>(t[D3DTSS_BORDERCOLOR]) << 32) | packed;
-    if (ID3D11SamplerState* found = g_samplers.Find(key)) {
+    Cache<ID3D11SamplerState>& cache = aniso ? g_samplers_aniso : g_samplers;
+    if (ID3D11SamplerState* found = cache.Find(key)) {
         return found;
     }
     D3D11_SAMPLER_DESC desc{};
@@ -541,6 +594,10 @@ ID3D11SamplerState* SamplerFor(const DWORD* t) {
     desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
     desc.MipLODBias = AsFloat(t[D3DTSS_MIPMAPLODBIAS]);
     desc.MaxAnisotropy = 1;
+    if (aniso && min_linear && mag_linear) {
+        desc.Filter = D3D11_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = 16;
+    }
     desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
     ColorToFloat4(t[D3DTSS_BORDERCOLOR], desc.BorderColor);
     desc.MinLOD = static_cast<float>(max_level);
@@ -549,7 +606,7 @@ ID3D11SamplerState* SamplerFor(const DWORD* t) {
     if (FAILED(g_device->CreateSamplerState(&desc, &state))) {
         return g_smp_point;
     }
-    g_samplers.entries.push_back({key, state});
+    cache.entries.push_back({key, state});
     return state;
 }
 
@@ -1016,15 +1073,40 @@ bool ApplyState(DrawState* s) {
 
     for (int stage = 0; stage < 2; ++stage) {
         GpuTexture* tex = s->texture[stage];
-        ID3D11ShaderResourceView* srv = (tex && tex->srv) ? tex->srv : g_white.srv;
+        bool hd = false;
+        ID3D11ShaderResourceView* srv = tex ? mw4hdtex::Pick(tex, &hd) : nullptr;
+        if (stage == 0 && g_shadow_srv) {
+            srv = g_shadow_srv;
+        }
+        if (!srv) {
+            srv = g_white.srv;
+            hd = false;
+        }
         if (tex && tex == s->target) {
             srv = g_white.srv;  // cannot sample the target being drawn
+            hd = false;
         }
         if (srv != g_bound.srv[stage]) {
             g_ctx->PSSetShaderResources(stage, 1, &srv);
             g_bound.srv[stage] = srv;
         }
-        ID3D11SamplerState* smp = SamplerFor(s->tss[stage]);
+        // An upscaled copy (issue #69) has a mip chain even where the game's
+        // texture had none; without mips the larger picture would shimmer
+        // more than the original at a distance. Cut-outs (alpha) step
+        // between levels (their alpha is re-thresholded per level), so their
+        // edges stay as hard as the original's.
+        ID3D11SamplerState* smp;
+        const DWORD mip = s->tss[stage][D3DTSS_MIPFILTER];
+        const bool aniso = tex && mw4hdtex::Enhanced();
+        if (hd && (mip == D3DTFP_NONE || mip == 0 || tex->hd_alpha)) {
+            DWORD t[32];
+            memcpy(t, s->tss[stage], sizeof(t));
+            t[D3DTSS_MIPFILTER] = tex->hd_alpha ? D3DTFP_POINT : D3DTFP_LINEAR;
+            t[D3DTSS_MAXMIPLEVEL] = 0;
+            smp = SamplerFor(t, aniso && !tex->hd_alpha);
+        } else {
+            smp = SamplerFor(s->tss[stage], aniso && !(hd && tex->hd_alpha));
+        }
         if (smp != g_bound.smp[stage]) {
             g_ctx->PSSetSamplers(stage, 1, &smp);
             g_bound.smp[stage] = smp;
@@ -1187,7 +1269,20 @@ bool CreateGpuTexture(GpuKind kind, UINT width, UINT height, UINT levels, GpuTex
     return true;
 }
 
+ID3D11Device* RenderDevice() { return g_device; }
+
+void ForgetBound(ID3D11ShaderResourceView* srv) {
+    for (int i = 0; i < 2; ++i) {
+        if (srv && g_bound.srv[i] == srv) {
+            ID3D11ShaderResourceView* none = nullptr;
+            g_ctx->PSSetShaderResources(i, 1, &none);
+            g_bound.srv[i] = nullptr;
+        }
+    }
+}
+
 void ReleaseGpuTexture(GpuTexture* t) {
+    mw4hdtex::OnRelease(t);
     if (g_ctx && (t->rtv || t->dsv || t->srv)) {
         // Do not leave a released view bound.
         if ((t->rtv && g_bound.rtv == t->rtv) || (t->dsv && g_bound.dsv == t->dsv)) {
@@ -1299,6 +1394,65 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
     Invalidate();
 }
 
+ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
+                                      ID3D11ShaderResourceView* base, UINT size,
+                                      unsigned long long* bytes) {
+    if (!g_ready || !g_ps_camo || !camo || !base || size == 0) {
+        return nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = size;
+    desc.Height = size;
+    desc.MipLevels = 0;  // the full chain, filled by GenerateMips
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &tex))) {
+        return nullptr;
+    }
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = desc.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rd.Texture2D.MipSlice = 0;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(g_device->CreateRenderTargetView(tex, &rd, &rtv)) ||
+        FAILED(g_device->CreateShaderResourceView(tex, nullptr, &srv))) {
+        if (rtv) {
+            rtv->Release();
+        }
+        tex->Release();
+        return nullptr;
+    }
+    const float opaque[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    g_ctx->ClearRenderTargetView(rtv, opaque);
+    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    SetViewport(size, size);
+    g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_camo, nullptr, 0);
+    ID3D11ShaderResourceView* views[2] = {camo, base};
+    g_ctx->PSSetShaderResources(0, 2, views);
+    ID3D11SamplerState* smp[2] = {g_smp_linear, g_smp_linear};
+    g_ctx->PSSetSamplers(0, 2, smp);
+    const RECT all = {0, 0, static_cast<LONG>(size), static_cast<LONG>(size)};
+    const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    DrawQuad(all, size, size, uv, nullptr, 0.0f);
+    UnbindTextures();
+    ID3D11RenderTargetView* none = nullptr;
+    g_ctx->OMSetRenderTargets(1, &none, nullptr);
+    Invalidate();
+    g_ctx->GenerateMips(srv);
+    rtv->Release();
+    tex->Release();
+    *bytes = static_cast<unsigned long long>(size) * size * 4 * 4 / 3;
+    return srv;
+}
+
 void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb) {
     if (!dst->rtv) {
         return;
@@ -1347,6 +1501,93 @@ void ClearDepth(GpuTexture* depth, const RECT* rect, float z) {
     Invalidate();
 }
 
+// A 'Mech shadow draw (issue #69): the game's 64x64 silhouette texture
+// (clamped, no copy from the pack) on ground triangles in the shadows'
+// vertex colour (white, alpha 0x66; measured 2026-12-04 with the trace).
+bool IsMechShadow(const DrawState* s, const Vertex& v) {
+    const GpuTexture* t = s->texture[0];
+    return t && !t->hd && t->width == 64 && t->height == 64 && v.diffuse == 0x66FFFFFF &&
+           s->tss[0][D3DTSS_ADDRESSU] == D3DTADDRESS_CLAMP && s->tss[0][D3DTSS_ADDRESSV] == D3DTADDRESS_CLAMP;
+}
+
+// The silhouette again at 256x256 with smooth edges (ps_shadow), once per
+// frame per shadow texture (the game redraws them as the 'Mechs move).
+ID3D11ShaderResourceView* SmoothShadow(GpuTexture* src) {
+    struct Copy {
+        const GpuTexture* src;
+        ID3D11Texture2D* tex;
+        ID3D11RenderTargetView* rtv;
+        ID3D11ShaderResourceView* srv;
+        unsigned frame;
+    };
+    static std::vector<Copy> copies;
+    constexpr UINT kSize = 256;
+    if (!g_ps_shadow || !src->srv) {
+        return nullptr;
+    }
+    Copy* c = nullptr;
+    for (Copy& e : copies) {
+        if (e.src == src) {
+            c = &e;
+        }
+    }
+    if (!c) {
+        if (copies.size() >= 64) {
+            // Shadows of 'Mechs that are gone: reuse the oldest.
+            c = &copies[0];
+            for (Copy& e : copies) {
+                if (e.frame < c->frame) {
+                    c = &e;
+                }
+            }
+        } else {
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = desc.Height = kSize;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            Copy n{};
+            if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &n.tex)) ||
+                FAILED(g_device->CreateRenderTargetView(n.tex, nullptr, &n.rtv)) ||
+                FAILED(g_device->CreateShaderResourceView(n.tex, nullptr, &n.srv))) {
+                if (n.rtv) {
+                    n.rtv->Release();
+                }
+                if (n.tex) {
+                    n.tex->Release();
+                }
+                return nullptr;
+            }
+            copies.push_back(n);
+            c = &copies.back();
+        }
+        c->src = src;
+        c->frame = g_frame - 1;
+    }
+    if (c->frame != g_frame) {
+        c->frame = g_frame;
+        g_ctx->OMSetRenderTargets(1, &c->rtv, nullptr);
+        SetViewport(kSize, kSize);
+        g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+        g_ctx->PSSetShader(g_ps_shadow, nullptr, 0);
+        g_ctx->PSSetShaderResources(0, 1, &src->srv);
+        g_ctx->PSSetSamplers(0, 1, &g_smp_linear);
+        const RECT all = {0, 0, static_cast<LONG>(kSize), static_cast<LONG>(kSize)};
+        const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        const float size[4] = {static_cast<float>(src->width), static_cast<float>(src->height), 0.0f, 0.0f};
+        DrawQuad(all, kSize, kSize, uv, size, 0.0f);
+        UnbindTextures();
+        ID3D11RenderTargetView* none = nullptr;
+        g_ctx->OMSetRenderTargets(1, &none, nullptr);
+        Invalidate();
+    }
+    return c->srv;
+}
+
 HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertices,
              DWORD vertex_count, const WORD* indices, DWORD index_count) {
     if (!g_ready || !vertices || vertex_count == 0) {
@@ -1385,8 +1626,52 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
             LogOnce("unsupported primitive type", type);
             return D3D_OK;
     }
-    if (!ApplyState(s)) {
+    const Vertex* tv = static_cast<const Vertex*>(data);
+    g_shadow_srv = nullptr;
+    if (IsMechShadow(s, tv[0]) && mw4hdtex::Enhanced()) {
+        g_shadow_srv = SmoothShadow(s->texture[0]);
+    }
+    const bool applied = ApplyState(s);
+    g_shadow_srv = nullptr;
+    if (!applied) {
         return D3D_OK;
+    }
+    if (s->texture[0] && mw4hdtex::Tracing() &&
+        (mw4hdtex::Traced(s->texture[0]) || tv[0].diffuse == 0x66FFFFFF)) {
+        // [debug] tex_dump: what the 'Mech shadow draws look like (the mask
+        // and every draw with the shadows' vertex colour): two draws per
+        // texture, 40 textures.
+        static std::vector<std::pair<const void*, int>> seen;
+        int* count = nullptr;
+        for (auto& e : seen) {
+            if (e.first == s->texture[0]) {
+                count = &e.second;
+            }
+        }
+        if (!count && seen.size() < 40) {
+            seen.push_back({s->texture[0], 0});
+            count = &seen.back().second;
+        }
+        if (count && *count < 2) {
+            ++*count;
+            if (!s->texture[0]->hd) {
+                static unsigned snaps = 0;
+                mw4hdtex::Snapshot(s->texture[0], ++snaps);
+            }
+            const Vertex* v = tv;
+            Log("trace: shadow draw type %d, %lu vertices, %lu indices, texture %p %ux%u (hd %d, mask %d), "
+                "src %lu dst %lu, addr %lu/%lu, filter %lu/%lu\n",
+                static_cast<int>(type), vertex_count, index_count, static_cast<const void*>(s->texture[0]),
+                s->texture[0]->width, s->texture[0]->height, s->texture[0]->hd ? 1 : 0,
+                mw4hdtex::Traced(s->texture[0]) ? 1 : 0,
+                s->rs[D3DRENDERSTATE_SRCBLEND], s->rs[D3DRENDERSTATE_DESTBLEND],
+                s->tss[0][D3DTSS_ADDRESSU], s->tss[0][D3DTSS_ADDRESSV], s->tss[0][D3DTSS_MAGFILTER],
+                s->tss[0][D3DTSS_MINFILTER]);
+            for (DWORD i = 0; i < vertex_count && i < 8; ++i) {
+                Log("trace:   %.1f %.1f %.4f rhw %.4f diffuse %08lx uv %.3f %.3f\n", v[i].x, v[i].y, v[i].z,
+                    v[i].rhw, v[i].diffuse, v[i].u, v[i].v);
+            }
+        }
     }
     const UINT voffset = RingWrite(D3D11_BIND_VERTEX_BUFFER, &g_vb, &g_vb_size, &g_vb_pos, data,
                                    vertex_count * sizeof(Vertex));
@@ -1597,6 +1882,7 @@ void DrawLine(GpuTexture* dst, const RECT& clip, float x0, float y0, float x1, f
 }
 
 HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
+    ++g_frame;
     if (!g_ready || !hwnd || !src || !src->srv) {
         return DD_OK;
     }
