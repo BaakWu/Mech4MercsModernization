@@ -42,6 +42,9 @@ or asks for the game folder, verifies 3.1c, and installs:
   full_company`, issue #21, experimental): 7 lancemates where a mission
   allows any.
 - optionally (ticked by default) the upscaled movies (issue #52).
+- optionally the Direct3D 11 renderer (`[graphics] backend=d3d11`, issue
+  #70, experimental, unticked by default; 2026-12-03, release 2.3.0): the
+  same picture as the Direct3D 7 path (`docs/D3D11.md`).
 
 Its **Play** button starts the game through the patch's windowed shortcut.
 
