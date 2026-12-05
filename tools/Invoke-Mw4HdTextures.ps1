@@ -37,10 +37,16 @@ param(
     [switch]$Dump,
     [switch]$DeployBuild,
     [switch]$MadCat,
+    [double]$TerrainLodBias = 0,
     [int]$MissionSeconds = 25
 )
 
 $ErrorActionPreference = 'Stop'
+# The run stops every MW4Mercs process when it ends: never start while the
+# player has the game open (2026-12-04: a run closed the owner's game).
+if (Get-Process MW4Mercs -ErrorAction SilentlyContinue) {
+    throw 'MW4Mercs is running: close the game first (this run would stop it).'
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $install = [IO.Path]::GetFullPath($Install)
 $OutDir = Join-Path $repo ("artifacts\hdtextures\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -170,6 +176,7 @@ try {
     }
     $graphics = "[graphics]`r`nbackend=d3d11`r`n"
     if ($Pack) { $graphics += "hd_textures=1`r`nhd_textures_dir=$([IO.Path]::GetFullPath($Pack))`r`n" }
+    if ($TerrainLodBias) { $graphics += "hd_terrain_lod_bias=$TerrainLodBias`r`n" }
     $debug = "[debug]`r`nautomation=1`r`n"
     if ($Dump) { $debug += "tex_dump=1`r`n" }
     Set-Content -LiteralPath $ini -Value ($text.TrimEnd() + "`r`n`r`n$graphics`r`n$debug") -NoNewline

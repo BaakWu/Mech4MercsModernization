@@ -367,6 +367,54 @@ TILE = 384      # model input tile (core), with TILE_PAD context on each side
 TILE_PAD = 32
 
 
+def is_sprite_unit(man, uid):
+    """A single texture with alpha other than a 'Mech skin base (its alpha is
+    the camouflage mask) and the 'Mech shadow mask: trees, bushes, cut-outs,
+    effects. Their colour comes from --sprite-dir (owner, 2026-12-04: the
+    boosted detail model made foliage glitter)."""
+    if uid.startswith("m_"):
+        return False
+    e = man["items"][uid]
+    if e["alpha"] == "none":
+        return False
+    return not any(CAMO_BASE_RE.match(n.lower()) or n.lower().endswith("shadowmask.tga") for n in e["names"])
+
+
+# Vegetation sprites: cut-outs whatever their alpha (the game alpha-tests them
+# "not 0" without blending, so a soft alpha drew as texel blocks).
+VEG_RE = re.compile(r"(tree|bush|shrub|plant|fern|grass|cactus|palm|flower|weed|reed|foliage|leaf|leaves)", re.I)
+MIP_RE = re.compile(r"^(.*)_mip(\d)\.tga$", re.I)
+_MIP_INDEX = {}
+
+
+def mip_top(work, man, uid, folder):
+    """For a sprite shipped as one file per level (tree_desert_palm01_mip1 ..
+    _mip5: the game switches files with distance), the sharpest level of the
+    same sprite that has a picture in folder (the one upscaled), else None.
+    Smaller levels are made from it (owner, 2026-12-04: the far files still
+    showed the original's pixel steps)."""
+    key = (work, folder)
+    if key not in _MIP_INDEX:
+        idx = {}
+        for pid, e in man["items"].items():
+            for n in e["names"]:
+                m = MIP_RE.match(n.lower())
+                if m:
+                    idx.setdefault(m[1], []).append((int(m[2]), pid))
+        _MIP_INDEX[key] = idx
+    for n in man["items"][uid]["names"]:
+        m = MIP_RE.match(n.lower())
+        if not m:
+            continue
+        for level, pid in sorted(_MIP_INDEX[key].get(m[1], [])):
+            if level >= int(m[2]):
+                break
+            if os.path.exists(os.path.join(work, folder, pid + ".png")) and \
+                    os.path.exists(os.path.join(work, ALPHA_OUT, pid + ".png")):
+                return pid
+    return None
+
+
 def is_sky_unit(man, uid):
     return not uid.startswith("m_") and any(SKY_RE.search(n) for n in man["items"][uid]["names"])
 
@@ -550,6 +598,8 @@ def mip_chain(rgb, a, alpha_kind_):
         arr = np.asarray(cur).copy()
         if alpha_kind_ == "binary":
             arr[..., 3] = np.where(arr[..., 3] >= 128, 255, 0)
+        elif alpha_kind_ == "cutout":
+            pass  # smooth on every level; the hook cuts at one half (sharp curves at any distance)
         elif alpha_kind_ == "smooth":
             # The game alpha-tests "not 0": the faint ringing Lanczos leaves
             # around edges would draw as specks.
@@ -580,8 +630,11 @@ def _finish_one(args):
     # is (no Lanczos share: that share is what kept the pack looking like
     # the original); the x4plus mix otherwise and as the shrink-back
     # fallback.
-    detail_dir = opts["sky_dir"] if is_sky_unit(man, uid) else opts["detail_dir"]
-    detail_png = os.path.join(work, detail_dir or "-", uid + ".png")
+    sprite = is_sprite_unit(man, uid) and opts.get("sprite_dir")
+    detail_dir = (opts["sky_dir"] if is_sky_unit(man, uid) else
+                  opts["sprite_dir"] if sprite else opts["detail_dir"])
+    top = mip_top(work, man, uid, opts["sprite_dir"]) if sprite else None
+    detail_png = os.path.join(work, detail_dir or "-", (top or uid) + ".png")
     detail = os.path.exists(detail_png)
     newest = max(os.path.getmtime(out_png), os.path.getmtime(detail_png) if detail else 0)
     # Already built (a rerun after an interruption): only the keys.
@@ -595,6 +648,9 @@ def _finish_one(args):
     if detail:
         det = np.asarray(Image.open(detail_png).convert("RGB"), np.float32)
         det = det[PAD * SCALE:-PAD * SCALE, PAD * SCALE:-PAD * SCALE]
+        if top and det.shape != up.shape:
+            det = np.asarray(Image.fromarray(np.clip(det + 0.5, 0, 255).astype(np.uint8))
+                             .resize((up.shape[1], up.shape[0]), Image.LANCZOS), np.float32)
         if det.shape != up.shape:
             det = None
     if kind == "mosaic":
@@ -626,7 +682,7 @@ def _finish_one(args):
             # clarity/sigma (the same at a larger radius: panels, grime,
             # relief); both average out when scaled back.
             cands = [(boost_detail(det_rgb, b), "boost " + "/".join(f"{v:g}" for v in b))
-                     for b in opts.get("boosts", [])]
+                     for b in ([] if sprite else opts.get("boosts", []))]
             cands.append((det_rgb, "model"))
             # Shrink-back check (owner condition, AGENTS.md #69): scaled
             # back to the original size the picture must match the original.
@@ -640,15 +696,48 @@ def _finish_one(args):
         a_up = None
         if a is not None:
             a_up = np.asarray(Image.fromarray(a).resize(size, Image.LANCZOS))
-            alpha_png = os.path.join(work, ALPHA_OUT, pid + ".png")
+            alpha_png = os.path.join(work, ALPHA_OUT, (top or pid) + ".png")
             if opts.get("model_alpha") and os.path.exists(alpha_png):
                 m = np.asarray(Image.open(alpha_png).convert("L"))[PAD * SCALE:-PAD * SCALE, PAD * SCALE:-PAD * SCALE]
+                if top and m.shape != a_up.shape:
+                    m = np.asarray(Image.fromarray(m).resize((a_up.shape[1], a_up.shape[0]), Image.BOX))
                 if m.shape == a_up.shape:
                     a_up = m
-            if e["alpha"] == "binary":
+            if sprite and opts.get("alpha_blur"):
+                # Cut-out sprites (owner, 2026-12-04: Merc Alley's trees and
+                # bushes): the model keeps the original's 1-bit pixel staircase;
+                # softened a little before the cut, the outline comes out as
+                # curves (radius 2 of the 4x picture: thin fronds survive, 4
+                # rounded them off).
+                from PIL import ImageFilter
+                a_up = np.asarray(Image.fromarray(a_up).filter(ImageFilter.GaussianBlur(opts["alpha_blur"])))
+            if sprite and opts.get("alpha_source") and (e["alpha"] == "binary" or
+                                                        (top and man["items"][top]["alpha"] == "binary") or
+                                                        VEG_RE.search(e["names"][0])):
+                # The outline rebuilt from the original alpha instead (owner,
+                # 2026-12-04: close trees still showed steps): softened by
+                # alpha_source original texels, upscaled with a cubic and cut at
+                # one half by the hook, it is a smooth curve through the
+                # original's outline (the model copied each 1-texel step of a
+                # spiky edge as a 4-texel block).
+                import cv2
+                _, a_src = load_src(work, top or pid)
+                if a_src is not None:
+                    hs, ws = a_src.shape
+                    soft = cv2.GaussianBlur(a_src.astype(np.float32), (0, 0), opts["alpha_source"])
+                    big = cv2.resize(soft, (ws * SCALE, hs * SCALE), interpolation=cv2.INTER_CUBIC)
+                    if big.shape != a_up.shape:
+                        big = cv2.resize(big, (a_up.shape[1], a_up.shape[0]), interpolation=cv2.INTER_AREA)
+                    a_up = np.clip(big + 0.5, 0, 255).astype(np.uint8)
+            cutout = bool(sprite and opts.get("alpha_blur") and
+                          (e["alpha"] == "binary" or (top and man["items"][top]["alpha"] == "binary") or
+                           VEG_RE.search(e["names"][0])))
+            if e["alpha"] == "binary" and not cutout:
                 a_up = np.where(a_up >= 128, 255, 0).astype(np.uint8)
+        else:
+            cutout = False
         raw = os.path.join(work, opts["raw_dir"], pid + ".dds")
-        write_dds_bgra(raw, mip_chain(rgb, a_up, e["alpha"]))
+        write_dds_bgra(raw, mip_chain(rgb, a_up, "cutout" if cutout else e["alpha"]))
         results.append((pid, raw) + _keys(work, pid))
     return uid, results, ""
 
@@ -708,7 +797,7 @@ def _same_picture(work, pids):
     return True
 
 
-def write_index(work, pack, entries):
+def write_index(work, pack, entries, cutouts=frozenset()):
     """entries: [(pid, colour keys, alpha key or None)]. A key (with its
     alpha key) that two different pictures share is left out: the hook could
     not tell them apart and the game keeps its own texture there."""
@@ -722,12 +811,87 @@ def write_index(work, pack, entries):
         if len(pids) > 1 and not _same_picture(work, pids):
             dropped += 1
             continue
-        lines.append(f"{k:016x} {pids[0]}.dds " + ("o" if akey is None else f"a {akey:016x}"))
+        flag = "c" if pids[0] in cutouts else "a"
+        lines.append(f"{k:016x} {pids[0]}.dds " + ("o" if akey is None else f"{flag} {akey:016x}"))
     with open(os.path.join(pack, "index.txt"), "w") as f:
         f.write("# MW4 upscaled textures (issue #69): <key> <file> o (opaque)"
                 " | <key> <file> a <alpha key>\n")
         f.writelines(line + "\n" for line in sorted(lines))
     print(f"index: {len(lines)} keys, {dropped} ambiguous keys left out", flush=True)
+
+
+SIG_N = 8  # signature: SIG_N x SIG_N cells
+
+
+def signature(rgb8, a):
+    """8 x 8 average colours over the drawn texels (alpha > 0; all for an
+    opaque texture) and a mask of the cells that have any."""
+    h, w = rgb8.shape[:2]
+    ys = (np.arange(h) * SIG_N) // h
+    xs = (np.arange(w) * SIG_N) // w
+    cell = ys[:, None] * SIG_N + xs[None, :]
+    wgt = (a > 0).astype(np.float64) if a is not None else np.ones((h, w))
+    sums = np.zeros((SIG_N * SIG_N, 3))
+    cnt = np.bincount(cell.ravel(), weights=wgt.ravel(), minlength=SIG_N * SIG_N)
+    for ch in range(3):
+        sums[:, ch] = np.bincount(cell.ravel(), weights=(rgb8[..., ch] * wgt).ravel(), minlength=SIG_N * SIG_N)
+    mask = 0
+    out = np.zeros((SIG_N * SIG_N, 3), np.uint8)
+    for i in range(SIG_N * SIG_N):
+        if cnt[i] > 0:
+            mask |= 1 << i
+            out[i] = np.clip(sums[i] / cnt[i] + 0.5, 0, 255).astype(np.uint8)
+    return mask, out
+
+
+def _write_sig_file(work, pack, items):
+    """pack\\sigs.txt from (pid, kind, alpha key or None) items. Pictures of
+    the same size, kind and alpha key whose signatures are within 1 level of
+    one already written are the same picture (duplicates across archives)
+    and are left out, so they do not tie in the hook's lookup."""
+    man = _manifest(work)
+    groups = {}
+    lines = []
+    for pid, kind, akey in sorted(items):
+        if pid not in man["items"]:
+            continue
+        rgb8, a = load_src(work, pid)
+        e = man["items"][pid]
+        mask, sig = signature(rgb8, a if e["alpha"] != "none" else None)
+        g = groups.setdefault((e["w"], e["h"], kind, akey), [])
+        v = sig.astype(np.float32).ravel()
+        if any(m == mask and np.abs(o - v).mean() < 1.0 for m, o in g):
+            continue
+        g.append((mask, v))
+        lines.append(f"{pid}.dds {e['w']} {e['h']} {kind} {'-' if akey is None else f'{akey:016x}'} "
+                     f"{mask:016x} {sig.tobytes().hex()}")
+    with open(os.path.join(pack, "sigs.txt"), "w") as f:
+        f.write("# MW4 upscaled textures (issue #69): colour signatures, see tools/hdtextures/build.py write_sigs\n")
+        f.writelines(line + "\n" for line in lines)
+    print(f"sigs: {len(lines)} pictures in {pack}", flush=True)
+
+
+def write_sigs(work, pack, entries, cutouts=frozenset()):
+    """pack\\sigs.txt, for the hook's second lookup. For some pilots the game
+    uploads every texture with its tone changed (2026-12-04: about gamma 1.1
+    darker; alpha unchanged), so no exact key matches. One line per picture:
+        <file> <w> <h> <o|a|c> <alpha key hex or -> <mask hex> <hex 8x8 RGB>
+    8 x 8 average colours over the drawn texels, and the cells that have any.
+    The hook fits a gain and gamma per candidate of the same size and alpha
+    key and takes a clear best fit (hdtex_pack.cpp FindBySignature)."""
+    _write_sig_file(work, pack, [(pid, "o" if akey is None else ("c" if pid in cutouts else "a"), akey)
+                                 for pid, _, akey in entries])
+
+
+def cmd_sigs(work, pack):
+    """sigs.txt for an existing pack (also a merged one), from its index.txt."""
+    items = set()
+    for line in open(os.path.join(pack, "index.txt")):
+        f = line.split()
+        if len(f) < 3 or line.startswith("#"):
+            continue
+        items.add((f[1][:-4], f[2], int(f[3], 16) if len(f) > 3 else None))
+    _write_sig_file(work, pack, items)
 
 
 def write_camo(work, pack, done):
@@ -809,8 +973,18 @@ def cmd_finish(work, pack, ai, texconv, jobs, tc_jobs, opts=None, only=None):
     print(f"{len(raws)} textures, {len(failed)} failed", flush=True)
     for uid, err in failed[:20]:
         print("  failed:", uid, err)
-    write_index(work, pack, entries)
+    # Cut-out sprites (smooth alpha on every level, cut at one half by the
+    # hook; owner 2026-12-04: far trees still showed the original's steps).
+    cutouts = set()
+    if opts.get("sprite_dir") and opts.get("alpha_blur"):
+        for u, k in us:
+            if k == "single" and is_sprite_unit(man, u):
+                top = mip_top(work, man, u, opts["sprite_dir"])
+                if man["items"][u]["alpha"] == "binary" or (top and man["items"][top]["alpha"] == "binary") or                         VEG_RE.search(man["items"][u]["names"][0]):
+                    cutouts.add(u)
+    write_index(work, pack, entries, cutouts)
     write_camo(work, pack, {pid for pid, _, _ in entries})
+    write_sigs(work, pack, entries, cutouts)
     # BC7 with the mips kept (texconv uses the input's mip chain). Several
     # texconv processes at once: one process compresses its files one by
     # one and leaves most of the GPU idle. Resumable: done files are skipped.
@@ -869,11 +1043,18 @@ def main():
     p.add_argument("--raw-dir", default="dds-raw", help="uncompressed dds folder (work folder)")
     p.add_argument("--only", help="scope file: upscale units, one per line")
     p.add_argument("--model-alpha", action="store_true", help="alpha from out-alpha where there is one")
+    p.add_argument("--sprite-dir", default=None, help="colour of cut-out sprites from this model output folder")
+    p.add_argument("--alpha-blur", type=float, default=0.0, help="soften sprite alpha before the cut (4x px)")
+    p.add_argument("--alpha-source", type=float, default=0.0,
+                   help="cut-out outline from the original alpha softened by this many texels (0: the model's)")
     p.add_argument("--boost", action="append", default=[],
                    help="fine/sigma[/clarity/sigma]: strengthen the detail model's detail; repeated: tried in turn")
     p = sub.add_parser("prepare-alpha"); p.add_argument("work"); p.add_argument("--only")
+    p = sub.add_parser("sigs"); p.add_argument("work"); p.add_argument("pack")
     a = ap.parse_args()
-    if a.cmd == "prepare-alpha":
+    if a.cmd == "sigs":
+        cmd_sigs(a.work, a.pack)
+    elif a.cmd == "prepare-alpha":
         cmd_prepare_alpha(a.work, read_only(a.only))
     elif a.cmd == "extract":
         cmd_extract(a.game, a.work, a.jobs)
@@ -886,7 +1067,9 @@ def main():
     else:
         cmd_finish(a.work, a.pack, a.ai, a.texconv, a.jobs, a.tc_jobs,
                    {"detail_dir": a.detail_dir, "sky_dir": a.sky_dir, "raw_dir": a.raw_dir,
-                    "model_alpha": a.model_alpha, "boosts": [tuple(float(v) for v in b.split("/")) for b in a.boost]}, read_only(a.only))
+                    "model_alpha": a.model_alpha, "boosts": [tuple(float(v) for v in b.split("/")) for b in a.boost],
+                    "sprite_dir": a.sprite_dir, "alpha_blur": a.alpha_blur,
+                    "alpha_source": a.alpha_source}, read_only(a.only))
 
 
 if __name__ == "__main__":

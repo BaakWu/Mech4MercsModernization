@@ -14,7 +14,11 @@
 // lookup keys against the extracted textures.
 #include <windows.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
@@ -34,6 +38,7 @@ constexpr uint64_t kK = 0x9E3779B97F4A7C15ull;
 struct IndexEntry {
     std::wstring file;
     bool alpha;
+    bool cutout;  // index flag 'c': smooth alpha on every level, cut at one half
     bool has_akey;  // index lines "<key> <file> a <alpha key>"
     uint64_t akey;
 };
@@ -49,14 +54,67 @@ struct CamoPicture {
 std::vector<POINT> g_camo_points;
 std::vector<CamoPicture> g_camo_bases, g_camo_skins;
 
+// Composited terrain (compost\<map>\compost.txt, tools/hdtextures/compost.py):
+// the game blends the ground near the camera at run time, one tile of a
+// 32 x 32 grid at a time; such a tile is recognised by its baked page block
+// (sig: 8 x 8 RGB) and blended again from the upscaled layers.
+struct CompostPic {
+    std::wstring file;
+    ID3D11ShaderResourceView* srv = nullptr;
+    bool tried = false;
+};
+struct CompostStep {
+    int kind;  // 0 background, 1 layer, 2 light
+    int colour, mask;
+    float x0, y0, x1, y1, offset;
+};
+constexpr int kSig = 8 * 8 * 3;
+struct CompostMap {
+    std::string name;
+    std::wstring dir;
+    int tiles = 32;
+    float units = 8192;
+    float tint[3] = {1, 1, 1};
+    std::vector<CompostPic> pics;
+    std::vector<CompostStep> steps;
+    std::vector<std::array<float, kSig>> sig;  // index ty * tiles + tx
+    std::vector<std::array<float, 3>> sig_mean;
+};
+std::vector<CompostMap> g_compost;
+
+// Colour signatures (sigs.txt, tools/hdtextures/build.py write_sigs): the
+// second lookup when the exact key misses. For some pilots the game uploads
+// every texture with its tone changed (2026-12-04: about gamma 1.09 darker,
+// alpha unchanged), so no key matches; the 8 x 8 average colours still
+// identify the picture once a gain and gamma are fitted.
+constexpr int kSigCells = 64;
+struct SigEntry {
+    std::wstring file;
+    char kind;  // 'o' opaque, 'a' alpha, 'c' cut-out
+    bool has_akey;
+    uint64_t akey;
+    uint64_t mask;
+    uint8_t v[kSigCells * 3];
+};
+std::vector<SigEntry> g_sigs;
+std::unordered_map<uint64_t, std::vector<int>> g_sigs_by_size;  // (w << 16) | h
+std::unordered_map<uint64_t, int> g_sig_seen;                    // upload key ^ alpha key -> entry or -1
+struct SessionTone {
+    bool known = false;
+    float gain = 1.0f, gamma = 1.0f;
+    std::vector<float> gains, gammas;
+} g_tone;
+
 struct Loaded {
     ID3D11ShaderResourceView* srv = nullptr;
     int users = 0;
     uint64_t bytes = 0;
     bool alpha = false;
+    bool cutout = false;
 };
 
 bool g_init = false;
+float g_terrain_bias = 0.0f;  // [graphics] hd_terrain_lod_bias
 bool g_pack = false;    // index loaded
 bool g_shown = true;    // HD copies drawn (the hotkey flips it)
 bool g_dump = false;
@@ -136,8 +194,9 @@ void LoadIndex() {
                     ++name_end;
                 }
                 std::string file(name, name_end);
-                const bool alpha = name_end + 1 < eol && name_end[1] == 'a';
-                IndexEntry e{std::wstring(file.begin(), file.end()), alpha, false, 0};
+                const bool cutout = name_end + 1 < eol && name_end[1] == 'c';
+                const bool alpha = cutout || (name_end + 1 < eol && name_end[1] == 'a');
+                IndexEntry e{std::wstring(file.begin(), file.end()), alpha, cutout, false, 0};
                 if (alpha && name_end + 3 < eol && name_end[2] == ' ') {
                     char* akey_end = nullptr;
                     e.akey = _strtoui64(name_end + 3, &akey_end, 16);
@@ -248,6 +307,131 @@ void LoadCamo() {
         g_camo_bases.size(), g_camo_skins.size(), g_camo_points.size());
 }
 
+int HexByte(const char* p);
+
+void LoadSigs() {
+    std::vector<BYTE> text;
+    if (!ReadFileAll(g_dir + L"sigs.txt", &text)) {
+        return;
+    }
+    text.push_back(0);
+    char* save = nullptr;
+    for (char* line = strtok_s(reinterpret_cast<char*>(text.data()), "\r\n", &save); line;
+         line = strtok_s(nullptr, "\r\n", &save)) {
+        if (line[0] == '#') {
+            continue;
+        }
+        char file[64] = {}, kind[4] = {}, akey[24] = {}, mask[24] = {};
+        int w = 0, h = 0, n = 0;
+        if (sscanf_s(line, "%63s %d %d %3s %23s %23s %n", file, 64, &w, &h, kind, 4, akey, 24, mask, 24, &n) < 6 ||
+            strlen(line + n) < kSigCells * 6) {
+            continue;
+        }
+        SigEntry e;
+        e.file = std::wstring(file, file + strlen(file));
+        e.kind = kind[0];
+        e.has_akey = akey[0] != '-';
+        e.akey = e.has_akey ? _strtoui64(akey, nullptr, 16) : 0;
+        e.mask = _strtoui64(mask, nullptr, 16);
+        for (int i = 0; i < kSigCells * 3; ++i) {
+            e.v[i] = static_cast<uint8_t>(HexByte(line + n + i * 2));
+        }
+        g_sigs_by_size[(static_cast<uint64_t>(w) << 16) | static_cast<uint64_t>(h)].push_back(
+            static_cast<int>(g_sigs.size()));
+        g_sigs.push_back(std::move(e));
+    }
+    Log("hdtex: %zu colour signatures\n", g_sigs.size());
+}
+
+void LoadCompost() {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((g_dir + L"compost\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') {
+            continue;
+        }
+        CompostMap m;
+        m.dir = g_dir + L"compost\\" + fd.cFileName + L"\\";
+        std::vector<BYTE> text;
+        if (!ReadFileAll(m.dir + L"compost.txt", &text)) {
+            continue;
+        }
+        text.push_back(0);
+        char* save = nullptr;
+        for (char* line = strtok_s(reinterpret_cast<char*>(text.data()), "\r\n", &save); line;
+             line = strtok_s(nullptr, "\r\n", &save)) {
+            char word[16] = {}, a[64] = {}, b[16] = {};
+            if (sscanf_s(line, "%15s", word, 16) != 1 || word[0] == '#') {
+                continue;
+            }
+            const std::string w = word;
+            if (w == "map") {
+                sscanf_s(line, "%*s %63s", a, 64);
+                m.name = a;
+            } else if (w == "size") {
+                sscanf_s(line, "%*s %f %d", &m.units, &m.tiles);
+            } else if (w == "tint") {
+                sscanf_s(line, "%*s %f %f %f", &m.tint[0], &m.tint[1], &m.tint[2]);
+            } else if (w == "pic") {
+                int i = -1;
+                if (sscanf_s(line, "%*s %d %63s %15s", &i, a, 64, b, 16) == 3 && i >= 0 && i < 256) {
+                    if (m.pics.size() <= static_cast<size_t>(i)) {
+                        m.pics.resize(i + 1);
+                    }
+                    m.pics[i].file = m.dir + std::wstring(a, a + strlen(a));
+                }
+            } else if (w == "bg") {
+                CompostStep st{0, -1, -1, 0, 0, m.units, m.units, 0};
+                sscanf_s(line, "%*s %d", &st.colour);
+                m.steps.push_back(st);
+            } else if (w == "layer") {
+                CompostStep st{1, -1, -1, 0, 0, 0, 0, 0};
+                int size = 0;
+                sscanf_s(line, "%*s %d %d %f %f %f %f %f %d", &st.colour, &st.mask, &st.x0, &st.y0, &st.x1,
+                         &st.y1, &st.offset, &size);
+                st.offset = size > 0 ? st.offset / size : 0;
+                m.steps.push_back(st);
+            } else if (w == "light") {
+                CompostStep st{2, -1, -1, 0, 0, m.units, m.units, 0};
+                int size = 0;
+                sscanf_s(line, "%*s %d %f %d", &st.colour, &st.offset, &size);
+                st.offset = size > 0 ? st.offset / size : 0;
+                m.steps.push_back(st);
+            } else if (w == "sig") {
+                int tx = -1, ty = -1, n = 0;
+                if (sscanf_s(line, "%*s %d %d %n", &tx, &ty, &n) < 2 || tx < 0 || ty < 0 || tx >= m.tiles ||
+                    ty >= m.tiles) {
+                    continue;
+                }
+                const char* hex = line + n;
+                if (strlen(hex) < kSig * 2) {
+                    continue;
+                }
+                if (m.sig.empty()) {
+                    m.sig.resize(static_cast<size_t>(m.tiles) * m.tiles);
+                    m.sig_mean.resize(m.sig.size());
+                }
+                auto& sg = m.sig[static_cast<size_t>(ty) * m.tiles + tx];
+                auto& mean = m.sig_mean[static_cast<size_t>(ty) * m.tiles + tx];
+                mean = {0, 0, 0};
+                for (int i = 0; i < kSig; ++i) {
+                    sg[i] = static_cast<float>(HexByte(hex + i * 2));
+                    mean[i % 3] += sg[i] / (kSig / 3);
+                }
+            }
+        }
+        if (!m.name.empty() && !m.steps.empty() && !m.sig.empty() && m.units == 8192.0f) {
+            Log("hdtex: terrain compositing for %s: %zu pictures, %zu steps\n", m.name.c_str(), m.pics.size(),
+                m.steps.size());
+            g_compost.push_back(std::move(m));
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 void Init() {
     if (g_init) {
         return;
@@ -279,10 +463,17 @@ void Init() {
         }
     }
     g_shown = GetPrivateProfileIntW(L"graphics", L"hd_textures_shown", 1, ini.c_str()) != 0;
+    {
+        wchar_t bias[32] = {};
+        GetPrivateProfileStringW(L"graphics", L"hd_terrain_lod_bias", L"0", bias, 32, ini.c_str());
+        g_terrain_bias = static_cast<float>(_wtof(bias));
+    }
     if (GetPrivateProfileIntW(L"graphics", L"hd_textures", 0, ini.c_str()) != 0) {
         LoadIndex();
         if (g_pack) {
             LoadCamo();
+            LoadCompost();
+            LoadSigs();
         }
     }
     Log("hdtex: %s, shown %d, key %ls%s\n", g_pack ? "pack loaded" : "no pack", g_shown ? 1 : 0, key,
@@ -419,6 +610,10 @@ void Unuse(GpuTexture* t) {
     t->hd = nullptr;
     t->hd_key = 0;
     t->hd_alpha = false;
+    t->hd_terrain = false;
+    t->hd_cutout = false;
+    t->hd_gain = 1.0f;
+    t->hd_gamma = 1.0f;
 }
 
 void Stats() {
@@ -505,7 +700,7 @@ uint64_t NameKey(const std::wstring& s) {
 
 // Shares the cached copy |key| with |t|, making it with |make| first.
 template <class Make>
-bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* what) {
+bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* what, bool cutout = false) {
     auto it = g_loaded.find(key);
     if (it == g_loaded.end()) {
         Loaded l;
@@ -518,6 +713,7 @@ bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* w
             return false;
         }
         l.alpha = alpha;
+        l.cutout = cutout;
         g_bytes += l.bytes;
         it = g_loaded.emplace(key, l).first;
     }
@@ -525,6 +721,7 @@ bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* w
     t->hd = it->second.srv;
     t->hd_key = key;
     t->hd_alpha = it->second.alpha;
+    t->hd_cutout = it->second.cutout;
     return true;
 }
 
@@ -532,6 +729,7 @@ struct PaintedSkin {
     const CamoPicture* base = nullptr;
     const CamoPicture* camo = nullptr;
     double error = 0.0;
+    float offset[3] = {0, 0, 0};  // the game's skin minus base + camouflage, per channel (0..255)
 };
 
 // Is the upload a skin the game painted (camouflage where the base is
@@ -539,6 +737,23 @@ struct PaintedSkin {
 // base where the base is opaque, then with every camouflage where the best
 // base is transparent, then the mix at all points. Errors are mean absolute
 // differences per channel; the game's 16-bit skins are within about 3.
+// Mean of the best-fitting share of point errors (owner, 2026-12-04: the
+// player's Mad Cat carries the pilot's insignia, painted into the skin, and
+// failed the plain mean; the insignia is put back from the game's skin when
+// the skin is painted again, see Paint).
+double Trimmed(std::vector<int>& e) {
+    if (e.empty()) {
+        return 1e9;
+    }
+    const size_t keep = e.size() * 85 / 100 > 0 ? e.size() * 85 / 100 : e.size();
+    std::nth_element(e.begin(), e.begin() + (keep - 1), e.end());
+    long sum = 0;
+    for (size_t i = 0; i < keep; ++i) {
+        sum += e[i];
+    }
+    return sum / (3.0 * keep);
+}
+
 PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
     constexpr double kLimit = 8.0;
     constexpr int kMinPoints = 24;
@@ -561,26 +776,49 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
         return abs(u[i * 3] - v[0]) + abs(u[i * 3 + 1] - v[1]) + abs(u[i * 3 + 2] - v[2]);
     };
     const CamoPicture* base = nullptr;
-    double base_e = 1e9;
+    double base_e = 1e9, base_second = 1e9;
     for (const CamoPicture& b : g_camo_bases) {
         if (b.level != level || b.size != w) {
             continue;
         }
-        long sum = 0;
-        int count = 0;
+        // A pilot's skins can be uniformly darker or lighter (owner's pilot,
+        // 2026-12-04: about 9 levels darker on every channel, same contrast):
+        // the fit allows one offset per channel.
+        long dsum[3] = {0, 0, 0};
+        int dn = 0;
         for (size_t i = 0; i < n; ++i) {
             if (b.v[i * 4 + 3] >= 250) {
-                sum += diff(i, &b.v[i * 4]);
-                ++count;
+                for (int k = 0; k < 3; ++k) {
+                    dsum[k] += u[i * 3 + k] - b.v[i * 4 + k];
+                }
+                ++dn;
             }
         }
-        const double e = count >= kMinPoints ? sum / (3.0 * count) : 1e9;
+        int off[3] = {0, 0, 0};
+        for (int k = 0; k < 3 && dn; ++k) {
+            const int o = static_cast<int>(dsum[k] / dn);
+            off[k] = o < -24 ? -24 : (o > 24 ? 24 : o);
+        }
+        std::vector<int> errs;
+        for (size_t i = 0; i < n; ++i) {
+            if (b.v[i * 4 + 3] >= 250) {
+                errs.push_back(abs(u[i * 3] - b.v[i * 4] - off[0]) + abs(u[i * 3 + 1] - b.v[i * 4 + 1] - off[1]) +
+                               abs(u[i * 3 + 2] - b.v[i * 4 + 2] - off[2]));
+            }
+        }
+        const double e = errs.size() >= static_cast<size_t>(kMinPoints) ? Trimmed(errs) : 1e9;
         if (e < base_e) {
+            base_second = base_e;
             base_e = e;
             base = &b;
+        } else if (e < base_second) {
+            base_second = e;
         }
     }
-    if (!base || base_e > kLimit) {
+    // The base where it is opaque must fit closely and clearly better than any
+    // other (with the trimmed mean, loose fits matched terrain tiles to a
+    // Sunder skin, 2026-12-04).
+    if (!base || base_e > 4.0 || base_second < base_e * 1.5) {
         return none;
     }
     // The camouflage whose mix with the base fits best at every point. (Not
@@ -589,29 +827,45 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
     // transparent, and a camouflage fitted on those alone was refused.)
     const CamoPicture* camo = nullptr;
     double camo_e = 1e9;
+    float camo_off[3] = {0, 0, 0};
     for (const CamoPicture& c : g_camo_skins) {
         if (c.level != level || c.size != w) {
             continue;
         }
-        long sum = 0;
+        std::vector<int> mixes(n * 3);
+        long dsum[3] = {0, 0, 0};
         for (size_t i = 0; i < n; ++i) {
             const int a = base->v[i * 4 + 3];
-            BYTE mix[3];
             for (int k = 0; k < 3; ++k) {
-                mix[k] = static_cast<BYTE>((c.v[i * 3 + k] * (255 - a) + base->v[i * 4 + k] * a + 127) / 255);
+                mixes[i * 3 + k] = (c.v[i * 3 + k] * (255 - a) + base->v[i * 4 + k] * a + 127) / 255;
+                dsum[k] += u[i * 3 + k] - mixes[i * 3 + k];
             }
-            sum += diff(i, mix);
         }
-        const double e = sum / (3.0 * n);
+        int off[3];
+        for (int k = 0; k < 3; ++k) {
+            const int o = static_cast<int>(dsum[k] / static_cast<long>(n));
+            off[k] = o < -24 ? -24 : (o > 24 ? 24 : o);
+        }
+        std::vector<int> errs(n);
+        for (size_t i = 0; i < n; ++i) {
+            errs[i] = abs(u[i * 3] - mixes[i * 3] - off[0]) + abs(u[i * 3 + 1] - mixes[i * 3 + 1] - off[1]) +
+                      abs(u[i * 3 + 2] - mixes[i * 3 + 2] - off[2]);
+        }
+        const double e = Trimmed(errs);
         if (e < camo_e) {
             camo_e = e;
             camo = &c;
+            for (int k = 0; k < 3; ++k) {
+                camo_off[k] = static_cast<float>(off[k]);
+            }
         }
     }
     if (!camo || camo_e > kLimit) {
         return none;
     }
-    return {base, camo, camo_e};
+    PaintedSkin found{base, camo, camo_e};
+    memcpy(found.offset, camo_off, sizeof(camo_off));
+    return found;
 }
 
 UINT ViewWidth(ID3D11ShaderResourceView* v) {
@@ -632,14 +886,15 @@ UINT ViewWidth(ID3D11ShaderResourceView* v) {
 }
 
 // The painted skin again, from the upscaled base and camouflage.
-ID3D11ShaderResourceView* Paint(const PaintedSkin& skin, uint64_t* bytes) {
+ID3D11ShaderResourceView* Paint(const PaintedSkin& skin, ID3D11ShaderResourceView* game, UINT game_size,
+                                uint64_t* bytes) {
     uint64_t unused = 0;
     ID3D11ShaderResourceView* base = LoadDds(g_dir + skin.base->dds, &unused);
     ID3D11ShaderResourceView* camo = LoadDds(g_dir + skin.camo->dds, &unused);
     ID3D11ShaderResourceView* out = nullptr;
     if (base && camo) {
         const UINT wb = ViewWidth(base), wc = ViewWidth(camo);
-        out = ComposeCamo(camo, base, wb > wc ? wb : wc, bytes);
+        out = ComposeCamo(camo, base, wb > wc ? wb : wc, game, game_size, skin.offset, bytes);
     }
     if (base) {
         base->Release();
@@ -648,6 +903,299 @@ ID3D11ShaderResourceView* Paint(const PaintedSkin& skin, uint64_t* bytes) {
         camo->Release();
     }
     return out;
+}
+
+struct TerrainTile {
+    CompostMap* map = nullptr;
+    int tx = 0, ty = 0;
+    float gain[3] = {1, 1, 1};  // the game's tile against its baked page block
+    double error = 0;
+    explicit operator bool() const { return map != nullptr; }
+};
+
+// Is the upload a terrain tile the game composited? Its 8 x 8 average colours
+// against every tile's baked page block, a gain per channel allowed (the
+// game's run-time light is a little darker than the bake). Taken only when
+// one tile fits clearly best.
+TerrainTile FindTerrain(const BYTE* bgra, int w, int h) {
+    TerrainTile none;
+    if (g_compost.empty() || w != h || (w != 128 && w != 256)) {
+        return none;
+    }
+    std::array<float, kSig> u{};
+    float um[3] = {0, 0, 0};
+    const int cell = w / 8;
+    for (int y = 0; y < w; ++y) {
+        const BYTE* row = bgra + static_cast<size_t>(y) * w * 4;
+        for (int x = 0; x < w; ++x) {
+            const int i = ((y / cell) * 8 + x / cell) * 3;
+            u[i] += row[x * 4 + 2];
+            u[i + 1] += row[x * 4 + 1];
+            u[i + 2] += row[x * 4];
+        }
+    }
+    const float area = static_cast<float>(cell * cell);
+    for (int i = 0; i < kSig; ++i) {
+        u[i] /= area;
+        um[i % 3] += u[i] / (kSig / 3);
+    }
+    TerrainTile best;
+    double best_e = 1e9, second_e = 1e9;
+    for (CompostMap& m : g_compost) {
+        for (size_t k = 0; k < m.sig.size(); ++k) {
+            const auto& sg = m.sig[k];
+            float g[3];
+            for (int c = 0; c < 3; ++c) {
+                g[c] = m.sig_mean[k][c] > 1 ? um[c] / m.sig_mean[k][c] : 1;
+            }
+            double e = 0;
+            for (int i = 0; i < kSig; ++i) {
+                e += fabs(u[i] - sg[i] * g[i % 3]);
+            }
+            e /= kSig;
+            if (e < best_e) {
+                second_e = best_e;
+                best_e = e;
+                best.map = &m;
+                best.tx = static_cast<int>(k % m.tiles);
+                best.ty = static_cast<int>(k / m.tiles);
+                memcpy(best.gain, g, sizeof(g));
+            } else if (e < second_e) {
+                second_e = e;
+            }
+        }
+    }
+    if (!best.map || best_e > 6.0 || second_e < best_e * 1.5) {
+        return none;
+    }
+    best.error = best_e;
+    return best;
+}
+
+ID3D11ShaderResourceView* MakeTerrain(const TerrainTile& tt, UINT size, uint64_t* bytes) {
+    CompostMap& m = *tt.map;
+    for (CompostPic& p : m.pics) {
+        if (!p.tried && !p.file.empty()) {
+            p.tried = true;
+            uint64_t unused = 0;
+            p.srv = LoadDds(p.file, &unused);
+            if (!p.srv) {
+                Log("hdtex: cannot load %ls\n", p.file.c_str());
+            }
+        }
+    }
+    auto view = [&](int i) { return i >= 0 && static_cast<size_t>(i) < m.pics.size() ? m.pics[i].srv : nullptr; };
+    std::vector<CompostDraw> draws;
+    draws.reserve(m.steps.size());
+    for (const CompostStep& st : m.steps) {
+        CompostDraw d{};
+        d.colour = view(st.colour);
+        d.mask = view(st.mask);
+        d.kind = st.kind;
+        d.x0 = st.x0;
+        d.y0 = st.y0;
+        d.x1 = st.x1;
+        d.y1 = st.y1;
+        d.offset = st.offset;
+        for (int c = 0; c < 3; ++c) {
+            d.tint[c] = m.tint[c] * tt.gain[c];
+        }
+        if (!d.colour || (st.kind == 1 && !d.mask)) {
+            continue;
+        }
+        draws.push_back(d);
+    }
+    const float tu = m.units / m.tiles;
+    unsigned long long b = 0;
+    ID3D11ShaderResourceView* srv =
+        ComposeTerrain(draws.data(), draws.size(), tt.tx * tu, tt.ty * tu, tu, size, &b);
+    *bytes = b;
+    return srv;
+}
+
+struct SigMatch {
+    const SigEntry* entry = nullptr;
+    float gain = 1.0f, gamma = 1.0f;
+    double error = 0;
+};
+
+// 255 * gain * (v / 255) ^ gamma for every 8-bit v.
+void ToneTable(float gain, float gamma, float* out) {
+    for (int v = 0; v < 256; ++v) {
+        out[v] = static_cast<float>(255.0 * gain * pow(v / 255.0, gamma));
+    }
+}
+
+// Mean absolute difference of the upload's cells and a picture's through a
+// tone table, over the cells both have; -1 when they share too few.
+double SigError(const SigEntry& e, const float* u, uint64_t m, const float* table) {
+    double err = 0;
+    int n = 0;
+    for (int c = 0; c < kSigCells; ++c) {
+        if (m >> c & 1) {
+            for (int k = 0; k < 3; ++k) {
+                err += fabs(u[c * 3 + k] - table[e.v[c * 3 + k]]);
+            }
+            n += 3;
+        }
+    }
+    return n < 24 ? -1.0 : err / n;
+}
+
+// The upload's 8 x 8 signature against the pack's pictures of its size (and
+// alpha key, alpha being uploaded unchanged): a gain and gamma fitted per
+// candidate (the session's once known), taken only when one fits clearly.
+// Tables keep it cheap: a few preset tones screen the candidates before the
+// fit (about a millisecond for the largest size group).
+SigMatch FindBySignature(const BYTE* bgra, int w, int h, uint64_t akey, bool flat) {
+    SigMatch none;
+    auto it = g_sigs_by_size.find((static_cast<uint64_t>(w) << 16) | static_cast<uint64_t>(h));
+    if (it == g_sigs_by_size.end() || w < 32 || h < 32) {
+        return none;
+    }
+    static float presets[5][256];
+    static float lnv[256];
+    static bool tables = false;
+    if (!tables) {
+        tables = true;
+        const float gammas[5] = {0.85f, 0.95f, 1.05f, 1.15f, 1.25f};
+        for (int i = 0; i < 5; ++i) {
+            ToneTable(1.0f, gammas[i], presets[i]);
+        }
+        for (int v = 0; v < 256; ++v) {
+            lnv[v] = v ? static_cast<float>(log(v / 255.0)) : -10.0f;
+        }
+    }
+    static float session[256];
+    static bool session_ready = false;
+    if (g_tone.known && !session_ready) {
+        ToneTable(g_tone.gain, g_tone.gamma, session);
+        session_ready = true;
+    }
+
+    double sum[kSigCells * 3] = {};
+    double cnt[kSigCells] = {};
+    for (int y = 0; y < h; ++y) {
+        const BYTE* row = bgra + static_cast<size_t>(y) * w * 4;
+        const int cy = y * 8 / h;
+        for (int x = 0; x < w; ++x) {
+            const BYTE* p = row + x * 4;
+            if (!flat && p[3] == 0) {
+                continue;
+            }
+            const int c = cy * 8 + x * 8 / w;
+            sum[c * 3] += p[2];
+            sum[c * 3 + 1] += p[1];
+            sum[c * 3 + 2] += p[0];
+            cnt[c] += 1;
+        }
+    }
+    float u[kSigCells * 3] = {};
+    float lu[kSigCells * 3] = {};
+    uint64_t umask = 0;
+    for (int c = 0; c < kSigCells; ++c) {
+        if (cnt[c] > 0) {
+            umask |= 1ull << c;
+            for (int k = 0; k < 3; ++k) {
+                u[c * 3 + k] = static_cast<float>(sum[c * 3 + k] / cnt[c]);
+                lu[c * 3 + k] = u[c * 3 + k] >= 6 ? static_cast<float>(log(u[c * 3 + k] / 255.0)) : 0.0f;
+            }
+        }
+    }
+
+    SigMatch best;
+    double best_e = 1e9, second_e = 1e9;
+    for (int idx : it->second) {
+        const SigEntry& e = g_sigs[idx];
+        if (flat ? e.has_akey : (!e.has_akey || e.akey != akey)) {
+            continue;
+        }
+        const uint64_t m = umask & e.mask;
+        double err;
+        float gain = 1.0f, gamma = 1.0f;
+        if (session_ready) {
+            err = SigError(e, u, m, session);
+            gain = g_tone.gain;
+            gamma = g_tone.gamma;
+        } else {
+            double screen = 1e9;
+            for (const float* t : presets) {
+                const double pe = SigError(e, u, m, t);
+                screen = pe >= 0 && pe < screen ? pe : screen;
+            }
+            if (screen > 16.0) {
+                continue;
+            }
+            // ln y = ln gain + gamma ln x, least squares over the brighter cells
+            double sx = 0, sy = 0, sxx = 0, sxy = 0;
+            int n = 0;
+            for (int c = 0; c < kSigCells; ++c) {
+                if (!(m >> c & 1)) {
+                    continue;
+                }
+                for (int k = 0; k < 3; ++k) {
+                    const int x = e.v[c * 3 + k];
+                    if (x < 12 || u[c * 3 + k] < 6) {
+                        continue;
+                    }
+                    sx += lnv[x];
+                    sy += lu[c * 3 + k];
+                    sxx += static_cast<double>(lnv[x]) * lnv[x];
+                    sxy += static_cast<double>(lnv[x]) * lu[c * 3 + k];
+                    ++n;
+                }
+            }
+            if (n >= 12) {
+                const double var = sxx - sx * sx / n;
+                double g = var > 0.05 ? (sxy - sx * sy / n) / var : 1.0;
+                g = g < 0.75 ? 0.75 : (g > 1.35 ? 1.35 : g);
+                double a = exp((sy - g * sx) / n);
+                a = a < 0.75 ? 0.75 : (a > 1.3 ? 1.3 : a);
+                gain = static_cast<float>(a);
+                gamma = static_cast<float>(g);
+            }
+            float table[256];
+            ToneTable(gain, gamma, table);
+            err = SigError(e, u, m, table);
+        }
+        if (err < 0) {
+            continue;
+        }
+        if (err < best_e) {
+            second_e = best_e;
+            best_e = err;
+            best.entry = &e;
+            best.gain = gain;
+            best.gamma = gamma;
+        } else if (err < second_e) {
+            second_e = err;
+        }
+    }
+    if (!best.entry) {
+        return none;
+    }
+    // Alpha keys pick out the picture almost alone; colours alone need a
+    // close fit and a clear margin.
+    const bool ok = flat ? (best_e <= (g_tone.known ? 4.0 : 2.5) && second_e >= best_e * 2.0)
+                         : (best_e <= 8.0 && second_e >= best_e * 1.5);
+    if (!ok) {
+        return none;
+    }
+    best.error = best_e;
+    if (!g_tone.known && !flat && best_e <= 4.0) {
+        g_tone.gains.push_back(best.gain);
+        g_tone.gammas.push_back(best.gamma);
+        if (g_tone.gains.size() >= 5) {
+            std::vector<float> a = g_tone.gains, g = g_tone.gammas;
+            std::nth_element(a.begin(), a.begin() + a.size() / 2, a.end());
+            std::nth_element(g.begin(), g.begin() + g.size() / 2, g.end());
+            g_tone.gain = a[a.size() / 2];
+            g_tone.gamma = g[g.size() / 2];
+            g_tone.known = true;
+            Log("hdtex: the game's texture tone this session: gain %.3f, gamma %.3f\n", g_tone.gain, g_tone.gamma);
+        }
+    }
+    return best;
 }
 
 }  // namespace
@@ -692,7 +1240,8 @@ void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int
     int amin = 255, amax = 0;
     const uint64_t akey = AlphaKey(bgra, w, h, w * 4, &amin, &amax);
     const IndexEntry* found = g_pack ? Find(key, akey, amax - amin <= 3) : nullptr;
-    const PaintedSkin skin = found || !g_pack ? PaintedSkin() : FindPainted(bgra, w, h);
+    const TerrainTile tt = found || !g_pack ? TerrainTile() : FindTerrain(bgra, w, h);
+    const PaintedSkin skin = found || tt || !g_pack ? PaintedSkin() : FindPainted(bgra, w, h);
     if (found) {
         const uint64_t file_key = NameKey(found->file);
         if (t->hd && t->hd_key == file_key) {
@@ -701,7 +1250,7 @@ void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int
         Unuse(t);
         if (!Attach(t, file_key, found->alpha,
                     [&](uint64_t* bytes) { return LoadDds(g_dir + found->file, bytes); },
-                    found->file.c_str())) {
+                    found->file.c_str(), found->cutout)) {
             return;
         }
         ++g_hits;
@@ -711,21 +1260,96 @@ void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int
                 bpp, found->file.c_str());
         }
     } else if (skin.base) {
-        const std::wstring both = skin.base->dds + L"+" + skin.camo->dds;
+        // Keyed by the upload too: the same base and camouflage carry
+        // different insignia on different 'Mechs.
+        wchar_t up[24];
+        swprintf_s(up, L"+%016llx", static_cast<unsigned long long>(key));
+        const std::wstring both = skin.base->dds + L"+" + skin.camo->dds + up;
         const uint64_t file_key = NameKey(both);
         if (t->hd && t->hd_key == file_key) {
             return;
         }
         Unuse(t);
-        if (!Attach(t, file_key, false, [&](uint64_t* bytes) { return Paint(skin, bytes); },
+        if (!Attach(t, file_key, false, [&](uint64_t* bytes) { return Paint(skin, t->srv, t->width, bytes); },
                     both.c_str())) {
             return;
         }
         ++g_hits;
         if (!g_dumped.count(file_key)) {
             g_dumped[file_key] = true;
-            Log("hdtex: painted skin %s + %s (%dx%d, error %.1f)\n", skin.base->name.c_str(),
-                skin.camo->name.c_str(), w, h, skin.error);
+            Log("hdtex: painted skin %s + %s (%dx%d, error %.1f, offset %.0f %.0f %.0f)\n",
+                skin.base->name.c_str(), skin.camo->name.c_str(), w, h, skin.error, skin.offset[0],
+                skin.offset[1], skin.offset[2]);
+        }
+    } else if (tt) {
+        wchar_t name[128];
+        swprintf_s(name, L"compost|%hs|%d|%d|%d", tt.map->name.c_str(), tt.tx, tt.ty, w);
+        const uint64_t file_key = NameKey(name);
+        if (t->hd && t->hd_key == file_key) {
+            return;
+        }
+        Unuse(t);
+        const UINT size = static_cast<UINT>(w) * 4;
+        if (!Attach(t, file_key, false, [&](uint64_t* bytes) { return MakeTerrain(tt, size, bytes); }, name)) {
+            return;
+        }
+        t->hd_terrain = true;
+        ++g_hits;
+        static int logged = 0;
+        if (logged < 40 || g_dump) {
+            ++logged;
+            Log("hdtex: terrain tile %s %d,%d (%dx%d -> %u, error %.1f)\n", tt.map->name.c_str(), tt.tx, tt.ty, w,
+                h, size, tt.error);
+        }
+    } else if (!g_sigs.empty()) {
+        // The exact key missed: by signature (the game changed the tone).
+        const uint64_t seen_key = key ^ (akey * 0x9E3779B97F4A7C15ull);
+        auto seen = g_sig_seen.find(seen_key);
+        SigMatch sm;
+        // A surface rewritten again and again with pictures not in the pack
+        // (labels, the insignia) is skipped while the rewrites keep coming.
+        const DWORD now = GetTickCount();
+        if (now - t->sig_last > 2000) {
+            t->sig_tries = 0;
+        }
+        if (seen == g_sig_seen.end() && t->sig_tries < 8) {
+            sm = FindBySignature(bgra, w, h, akey, amax - amin <= 3);
+            t->sig_tries = sm.entry ? 0 : t->sig_tries + 1;
+            t->sig_last = now;
+            if (g_sig_seen.size() < 200000) {
+                g_sig_seen[seen_key] = sm.entry ? static_cast<int>(sm.entry - g_sigs.data()) : -1;
+            }
+            if (sm.entry) {
+                static int logged = 0;
+                if (logged < 60 || g_dump) {
+                    ++logged;
+                    Log("hdtex: by signature %ls (%dx%d, error %.1f, gain %.3f, gamma %.3f)\n", sm.entry->file.c_str(), w,
+                        h, sm.error, sm.gain, sm.gamma);
+                }
+            }
+        } else if (seen != g_sig_seen.end() && seen->second >= 0) {
+            sm.entry = &g_sigs[seen->second];
+            sm.gain = g_tone.known ? g_tone.gain : 1.0f;
+            sm.gamma = g_tone.known ? g_tone.gamma : 1.0f;
+        }
+        if (sm.entry) {
+            const uint64_t file_key = NameKey(sm.entry->file);
+            if (!(t->hd && t->hd_key == file_key)) {
+                Unuse(t);
+                const std::wstring& file = sm.entry->file;
+                if (Attach(t, file_key, sm.entry->kind != 'o', [&](uint64_t* bytes) { return LoadDds(g_dir + file, bytes); },
+                           file.c_str(), sm.entry->kind == 'c')) {
+                    t->hd_gain = sm.gain;
+                    t->hd_gamma = sm.gamma;
+                    ++g_hits;
+                }
+            }
+            return;
+        }
+        Unuse(t);
+        ++g_misses;
+        if (g_dump && w >= 16 && h >= 16) {
+            WriteDump(key, bgra, w, h, bpp);
         }
     } else {
         Unuse(t);
@@ -779,6 +1403,8 @@ void OnRelease(GpuTexture* t) {
 bool Enhanced() { return g_pack && g_shown; }
 
 bool Tracing() { return g_dump; }
+
+float TerrainLodBias() { return g_terrain_bias; }
 
 void Snapshot(GpuTexture* t, unsigned tag) {
     std::vector<BYTE> px(static_cast<size_t>(t->width) * t->height * 4);

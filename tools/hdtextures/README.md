@@ -25,6 +25,7 @@ python tools\hdtextures\build.py finish  hd-textures-work hd-textures [--ai 0.65
 | `upscale` | `realesrgan-x4plus` (the movies' model), 4x. Resumable. About 0.5 s per 256x256 texture on an R9700. |
 | `upscale --detail` | A detail model through PyTorch (`spandrel` loads it; ROCm or CUDA; bfloat16, tiled 384 px with 32 px context) into `--out` (work folder). Default `4x-PBRify-UpscalerV4` (Kim2091, CC0, DAT2, made for 2000s game textures; PBRify_Remix release v1.7.2). `--sky` does the sky panels only, `--alpha` the alpha pictures (`prepare-alpha`) into `out-alpha`, `--only <file>` a scope (one unit per line). About 1.3 s per 288x288 tile on an R9700. |
 | `prepare-alpha` | The alpha of textures with alpha as a grey picture (`in-alpha`), for `upscale --detail --alpha`. |
+| `sigs` | `sigs.txt` for an existing pack (also a merged one) from its `index.txt`: the 8x8 colour signatures the hook falls back to when the game changes a texture's tone (`finish` writes it too). |
 | `finish` | Crops, mixes the AI result with a Lanczos upscale (`--ai`, default 0.65: x4plus alone smooths grass grain away), puts the alpha back (hard cut-outs re-thresholded), builds the mip chain (alpha re-thresholded per level), texconv (BC7; BC3 with alpha, which keeps alpha 0 exact for the game's alpha test), `index.txt`, `camo.txt`. Resumable. With `--detail-dir` (and `--sky-dir` for the sky panels) the detail model's picture is used as it is wherever it passes the shrink-back check (scaled back to the original size, mean difference per channel at most 6; otherwise the x4plus mix, logged in `shrink-fallback.log`); `--model-alpha` takes the alpha from `out-alpha`; `--raw-dir` keeps a variant's uncompressed files apart; `--only` builds a pack of a scope. |
 
 Why the detail model (2026-12-04, owner: the pack was "too conservative"):
@@ -36,6 +37,31 @@ cross-hatch: those come from another model (`--sky-dir`). Alpha: Lanczos
 kept the original's pixel staircase on cut-out and mask outlines (the 'Mech
 shadow is `textures\shadowmask.tga`, 64x64, projected onto the ground and
 stretched to a few hundred pixels); 4x-UltraSharp draws them as clean edges.
+
+Sprites (`finish --sprite-dir out-ultrasharp --alpha-blur 2`, owner
+2026-12-04): textures with alpha other than the 'Mech skin bases and the
+shadow mask take their colour from 4x-UltraSharp without the fine-detail
+boost (boosted PBRify made foliage glitter); 1-bit cut-outs keep the
+upscaled alpha softened (radius 2) and smooth on every mip level, marked
+`c` in `index.txt` (the hook cuts at one half); `<name>_mipN` files are
+made from the sharpest level of the same sprite.
+
+Terrain near the camera (`compost.py`, 2026-12-04): the game composites the
+ground near the camera at run time (`options.ini` `compositing=3`, its
+"Compost" library) from each map's `textures\composttexture\*.bid` layers as
+the map's `.fgd` lists them, one tile of a 32 x 32 grid at a time (128 or
+256 px), so no file of the pack can match those tiles. `compost.py <game>
+<work> <pack> --map <map>` writes `<pack>\compost\<map>\`: the colour layers
+upscaled 4x (the detail model, fine detail x1.2, shrink-back check), the
+masks and lightmap as they are, and `compost.txt` (the recipe, a tint fitted
+against the map's baked pages, and an 8 x 8 signature of every tile's page
+block). The hook recognises a composited tile by its signature and blends it
+again on the GPU at 4x (`docs/D3D11.md`). The blend (measured on eaton01, 30
+dumped tiles rebuilt within 4-5 / 255): background colour, then the `.fgd`
+placed list in order, each colour (repeating once per tile) over the result
+through its mask (map-wide masks half a texel in; patches stretched over
+size x 256 units from their corner), times the lightmap and the tint. Every
+`.bid` level has a 1-texel border.
 
 Scoped test (owner, 2026-12-04: settle the method on one mission before the
 whole set): `hd-textures-work\scope-eaton-madcat.txt` holds the 175 units

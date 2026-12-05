@@ -78,6 +78,16 @@ struct GpuTexture {
     ID3D11ShaderResourceView* hd = nullptr;
     unsigned long long hd_key = 0;
     bool hd_alpha = false;
+    bool hd_terrain = false;  // a composited terrain tile blended again (hd_terrain_lod_bias)
+    // A cut-out sprite whose copy keeps a smooth alpha on every level: drawn
+    // with linear mips and the alpha test at one half (index flag 'c').
+    bool hd_cutout = false;
+    // The game's tone for this texture when it uploaded it changed (found by
+    // signature): the copy is drawn as gain * colour ^ gamma to match.
+    float hd_gain = 1.0f;
+    float hd_gamma = 1.0f;
+    int sig_tries = 0;  // signature lookups that found nothing (a changing texture)
+    unsigned long sig_last = 0;  // GetTickCount of the last one
 };
 
 // Device state as Direct3D 7 holds it (only what the shaders and state
@@ -111,9 +121,29 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
 void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb);
 // A new size x size texture (with mips): lerp(camo, base, base alpha), the
 // game's painted 'Mech skin (issue #69). nullptr if it cannot be made.
+// One step of the game's terrain compositing (issue #69): kind 0 the
+// background colour, 1 a colour layer through its mask over the map-unit
+// rect x0..x1, y0..y1, 2 the lightmap (colour) times tint. offset: the mask's
+// half-texel offset in uv.
+struct CompostDraw {
+    ID3D11ShaderResourceView* colour;
+    ID3D11ShaderResourceView* mask;
+    int kind;
+    float x0, y0, x1, y1;
+    float offset;
+    float tint[4];
+};
+// The composited terrain tile at map units tile_x, tile_y (tile_units
+// across) drawn again from the steps at size x size, with mips.
+ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
+                                         float tile_y, float tile_units, UINT size,
+                                         unsigned long long* bytes);
+// game: the skin the game painted (game_size across): where it differs
+// from base + camouflage (the pilot's insignia, decals) it is kept.
 ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
                                       ID3D11ShaderResourceView* base, UINT size,
-                                      unsigned long long* bytes);
+                                      ID3D11ShaderResourceView* game, UINT game_size,
+                                      const float* offset, unsigned long long* bytes);
 void ClearDepth(GpuTexture* depth, const RECT* rect, float z);
 
 HRESULT Draw(DrawState* state, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertices,
@@ -156,6 +186,9 @@ bool Enhanced();
 // [debug] tex_dump: |t| is the 'Mech shadow mask (its draws are logged).
 bool Traced(const mw4d3d11::GpuTexture* t);
 bool Tracing();  // [debug] tex_dump is on
+// [graphics] hd_terrain_lod_bias: mip bias for composited terrain tiles in the
+// upscaled mode (their fine detail fades out with distance).
+float TerrainLodBias();
 // [debug] tex_dump: writes |t|'s level 0 among the dumps (5ba9<tag>.bmp).
 void Snapshot(mw4d3d11::GpuTexture* t, unsigned tag);
 // Once per presented frame: the switch hotkey and its badge.

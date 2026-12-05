@@ -67,6 +67,10 @@ ID3D11SamplerState* g_smp_point = nullptr;
 ID3D11SamplerState* g_smp_linear = nullptr;
 ID3D11BlendState* g_blend_copy_rgb = nullptr;   // no blending, RGB only
 ID3D11BlendState* g_blend_copy_all = nullptr;   // no blending, RGBA
+ID3D11BlendState* g_blend_over_rgb = nullptr;   // src.a over, RGB only (terrain layers, #69)
+ID3D11BlendState* g_blend_mul_rgb = nullptr;    // dest * src, RGB only (terrain light, #69)
+ID3D11SamplerState* g_smp_wrap = nullptr;       // linear, repeating (terrain colour layers)
+ID3D11PixelShader* g_ps_compost = nullptr;      // terrain compositing (#69)
 ID3D11BlendState* g_blend_none = nullptr;       // writes nothing
 ID3D11DepthStencilState* g_depth_off = nullptr;
 ID3D11DepthStencilState* g_depth_always = nullptr;
@@ -88,7 +92,7 @@ struct Bound {
     D3D11_PRIMITIVE_TOPOLOGY topology;
     bool main_pipeline;
     float frame[4];
-    unsigned char stages[112];
+    unsigned char stages[128];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -105,6 +109,7 @@ cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color
 
 Texture2D tex0 : register(t0);
 Texture2D tex1 : register(t1);
+Texture2D tex2 : register(t2);
 SamplerState smp0 : register(s0);
 SamplerState smp1 : register(s1);
 
@@ -145,6 +150,7 @@ cbuffer Stages : register(b0) {
     float4 tfactor;
     float4 fog_color;
     int4 misc;  // alpha test func (0 = off), alpha ref, fog on, specular on
+    float4 tone;  // upscaled copies (issue #69): stage 0 gain, gamma; stage 1 gain, gamma
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -197,6 +203,9 @@ float4 Stage(int4 c, int4 a, float4 diff, float4 cur, float4 tex, float4 spec) {
 float4 ps_main(VSOut i) : SV_Target {
     float4 t0 = tex0.Sample(smp0, i.uv);
     float4 t1 = tex1.Sample(smp1, i.uv);
+    // The game's tone of the texture, when it changed it (issue #69)
+    if (tone.x != 1.0 || tone.y != 1.0) t0.rgb = saturate(tone.x * pow(t0.rgb, tone.y));
+    if (tone.z != 1.0 || tone.w != 1.0) t1.rgb = saturate(tone.z * pow(t1.rgb, tone.w));
     float4 cur = i.diff;
     if (s0c.x != 1) {
         cur = Stage(s0c, s0a, i.diff, cur, t0, i.spec);
@@ -244,10 +253,24 @@ float4 ps_blt(QuadOut i) : SV_Target { return tex0.Sample(smp0, i.uv); }
 float4 ps_fill(QuadOut i) : SV_Target { return quad_color; }
 // A painted 'Mech skin again from upscaled parts (issue #69): the game's own
 // mix, camouflage (tex0) where the base (tex1) is transparent.
+// quad_color: x the mip level of the upscaled pictures at the game's skin
+// size, y/z the difference band (0..1) where the game's skin (tex2) takes
+// over, w 1 when tex2 is bound: the pilot's insignia and other decals the
+// game paints into the skin stay.
 float4 ps_camo(QuadOut i) : SV_Target {
     float4 c = tex0.Sample(smp0, i.uv);
     float4 b = tex1.Sample(smp1, i.uv);
-    return float4(lerp(c.rgb, b.rgb, b.a), 1.0);
+    float3 hd = saturate(lerp(c.rgb, b.rgb, b.a) + quad_depth.yzw);
+    if (quad_color.w > 0.5) {
+        float4 cl = tex0.SampleLevel(smp0, i.uv, quad_color.x);
+        float4 bl = tex1.SampleLevel(smp1, i.uv, quad_color.x);
+        float3 lo = saturate(lerp(cl.rgb, bl.rgb, bl.a) + quad_depth.yzw);
+        float3 g = tex2.Sample(smp1, i.uv).rgb;
+        float3 d = abs(g - lo);
+        float m = smoothstep(quad_color.y, quad_color.z, max(d.r, max(d.g, d.b)));
+        hd = lerp(hd, g, m);
+    }
+    return float4(hd, 1.0);
 }
 // A 'Mech shadow again at 4x (issue #69): the game draws the silhouette into
 // a 64x64 texture with on/off alpha; stretched over the ground its pixel
@@ -270,6 +293,25 @@ float4 ps_shadow(QuadOut i) : SV_Target {
     float4 c = g0.y * (g0.x * tex0.Sample(smp0, p0) + g1.x * tex0.Sample(smp0, float2(p1.x, p0.y))) +
                g1.y * (g0.x * tex0.Sample(smp0, float2(p0.x, p1.y)) + g1.x * tex0.Sample(smp0, p1));
     return float4(c.rgb, smoothstep(0.2, 0.8, c.a));
+}
+// The game's terrain compositing (issue #69, tools/hdtextures/compost.py)
+// again at 4x. i.uv: map units (8192 across, 256 a tile). smp0 repeats,
+// smp1 clamps. quad_depth.z: 0 background, 1 layer, 2 light; quad_depth.y:
+// the mask's half-texel offset in uv. Layer: quad_color = the mask's rect
+// (x0, y0, 1 / width, 1 / height); light: quad_color.rgb = the map's tint.
+float4 ps_compost(QuadOut i) : SV_Target {
+    float kind = quad_depth.z;
+    if (kind > 1.5) {
+        float3 l = tex0.Sample(smp1, i.uv / 8192.0 + quad_depth.y).rgb;
+        return float4(l * quad_color.rgb, 1.0);
+    }
+    float2 muv = (i.uv - quad_color.xy) * quad_color.zw + quad_depth.y;
+    float3 c = tex0.Sample(smp0, i.uv / 256.0).rgb;
+    if (kind < 0.5) {
+        return float4(c, 1.0);
+    }
+    float m = tex1.Sample(smp1, muv).r;
+    return float4(c, m);
 }
 )HLSL";
 
@@ -308,6 +350,13 @@ bool CreateShaders() {
     ID3DBlob* psb = Compile(compile, "ps_blt", "ps_4_0", false);
     ID3DBlob* psl = Compile(compile, "ps_fill", "ps_4_0", false);
     ID3DBlob* psc = Compile(compile, "ps_camo", "ps_4_0", false);
+    if (ID3DBlob* psk = Compile(compile, "ps_compost", "ps_4_0", false)) {
+        if (FAILED(g_device->CreatePixelShader(psk->GetBufferPointer(), psk->GetBufferSize(), nullptr,
+                                               &g_ps_compost))) {
+            g_ps_compost = nullptr;  // only the composited terrain needs it
+        }
+        psk->Release();
+    }
     if (ID3DBlob* pss = Compile(compile, "ps_shadow", "ps_4_0", false)) {
         if (FAILED(g_device->CreatePixelShader(pss->GetBufferPointer(), pss->GetBufferSize(), nullptr,
                                                &g_ps_shadow))) {
@@ -626,6 +675,27 @@ bool CreateFixedStates() {
     if (FAILED(g_device->CreateBlendState(&blend, &g_blend_none))) {
         return false;
     }
+    {
+        D3D11_BLEND_DESC b{};
+        D3D11_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[0];
+        t.BlendEnable = TRUE;
+        t.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        t.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        t.BlendOp = D3D11_BLEND_OP_ADD;
+        t.SrcBlendAlpha = D3D11_BLEND_ZERO;
+        t.DestBlendAlpha = D3D11_BLEND_ONE;
+        t.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        t.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                  D3D11_COLOR_WRITE_ENABLE_BLUE;
+        if (FAILED(g_device->CreateBlendState(&b, &g_blend_over_rgb))) {
+            g_blend_over_rgb = nullptr;
+        }
+        t.SrcBlend = D3D11_BLEND_ZERO;
+        t.DestBlend = D3D11_BLEND_SRC_COLOR;
+        if (FAILED(g_device->CreateBlendState(&b, &g_blend_mul_rgb))) {
+            g_blend_mul_rgb = nullptr;
+        }
+    }
     D3D11_DEPTH_STENCIL_DESC depth{};
     if (FAILED(g_device->CreateDepthStencilState(&depth, &g_depth_off))) {
         return false;
@@ -655,6 +725,14 @@ bool CreateFixedStates() {
     smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     if (FAILED(g_device->CreateSamplerState(&smp, &g_smp_linear))) {
         return false;
+    }
+    {
+        D3D11_SAMPLER_DESC w = smp;
+        w.AddressU = w.AddressV = w.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        w.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(g_device->CreateSamplerState(&w, &g_smp_wrap))) {
+            g_smp_wrap = nullptr;
+        }
     }
     if (!CreateGpuTexture(GpuKind::Texture, 1, 1, 1, &g_white)) {
         return false;
@@ -758,7 +836,7 @@ void SetViewport(UINT width, UINT height) {
 
 // Draws a quad covering |rect| (pixels of a width x height target).
 void DrawQuad(const RECT& rect, UINT width, UINT height, const float* uv, const float* color,
-              float depth) {
+              float depth, const float* depth_yzw = nullptr) {
     QuadConstants q{};
     q.pos[0] = rect.left * 2.0f / width - 1.0f;
     q.pos[1] = 1.0f - rect.top * 2.0f / height;
@@ -771,6 +849,9 @@ void DrawQuad(const RECT& rect, UINT width, UINT height, const float* uv, const 
         memcpy(q.color, color, sizeof(q.color));
     }
     q.depth[0] = depth;
+    if (depth_yzw) {
+        memcpy(&q.depth[1], depth_yzw, 3 * sizeof(float));
+    }
     g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
     g_ctx->IASetInputLayout(nullptr);
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -1035,8 +1116,10 @@ bool ApplyState(DrawState* s) {
         float tfactor[4];
         float fog[4];
         int misc[4];
+        float tone[4];
     } c{};
-    static_assert(sizeof(c) == 112, "stage constants");
+    static_assert(sizeof(c) == 128, "stage constants");
+    static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
     const DWORD* t1 = s->tss[1];
     c.s0c[0] = static_cast<int>(t0[D3DTSS_COLOROP]);
@@ -1060,6 +1143,20 @@ bool ApplyState(DrawState* s) {
             c.misc[0] = 0;  // ALWAYS
         }
         c.misc[1] = static_cast<int>(s->rs[D3DRENDERSTATE_ALPHAREF] & 0xFF);
+        // A cut-out sprite's upscaled copy (issue #69) keeps a smooth alpha on
+        // every level: cut at one half, its outline is a curve at any
+        // distance (with the game's "more than 0" the soft rim would show).
+        const GpuTexture* t0tex = s->texture[0];
+        if (c.misc[0] != 0 && t0tex && t0tex->hd && t0tex->hd_cutout && mw4hdtex::Enhanced()) {
+            c.misc[0] = D3DCMP_GREATEREQUAL;
+            c.misc[1] = 128;
+        }
+    }
+    for (int stage = 0; stage < 2; ++stage) {
+        const GpuTexture* tx = s->texture[stage];
+        const bool toned = tx && tx->hd && mw4hdtex::Enhanced();
+        c.tone[stage * 2] = toned ? tx->hd_gain : 1.0f;
+        c.tone[stage * 2 + 1] = toned ? tx->hd_gamma : 1.0f;
     }
     c.misc[2] = s->rs[D3DRENDERSTATE_FOGENABLE] ? 1 : 0;
     c.misc[3] = s->rs[D3DRENDERSTATE_SPECULARENABLE] ? 1 : 0;
@@ -1098,12 +1195,24 @@ bool ApplyState(DrawState* s) {
         ID3D11SamplerState* smp;
         const DWORD mip = s->tss[stage][D3DTSS_MIPFILTER];
         const bool aniso = tex && mw4hdtex::Enhanced();
-        if (hd && (mip == D3DTFP_NONE || mip == 0 || tex->hd_alpha)) {
+        const float terrain_bias = hd && tex->hd_terrain ? mw4hdtex::TerrainLodBias() : 0.0f;
+        if (hd && (mip == D3DTFP_NONE || mip == 0 || tex->hd_alpha || tex->hd_cutout || terrain_bias != 0.0f)) {
             DWORD t[32];
             memcpy(t, s->tss[stage], sizeof(t));
-            t[D3DTSS_MIPFILTER] = tex->hd_alpha ? D3DTFP_POINT : D3DTFP_LINEAR;
+            t[D3DTSS_MIPFILTER] = tex->hd_alpha && !tex->hd_cutout ? D3DTFP_POINT : D3DTFP_LINEAR;
             t[D3DTSS_MAXMIPLEVEL] = 0;
-            smp = SamplerFor(t, aniso && !tex->hd_alpha);
+            if (tex->hd_cutout) {
+                t[D3DTSS_MAGFILTER] = D3DTFG_LINEAR;
+                t[D3DTSS_MINFILTER] = D3DTFN_LINEAR;
+            }
+            if (terrain_bias != 0.0f) {
+                // Composited terrain (issue #69): the fine detail of the 4x
+                // tile fades out with distance (owner, 2026-12-04: the middle
+                // distance read as noisy next to the original).
+                const float b = AsFloat(t[D3DTSS_MIPMAPLODBIAS]) + terrain_bias;
+                memcpy(&t[D3DTSS_MIPMAPLODBIAS], &b, sizeof(b));
+            }
+            smp = SamplerFor(t, aniso && (!tex->hd_alpha || tex->hd_cutout));
         } else {
             smp = SamplerFor(s->tss[stage], aniso && !(hd && tex->hd_alpha));
         }
@@ -1160,7 +1269,7 @@ bool RenderInit() {
         return false;
     }
     g_cb_frame = MakeConstantBuffer(16);
-    g_cb_stages = MakeConstantBuffer(112);
+    g_cb_stages = MakeConstantBuffer(128);
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
     if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||
@@ -1396,7 +1505,8 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
 
 ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
                                       ID3D11ShaderResourceView* base, UINT size,
-                                      unsigned long long* bytes) {
+                                      ID3D11ShaderResourceView* game, UINT game_size,
+                                      const float* offset, unsigned long long* bytes) {
     if (!g_ready || !g_ps_camo || !camo || !base || size == 0) {
         return nullptr;
     }
@@ -1435,13 +1545,131 @@ ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
     g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
     g_ctx->OMSetDepthStencilState(g_depth_off, 0);
     g_ctx->PSSetShader(g_ps_camo, nullptr, 0);
-    ID3D11ShaderResourceView* views[2] = {camo, base};
-    g_ctx->PSSetShaderResources(0, 2, views);
-    ID3D11SamplerState* smp[2] = {g_smp_linear, g_smp_linear};
+    ID3D11ShaderResourceView* views[3] = {camo, base, game};
+    g_ctx->PSSetShaderResources(0, 3, views);
+    // Mip levels needed (the comparison at the game's size): the repeating
+    // sampler, which has them (the plain linear one stops at level 0).
+    ID3D11SamplerState* lin = g_smp_wrap ? g_smp_wrap : g_smp_linear;
+    ID3D11SamplerState* smp[2] = {lin, lin};
     g_ctx->PSSetSamplers(0, 2, smp);
     const RECT all = {0, 0, static_cast<LONG>(size), static_cast<LONG>(size)};
     const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
-    DrawQuad(all, size, size, uv, nullptr, 0.0f);
+    // Where the game's skin differs from base + camouflage by more than
+    // 0.10..0.20 (the upscale itself stays well inside that), it is kept.
+    float lod = 0.0f;
+    for (UINT s2 = game_size; game && s2 && s2 < size; s2 *= 2) {
+        lod += 1.0f;
+    }
+    const float decal[4] = {lod, 0.10f, 0.20f, game && game_size ? 1.0f : 0.0f};
+    // The game's per-channel offset of this skin (0..255), applied to the
+    // painted picture so it is as dark or light as the game's.
+    float off[3] = {0, 0, 0};
+    for (int k = 0; k < 3 && offset; ++k) {
+        off[k] = offset[k] / 255.0f;
+    }
+    DrawQuad(all, size, size, uv, decal, 0.0f, off);
+    ID3D11ShaderResourceView* none3[3] = {};
+    g_ctx->PSSetShaderResources(0, 3, none3);
+    UnbindTextures();
+    ID3D11RenderTargetView* none = nullptr;
+    g_ctx->OMSetRenderTargets(1, &none, nullptr);
+    Invalidate();
+    g_ctx->GenerateMips(srv);
+    rtv->Release();
+    tex->Release();
+    *bytes = static_cast<unsigned long long>(size) * size * 4 * 4 / 3;
+    return srv;
+}
+
+ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
+                                         float tile_y, float tile_units, UINT size,
+                                         unsigned long long* bytes) {
+    if (!g_ready || !g_ps_compost || !g_blend_over_rgb || !g_blend_mul_rgb || !g_smp_wrap || size == 0) {
+        return nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = size;
+    desc.Height = size;
+    desc.MipLevels = 0;  // the full chain, filled by GenerateMips
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &tex))) {
+        return nullptr;
+    }
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = desc.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(g_device->CreateRenderTargetView(tex, &rd, &rtv)) ||
+        FAILED(g_device->CreateShaderResourceView(tex, nullptr, &srv))) {
+        if (rtv) {
+            rtv->Release();
+        }
+        tex->Release();
+        return nullptr;
+    }
+    const float opaque[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    g_ctx->ClearRenderTargetView(rtv, opaque);
+    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    SetViewport(size, size);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_compost, nullptr, 0);
+    ID3D11SamplerState* smp[2] = {g_smp_wrap, g_smp_linear};
+    g_ctx->PSSetSamplers(0, 2, smp);
+    const float scale = size / tile_units;  // output texels per map unit
+    for (size_t i = 0; i < count; ++i) {
+        const CompostDraw& d = draws[i];
+        // The step's part of the tile, in map units and output texels.
+        const float x0 = d.x0 > tile_x ? d.x0 : tile_x;
+        const float y0 = d.y0 > tile_y ? d.y0 : tile_y;
+        const float x1 = d.x1 < tile_x + tile_units ? d.x1 : tile_x + tile_units;
+        const float y1 = d.y1 < tile_y + tile_units ? d.y1 : tile_y + tile_units;
+        if (x1 <= x0 || y1 <= y0 || !d.colour) {
+            continue;
+        }
+        RECT r = {static_cast<LONG>((x0 - tile_x) * scale), static_cast<LONG>((y0 - tile_y) * scale),
+                  static_cast<LONG>((x1 - tile_x) * scale + 0.999f),
+                  static_cast<LONG>((y1 - tile_y) * scale + 0.999f)};
+        // uv = map units at the rect's texel edges (the rect is whole texels).
+        const float uv[4] = {tile_x + r.left / scale, tile_y + r.top / scale, tile_x + r.right / scale,
+                             tile_y + r.bottom / scale};
+        float color[4] = {0, 0, 0, 0};
+        float depth[4] = {0, d.offset, static_cast<float>(d.kind), 0};
+        ID3D11ShaderResourceView* views[2] = {d.colour, d.mask ? d.mask : g_white.srv};
+        if (d.kind == 2) {
+            memcpy(color, d.tint, sizeof(d.tint));
+            g_ctx->OMSetBlendState(g_blend_mul_rgb, nullptr, 0xFFFFFFFF);
+        } else {
+            color[0] = d.x0;
+            color[1] = d.y0;
+            color[2] = 1.0f / (d.x1 - d.x0);
+            color[3] = 1.0f / (d.y1 - d.y0);
+            g_ctx->OMSetBlendState(d.kind == 0 ? g_blend_copy_rgb : g_blend_over_rgb, nullptr, 0xFFFFFFFF);
+        }
+        g_ctx->PSSetShaderResources(0, 2, views);
+        QuadConstants q{};
+        q.pos[0] = r.left * 2.0f / size - 1.0f;
+        q.pos[1] = 1.0f - r.top * 2.0f / size;
+        q.pos[2] = r.right * 2.0f / size - 1.0f;
+        q.pos[3] = 1.0f - r.bottom * 2.0f / size;
+        memcpy(q.uv, uv, sizeof(q.uv));
+        memcpy(q.color, color, sizeof(q.color));
+        memcpy(q.depth, depth, sizeof(q.depth));
+        g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
+        g_ctx->IASetInputLayout(nullptr);
+        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        g_ctx->VSSetShader(g_vs_quad, nullptr, 0);
+        g_ctx->VSSetConstantBuffers(1, 1, &g_cb_quad);
+        g_ctx->PSSetConstantBuffers(1, 1, &g_cb_quad);
+        g_ctx->RSSetState(g_raster_quad);
+        g_ctx->Draw(4, 0);
+    }
     UnbindTextures();
     ID3D11RenderTargetView* none = nullptr;
     g_ctx->OMSetRenderTargets(1, &none, nullptr);
@@ -1627,6 +1855,34 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
             return D3D_OK;
     }
     const Vertex* tv = static_cast<const Vertex*>(data);
+    if (mw4hdtex::Tracing() && s->texture[0] && s->texture[0]->width >= 64) {
+        // [debug] tex_dump: the first draw of each texture with alpha test or
+        // blending on (cut-out sprites: how the game draws them).
+        static std::vector<const void*> seen;
+        const GpuTexture* t0 = s->texture[0];
+        const bool test = s->rs[D3DRENDERSTATE_ALPHATESTENABLE] != 0;
+        const bool blend = s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] != 0;
+        static std::vector<const void*> plain;
+        if (test && !t0->hd && t0->width == t0->height && plain.size() < 60 &&
+            std::find(plain.begin(), plain.end(), t0) == plain.end()) {
+            // An alpha-tested texture without an upscaled copy: its picture.
+            plain.push_back(t0);
+            Log("trace: alpha-tested without a copy %ux%u (%p), blend %d, %lu vertices\n", t0->width, t0->height,
+                static_cast<const void*>(t0), blend ? 1 : 0, vertex_count);
+            mw4hdtex::Snapshot(const_cast<GpuTexture*>(t0), 0x7000 + static_cast<unsigned>(plain.size()));
+        }
+        if ((test || blend) && t0->hd_alpha && seen.size() < 200 &&
+            std::find(seen.begin(), seen.end(), t0) == seen.end()) {
+            seen.push_back(t0);
+            Log("trace: alpha draw %ux%u hd %d cutout %d key %016llx: test %d func %lu ref %lu, blend %d %lu/%lu, "
+                "filter mag %lu min %lu mip %lu, lod bias %.2f max level %lu, %lu vertices\n",
+                t0->width, t0->height, t0->hd ? 1 : 0, t0->hd_cutout ? 1 : 0, t0->hd_key, test ? 1 : 0,
+                s->rs[D3DRENDERSTATE_ALPHAFUNC], s->rs[D3DRENDERSTATE_ALPHAREF], blend ? 1 : 0,
+                s->rs[D3DRENDERSTATE_SRCBLEND], s->rs[D3DRENDERSTATE_DESTBLEND], s->tss[0][D3DTSS_MAGFILTER],
+                s->tss[0][D3DTSS_MINFILTER], s->tss[0][D3DTSS_MIPFILTER],
+                AsFloat(s->tss[0][D3DTSS_MIPMAPLODBIAS]), s->tss[0][D3DTSS_MAXMIPLEVEL], vertex_count);
+        }
+    }
     g_shadow_srv = nullptr;
     if (IsMechShadow(s, tv[0]) && mw4hdtex::Enhanced()) {
         g_shadow_srv = SmoothShadow(s->texture[0]);

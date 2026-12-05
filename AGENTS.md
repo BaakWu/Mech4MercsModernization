@@ -201,6 +201,13 @@ an exception to the texture-replacement rule above, on these conditions:
   component or separate download) is a separate owner decision.
 - Owner approval of each texture category from side-by-side screenshots
   before it is enabled.
+- Owner decision (2026-12-04): anisotropic filtering (16x) is part of the
+  upscaled mode (the same switch; Classic keeps the game's own filtering),
+  an exception to the anisotropic-filtering exclusion above.
+- Owner decision (2026-12-04): the ground near the camera, which the game
+  composites at run time from its terrain layers, is composited again on
+  the GPU from upscaled copies of those same layers; replacement or
+  reinterpreted terrain art (as MW4Engine's) is not wanted.
 
 The windowed 1024x768 mode and working in-game resolution menu are
 compatibility requirements, not a visual overhaul. Keep the original 4:3
