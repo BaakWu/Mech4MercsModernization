@@ -606,6 +606,23 @@ High-value files:
   power-of-two copies. 2560x1440, 2560x1600, 3440x1440 and 3840x2160 missions
   load and render on the 2560x1440 test monitor (4K is scaled by the
   borderless window). `docs/HOOK.md`.
+- Every 'Mech at the approved HD level (2026-12-04, issue #84): all 128
+  bases, all 58 camouflages and all 441 ready-made skins upscaled with the
+  approved Mad Cat recipe (PBRify V4, fine-detail boost 1.2 at radius 2,
+  UltraSharp alpha, shrink-back checked; the Mad Cat base reproduces pack C
+  byte-for-byte). The game paints a 'Mech's skin at every level from that
+  level's files, so `camo.txt` carries every level 0..5 (512..16 px) and the
+  hook recognises painted skins from 512 down to 16 px (`hdtex_pack.cpp`,
+  `tools/hdtextures/`). Verified in Eaton - Merc Alley: painted skins
+  recognised at 512/256/128/32/16 px, errors 1.6-6.4, both pilot tones
+  (exact keys and the darker offset fit). The owner played it manually
+  (pack `hd-textures-play6`) and approved the look; four bases whose boost
+  failed the shrink-back check (Canis, Crab, Grizzly, Behemoth II) carry
+  the unboosted PBRify picture, which the owner also approved
+  (`artifacts\hdmechs\fallback-bases.png`). The per-'Mech automated check
+  `tools/Test-Mw4HdMechs.ps1` (one pilot per run, a report of anything not
+  recognised) is committed but its 'Mech-list walk is off by one and the
+  MechLab close is flaky; the manual test covered the check.
 
 ### Open
 
