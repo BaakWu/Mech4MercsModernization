@@ -45,7 +45,7 @@ struct IndexEntry {
 
 // Painted 'Mech skins (camo.txt, tools/hdtextures/build.py write_camo).
 struct CamoPicture {
-    int level;  // 0: 512, 1: 256
+    int level;  // 0: 512 .. 5: 16 (the game paints every level)
     int size;
     std::wstring dds;  // the upscaled level-0 picture
     std::string name;
@@ -289,7 +289,10 @@ void LoadCamo() {
         const size_t stride = base ? 4 : 3;
         const char* hex = line.c_str() + f[5];
         const size_t count = (line.size() - f[5]) / 2;
-        if (count != g_camo_points.size() * stride || (c.level != 0 && c.level != 1)) {
+        // Levels 0..5 (512..16 px): the game paints a 'Mech's skin at
+        // every level from that level's base and camouflage files (issue
+        // #84, checked on dumped 128/64/32/16 px skins).
+        if (count != g_camo_points.size() * stride || c.level < 0 || c.level > 5) {
             continue;
         }
         c.v.resize(count);
@@ -759,10 +762,15 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
     constexpr int kMinPoints = 24;
     PaintedSkin none;
     const size_t n = g_camo_points.size();
-    if (n == 0 || w != h || (w != 512 && w != 256)) {
+    if (n == 0 || w != h || w < 16 || w > 512 || (w & (w - 1)) != 0) {
         return none;
     }
-    const int level = w == 512 ? 0 : 1;
+    // Level 0 = 512 .. 5 = 16: the smaller skins of distant 'Mechs are
+    // painted the same way (issue #84).
+    int level = 0;
+    for (int s = 512; s > w; s >>= 1) {
+        ++level;
+    }
     std::vector<int> u(n * 3);
     for (size_t i = 0; i < n; ++i) {
         const int x = g_camo_points[i].x >> level;

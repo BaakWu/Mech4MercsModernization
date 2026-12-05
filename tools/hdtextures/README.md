@@ -87,9 +87,28 @@ other than None and Blue, which the archives carry ready-made as
 `textures\@a<mech>0.tga` with the camouflage `textures\skin<code>0.tga`:
 `skin = camo * (1 - alpha) + base * alpha` (measured 2026-12-04 on the
 Elemental with Gold and None, within the 16-bit rounding) and uploads one
-512x512 16-bit texture. The file holds each base's and camouflage's texels
-at 1024 fixed points; the hook recognises the pair from them and mixes the
-skin again from the two upscaled pictures (`docs/D3D11.md`).
+512x512 16-bit texture. It paints every level the same way from that
+level's files (checked on dumped 128/64/32/16 px skins of distant 'Mechs,
+2026-12-04, issue #84), so the file holds every level (0 = 512 .. 5 = 16)
+of each base's and camouflage's texels at 1024 fixed points, all naming
+the level-0 picture's upscaled `.dds`; the hook recognises the pair from
+them and mixes the skin again from the two upscaled pictures
+(`docs/D3D11.md`).
+
+Every 'Mech (issue #84): `scope-mechs.txt` holds every 'Mech base level 0
+(128), every camouflage level 0 (58) and every ready-made skin (441, all
+levels; most are vehicles), and is built with the same commands as the
+Eaton scope (PBRify into `out-pbrify`, UltraSharp into `out-alpha`, then
+`finish --detail-dir out-pbrify --sky-dir out-ultrasharp --model-alpha
+--boost 1.2/2 --raw-dir dds-raw-mechs --only scope-mechs.txt`). The
+result is merged over the playable pack with `merge.py` (the override's
+files and index/camo lines win) and `build.py sigs` rebuilds `sigs.txt`
+from the merged `index.txt`.
+`tools/Test-Mw4HdMechs.ps1` plays the check: every 'Mech of the Instant
+Action list with several camouflages in the MechLab, every camouflage on
+one 'Mech, and the Eaton mission, once per pilot (`-Pilot cvb`,
+`-Pilot Bubblewhip`, whose tone differs), reporting any 'Mech or
+camouflage the hook does not recognise.
 
 Checking the keys in the game: `tools\Invoke-Mw4HdTextures.ps1 -Dump`
 (`[debug] tex_dump=1`) writes every uploaded texture the pack does not have

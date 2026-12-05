@@ -63,14 +63,16 @@ SKIP_RE = re.compile(r"(^|\\)(mercsshellscripts|shell|hud|fonts?)\\", re.I)
 TERRAIN_RE = re.compile(r"textures\\maps\\(\w+)\\([a-z])([a-z])\\\1_\2\3_(\d)_(\d\d)(\d\d)\.tga$", re.I)
 SKY_RE = re.compile(r"(^|\\)sky[^\\]*\.tga$", re.I)
 # 'Mech skins painted at run time (MechLab camouflage): the game mixes the
-# 'Mech's base texture (textures\@a<mech><mip>.tga, alpha = how much of the
-# base shows) with a camouflage (textures\skin<code><mip>.tga):
+# 'Mech's base texture (textures\@a<mech><level>.tga, alpha = how much of the
+# base shows) with a camouflage (textures\skin<code><level>.tga):
 #     skin = camo * (1 - alpha) + base * alpha
 # (measured 2026-12-04 on the Elemental, Gold and None: within the 16-bit
-# rounding). camo.txt lets the hook recognise such a skin and mix it again
-# from the upscaled base and camouflage.
-CAMO_BASE_RE = re.compile(r"^textures\\@a[^\\]*([01])\.tga$", re.I)
-CAMO_SKIN_RE = re.compile(r"^textures\\skin.([01])\.tga$", re.I)
+# rounding; issue #84, on dumped 128/64/32/16 px skins: the game paints every
+# level from that level's files, so camo.txt carries every level 0..5, not
+# only 0 and 1). camo.txt lets the hook recognise such a skin and mix it
+# again from the upscaled base and camouflage.
+CAMO_BASE_RE = re.compile(r"^textures\\@a[^\\]*([0-5])\.tga$", re.I)
+CAMO_SKIN_RE = re.compile(r"^textures\\skin.([0-5])\.tga$", re.I)
 CAMO_POINTS = 1024
 
 
@@ -898,12 +900,13 @@ def write_camo(work, pack, done):
     """pack\\camo.txt: what the hook needs to recognise a skin the game
     painted (CAMO_BASE_RE / CAMO_SKIN_RE) and paint it again from the
     upscaled files. One 'points' line (CAMO_POINTS texel positions on a
-    512 grid, x,y), then per base and camouflage picture (level 0 = 512,
-    level 1 = 256: the points halved) its texels at those points:
+    512 grid, x,y), then per base and camouflage picture of every level
+    (0 = 512 .. 5 = 16; the points divided by the level's size) its texels
+    at those points:
         base <level> <size> <dds> <name> <hex r g b a per point>
         camo <level> <size> <dds> <name> <hex r g b per point>
     The dds is the upscaled level-0 picture of the same 'Mech or
-    camouflage (best detail for either level)."""
+    camouflage (best detail for every level)."""
     man = _manifest(work)
     rng = np.random.default_rng(69)
     pts = rng.integers(0, 512, (CAMO_POINTS, 2))

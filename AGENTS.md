@@ -389,6 +389,7 @@ dinput.dll / ddraw.dll          native runtime hook
 | `tools/Invoke-Mw4D3D11Compare.ps1` | Development: the same menu route on the Direct3D 7 path and the Direct3D 11 backend, raw frames compared (issue #70) |
 | `tools/hdtextures/` | Upscaled texture pack: extract, upscale, pack (issue #69; README) |
 | `tools/Invoke-Mw4HdTextures.ps1` | Development: MechLab and a mission with the upscaled textures, captured both ways; `-Dump` checks the lookup keys (issue #69) |
+| `tools/Test-Mw4HdMechs.ps1` | Development: every 'Mech of the Instant Action list with several camouflages in the MechLab (and every camouflage on one 'Mech, and the Eaton mission), once per pilot; reports any 'Mech or camouflage the pack does not recognise (issue #84) |
 | `tools/Get-Mw4InstallInfo.ps1` | Identify a build and validate options.ini |
 | `tools/Test-Mw4Manifest.ps1` | Verify files against a manifest |
 | `tools/Repair-Mw4Config.ps1` | Write a safe options.ini with backup |
