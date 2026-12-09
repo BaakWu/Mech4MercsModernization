@@ -49,6 +49,24 @@ ID3D11PixelShader* g_ps_camo = nullptr;
 ID3D11PixelShader* g_ps_shadow = nullptr;  // 'Mech shadows at 4x (issue #69)
 unsigned g_frame = 0;                      // presented frames
 ID3D11ShaderResourceView* g_shadow_srv = nullptr;  // this draw's stage-0 view
+// This draw is a small picture flat on the screen (a cursor or HUD icon):
+// drawn from the game's own texture, never an upscaled copy (owner,
+// 2026-12-09: the mission menu's cursor came up in a black box).
+bool g_flat_icon = false;
+// The last present: where the frame was shown in the window (the in-mission
+// cursor's size, below).
+HWND g_present_hwnd = nullptr;
+RECT g_present_view{};
+int g_present_w = 0, g_present_h = 0;
+// The menus' cursor, taken out of the 800x600 frame and drawn after the
+// frame is scaled, at its own size (owner, 2026-12-09: the menus' cursor was
+// twice the size of the mission menu's; keep the mission menu's).
+struct MenuCursor {
+    bool valid;
+    ID3D11ShaderResourceView* srv;
+    float x, y, w, h;  // render pixels of the 800x600 frame
+    float uv[4];
+} g_menu_cursor{};
 ID3D11InputLayout* g_layout = nullptr;
 
 ID3D11Buffer* g_cb_frame = nullptr;   // VS b0: render target size
@@ -1145,6 +1163,217 @@ struct Vertex {  // FVF 0x1C4
 #pragma pack(pop)
 static_assert(sizeof(Vertex) == 32, "vertex layout");
 
+// ---------------------------------------------------------------------------
+// [debug] light_fit (issue #71 experiment, normal mapping): the game lights
+// its vertices itself (brightness = ambient + sun . normal, Blade's lit
+// formats) and hands over screen positions. Each mission frame the sun is
+// fitted back: view-space triangle normals from screen x, y and 1 / rhw (the
+// game's fixed 90-degree horizontal field of view, 4:3 vertical), least
+// squares over the vertex-lit triangles; "up" from the unlit ground. Logged
+// every 60 frames; the picture is not changed. The sun's height above the
+// ground (asin of sun . up) must hold still while the camera turns.
+// ---------------------------------------------------------------------------
+
+struct LightFitSums {
+    double ata[4][4];
+    double aty[4];
+    double yy;
+    long tris;
+    long draws;
+    double up[3];      // area-weighted normals of the composited ground tiles
+    double up_all[3];  // of every unlit triangle (when no ground tile is drawn)
+};
+LightFitSums g_lf{};
+double g_lf_prev[4] = {};
+bool g_lf_have_prev = false;
+unsigned g_lf_frames = 0;
+// The sun smoothed over frames whose fit explains enough (r2 >= 0.4).
+double g_lf_smooth[3] = {};
+bool g_lf_have_smooth = false;
+
+bool ViewPos(const Vertex& v, double w, double h, double out[3]) {
+    if (!(v.rhw > 1e-8f)) {
+        return false;
+    }
+    const double z = 1.0 / v.rhw;
+    out[0] = (v.x - w * 0.5) * z / (w * 0.5);
+    out[1] = -(v.y - h * 0.5) * z / (h / 1.5);
+    out[2] = z;
+    return true;
+}
+
+double Brightness(DWORD c) {
+    return (((c >> 16) & 255) + ((c >> 8) & 255) + (c & 255)) / (3.0 * 255.0);
+}
+
+void LightFitDraw(const DrawState* s, const Vertex* v, DWORD count, const WORD* idx, DWORD icount) {
+    const DWORD n = idx ? icount : count;
+    if (n < 3 || !s->target) {
+        return;
+    }
+    const DWORD first = v[idx ? idx[0] : 0].diffuse & 0xFFFFFF;
+    bool lit = false;
+    for (DWORD i = 0; i < n && !lit; ++i) {
+        const DWORD k = idx ? idx[i] : i;
+        lit = k < count && (v[k].diffuse & 0xFFFFFF) != first;
+    }
+    const double w = s->target->width, h = s->target->height;
+    long used = 0;
+    for (DWORD t = 0; t + 2 < n; t += 3) {
+        double p[3][3];
+        double y = 0;
+        bool ok = true;
+        for (int k = 0; k < 3 && ok; ++k) {
+            const DWORD i = idx ? idx[t + k] : t + k;
+            ok = i < count && ViewPos(v[i], w, h, p[k]);
+            if (ok) {
+                y += Brightness(v[i].diffuse) / 3.0;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        const double e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
+        const double e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+        double nrm[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+                         e1[0] * e2[1] - e1[1] * e2[0]};
+        const double len = std::sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+        if (len < 1e-9) {
+            continue;
+        }
+        const double c[3] = {p[0][0] + p[1][0] + p[2][0], p[0][1] + p[1][1] + p[2][1],
+                             p[0][2] + p[1][2] + p[2][2]};
+        const double sign = (nrm[0] * c[0] + nrm[1] * c[1] + nrm[2] * c[2]) > 0 ? -1.0 : 1.0;
+        for (double& x : nrm) {
+            x *= sign / len;
+        }
+        if (!lit) {
+            const bool ground = s->texture[0] && s->texture[0]->hd_terrain;
+            for (int k = 0; k < 3; ++k) {
+                g_lf.up_all[k] += nrm[k] * len;
+                if (ground) {
+                    g_lf.up[k] += nrm[k] * len;
+                }
+            }
+            continue;
+        }
+        // Faces the last fit puts in the shade carry no sun term (the clamp).
+        if (g_lf_have_prev &&
+            nrm[0] * g_lf_prev[1] + nrm[1] * g_lf_prev[2] + nrm[2] * g_lf_prev[3] <= 0) {
+            continue;
+        }
+        const double x[4] = {1.0, nrm[0], nrm[1], nrm[2]};
+        for (int r = 0; r < 4; ++r) {
+            for (int q = 0; q < 4; ++q) {
+                g_lf.ata[r][q] += x[r] * x[q];
+            }
+            g_lf.aty[r] += x[r] * y;
+        }
+        g_lf.yy += y * y;
+        ++used;
+    }
+    if (used) {
+        ++g_lf.draws;
+        g_lf.tris += used;
+    }
+}
+
+void LightFitFrame() {
+    ++g_lf_frames;
+    if (g_lf.tris >= 50) {
+        double a[4][5];
+        for (int r = 0; r < 4; ++r) {
+            for (int q = 0; q < 4; ++q) {
+                a[r][q] = g_lf.ata[r][q];
+            }
+            a[r][4] = g_lf.aty[r];
+        }
+        bool ok = true;
+        for (int col = 0; col < 4 && ok; ++col) {
+            int piv = col;
+            for (int r = col + 1; r < 4; ++r) {
+                if (std::fabs(a[r][col]) > std::fabs(a[piv][col])) {
+                    piv = r;
+                }
+            }
+            if (std::fabs(a[piv][col]) < 1e-9) {
+                ok = false;
+                break;
+            }
+            for (int q = 0; q < 5; ++q) {
+                std::swap(a[col][q], a[piv][q]);
+            }
+            for (int r = 0; r < 4; ++r) {
+                if (r != col) {
+                    const double f = a[r][col] / a[col][col];
+                    for (int q = col; q < 5; ++q) {
+                        a[r][q] -= f * a[col][q];
+                    }
+                }
+            }
+        }
+        if (ok) {
+            double sol[4];
+            for (int r = 0; r < 4; ++r) {
+                sol[r] = a[r][4] / a[r][r];
+            }
+            double fit = 0;  // sol' A'A sol - 2 sol' A'y + y'y
+            for (int r = 0; r < 4; ++r) {
+                for (int q = 0; q < 4; ++q) {
+                    fit += sol[r] * g_lf.ata[r][q] * sol[q];
+                }
+                fit -= 2 * sol[r] * g_lf.aty[r];
+            }
+            const double sse = fit + g_lf.yy;
+            const double nn = static_cast<double>(g_lf.tris);
+            const double mean = g_lf.aty[0] / nn;
+            const double sst = g_lf.yy - nn * mean * mean;
+            const double r2 = sst > 1e-12 ? 1.0 - sse / sst : 0.0;
+            memcpy(g_lf_prev, sol, sizeof(sol));
+            g_lf_have_prev = true;
+            const double k = std::sqrt(sol[1] * sol[1] + sol[2] * sol[2] + sol[3] * sol[3]);
+            if (r2 >= 0.4 && k > 1e-6) {
+                for (int q = 0; q < 3; ++q) {
+                    const double d = sol[q + 1] / k;
+                    g_lf_smooth[q] = g_lf_have_smooth ? g_lf_smooth[q] * 0.9 + d * 0.1 : d;
+                }
+                g_lf_have_smooth = true;
+            }
+            const double gl = std::sqrt(g_lf.up[0] * g_lf.up[0] + g_lf.up[1] * g_lf.up[1] +
+                                        g_lf.up[2] * g_lf.up[2]);
+            const bool from_ground = gl > 1e-9;
+            if (!from_ground) {
+                memcpy(g_lf.up, g_lf.up_all, sizeof(g_lf.up));
+            }
+            if (g_lf_frames % 60 == 0) {
+                const double ul = std::sqrt(g_lf.up[0] * g_lf.up[0] + g_lf.up[1] * g_lf.up[1] +
+                                            g_lf.up[2] * g_lf.up[2]);
+                double sm_elev = -99;
+                const double sl = std::sqrt(g_lf_smooth[0] * g_lf_smooth[0] + g_lf_smooth[1] * g_lf_smooth[1] +
+                                            g_lf_smooth[2] * g_lf_smooth[2]);
+                if (g_lf_have_smooth && sl > 1e-9 && ul > 1e-9) {
+                    const double d = (g_lf_smooth[0] * g_lf.up[0] + g_lf_smooth[1] * g_lf.up[1] +
+                                      g_lf_smooth[2] * g_lf.up[2]) / (sl * ul);
+                    sm_elev = std::asin(d < -1 ? -1 : d > 1 ? 1 : d) * 57.29578;
+                }
+                Log("light: smoothed sun height %.1f deg (up from %s)\n", sm_elev,
+                    from_ground ? "ground tiles" : "all unlit");
+                double elev = -99;
+                if (k > 1e-6 && ul > 1e-9) {
+                    const double d = (sol[1] * g_lf.up[0] + sol[2] * g_lf.up[1] + sol[3] * g_lf.up[2]) / (k * ul);
+                    elev = std::asin(d < -1 ? -1 : d > 1 ? 1 : d) * 57.29578;
+                }
+                Log("light: ambient %.3f sun %.3f dir (%.3f %.3f %.3f), up (%.2f %.2f %.2f), sun height %.1f deg, "
+                    "r2 %.3f, rms %.3f, %ld triangles in %ld draws\n",
+                    sol[0], k, k > 1e-6 ? sol[1] / k : 0, k > 1e-6 ? sol[2] / k : 0, k > 1e-6 ? sol[3] / k : 0,
+                    ul > 1e-9 ? g_lf.up[0] / ul : 0, ul > 1e-9 ? g_lf.up[1] / ul : 0, ul > 1e-9 ? g_lf.up[2] / ul : 0,
+                    elev, r2, std::sqrt(sse > 0 ? sse / nn : 0), g_lf.tris, g_lf.draws);
+            }
+        }
+    }
+    g_lf = LightFitSums{};
+}
+
 constexpr DWORD kGameFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1;
 
 // Stride of a flexible vertex format, or 0 when it is not pre-transformed.
@@ -1344,14 +1573,14 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         // every level: cut at one half, its outline is a curve at any
         // distance (with the game's "more than 0" the soft rim would show).
         const GpuTexture* t0tex = s->texture[0];
-        if (c.misc[0] != 0 && t0tex && t0tex->hd && t0tex->hd_cutout && mw4hdtex::Enhanced()) {
+        if (c.misc[0] != 0 && t0tex && t0tex->hd && t0tex->hd_cutout && mw4hdtex::Enhanced() && !g_flat_icon) {
             c.misc[0] = D3DCMP_GREATEREQUAL;
             c.misc[1] = 128;
         }
     }
     for (int stage = 0; stage < 2; ++stage) {
         const GpuTexture* tx = s->texture[stage];
-        const bool toned = tx && tx->hd && mw4hdtex::Enhanced();
+        const bool toned = tx && tx->hd && mw4hdtex::Enhanced() && !g_flat_icon;
         c.tone[stage * 2] = toned ? tx->hd_gain : 1.0f;
         c.tone[stage * 2 + 1] = toned ? tx->hd_gamma : 1.0f;
     }
@@ -1383,6 +1612,10 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         GpuTexture* tex = s->texture[stage];
         bool hd = false;
         ID3D11ShaderResourceView* srv = tex ? mw4hdtex::Pick(tex, &hd) : nullptr;
+        if (tex && g_flat_icon && hd) {
+            srv = tex->srv;
+            hd = false;
+        }
         if (stage == 0 && g_shadow_srv) {
             srv = g_shadow_srv;
         }
@@ -1978,6 +2211,23 @@ void ClearDepth(GpuTexture* depth, const RECT* rect, float z) {
     Invalidate();
 }
 
+// The mouse in the pixels of the frame last presented. false: unknown, or
+// the frame is not scaled into the window (nothing to do for the cursor).
+bool MouseInFrame(float* mx, float* my) {
+    if (!g_present_hwnd || g_present_w <= 0 || g_present_h <= 0) {
+        return false;
+    }
+    const int vw = g_present_view.right - g_present_view.left;
+    const int vh = g_present_view.bottom - g_present_view.top;
+    POINT p{};
+    if (vw <= 0 || vh <= 0 || vh <= g_present_h || !GetCursorPos(&p) || !ScreenToClient(g_present_hwnd, &p)) {
+        return false;
+    }
+    *mx = static_cast<float>(p.x - g_present_view.left) * g_present_w / vw;
+    *my = static_cast<float>(p.y - g_present_view.top) * g_present_h / vh;
+    return true;
+}
+
 // A 'Mech shadow draw (issue #69): the game's 64x64 silhouette texture
 // (clamped, no copy from the pack) on ground triangles in the shadows'
 // vertex colour (white, alpha 0x66; measured 2026-12-04 with the trace).
@@ -2104,6 +2354,10 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
             return D3D_OK;
     }
     const Vertex* tv = static_cast<const Vertex*>(data);
+    if (mw4hdtex::LightFit() && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->depth &&
+        s->rs[D3DRENDERSTATE_ZENABLE] && mw4ddraw::ShellMode() == 0) {
+        LightFitDraw(s, tv, vertex_count, indices, index_count);
+    }
     if (mw4hdtex::Tracing() && s->texture[0] && s->texture[0]->width >= 64) {
         // [debug] tex_dump: the first draw of each texture with alpha test or
         // blending on (cut-out sprites: how the game draws them).
@@ -2136,9 +2390,103 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     if (IsMechShadow(s, tv[0]) && mw4hdtex::Enhanced()) {
         g_shadow_srv = SmoothShadow(s->texture[0]);
     }
+    g_flat_icon = false;
+    if (s->texture[0] && vertex_count <= 6 && tv[0].z <= 1e-3f) {
+        // The 2D interface: a quad at the front of the screen (depth 0 on
+        // every vertex), as the menus and the cursor draw (the mission
+        // menu's cursor is cut from a 256 x 256 sheet). The pack leaves the
+        // interface out; a colour-signature match there is a mistake.
+        g_flat_icon = true;
+        for (DWORD i = 1; i < vertex_count; ++i) {
+            if (tv[i].z != tv[0].z || tv[i].rhw != tv[0].rhw) {
+                g_flat_icon = false;
+                break;
+            }
+        }
+    }
+    // The menus' cursor at the mission menu's size: the interface quad of
+    // cursor size whose top-left corner is at the mouse (or that cuts the
+    // same part of the same sheet as the last one found, when the mouse
+    // moved since the game read it) is not drawn into the 800x600 frame;
+    // Present draws it into the window at its own size, its corner (the
+    // arrow's tip) where the scaled frame puts it, so clicks land where
+    // they did.
+    if (g_flat_icon && (vertex_count == 4 || vertex_count == 6) && mw4ddraw::ShellMode() != 0 &&
+        s->target && s->target->width == 800 && s->target->height == 600) {
+        float x0 = tv[0].x, x1 = tv[0].x, y0 = tv[0].y, y1 = tv[0].y;
+        float u0 = tv[0].u, u1 = tv[0].u, v0 = tv[0].v, v1 = tv[0].v;
+        for (DWORD i = 1; i < vertex_count; ++i) {
+            x0 = (std::min)(x0, tv[i].x);
+            x1 = (std::max)(x1, tv[i].x);
+            y0 = (std::min)(y0, tv[i].y);
+            y1 = (std::max)(y1, tv[i].y);
+            u0 = (std::min)(u0, tv[i].u);
+            u1 = (std::max)(u1, tv[i].u);
+            v0 = (std::min)(v0, tv[i].v);
+            v1 = (std::max)(v1, tv[i].v);
+        }
+        float mx = 0, my = 0;
+        if (x1 - x0 >= 8 && x1 - x0 <= 48 && y1 - y0 >= 8 && y1 - y0 <= 48 && MouseInFrame(&mx, &my)) {
+            // A picture counts as the cursor once it has followed the mouse
+            // to three places (an icon under the mouse never moves with
+            // it); from then on the same cut and size near the mouse is the
+            // cursor (the game read the mouse a little earlier).
+            struct Cut {
+                float uv[4], w, h;
+                bool Same(const float* o, float ow, float oh) const {
+                    return std::fabs(uv[0] - o[0]) < 1e-4f && std::fabs(uv[1] - o[1]) < 1e-4f &&
+                           std::fabs(uv[2] - o[2]) < 1e-4f && std::fabs(uv[3] - o[3]) < 1e-4f &&
+                           std::fabs(w - ow) < 0.5f && std::fabs(h - oh) < 0.5f;
+                }
+            };
+            static Cut confirmed{}, candidate{};
+            static bool have_confirmed = false;
+            static float cand_x = -1, cand_y = -1;
+            static int cand_moves = 0;
+            const float uv[4] = {u0, v0, u1, v1};
+            const float w = x1 - x0, h = y1 - y0;
+            const bool at_mouse = std::fabs(x0 - mx) <= 3.0f && std::fabs(y0 - my) <= 3.0f;
+            const bool near_mouse = std::fabs(x0 - mx) <= 64.0f && std::fabs(y0 - my) <= 64.0f;
+            bool is_cursor = have_confirmed && near_mouse && confirmed.Same(uv, w, h);
+            if (!is_cursor && at_mouse) {
+                if (candidate.Same(uv, w, h)) {
+                    if (x0 != cand_x || y0 != cand_y) {
+                        ++cand_moves;
+                    }
+                } else {
+                    candidate = Cut{{u0, v0, u1, v1}, w, h};
+                    cand_moves = 0;
+                }
+                cand_x = x0;
+                cand_y = y0;
+                if (cand_moves >= 3) {
+                    confirmed = candidate;
+                    have_confirmed = true;
+                    is_cursor = true;
+                }
+            }
+            if (is_cursor) {
+                g_menu_cursor.valid = s->texture[0]->srv != nullptr;
+                g_menu_cursor.srv = s->texture[0]->srv;  // the game's own picture
+                // Direct3D 7 pixel centres are at integers: the quad's edges
+                // are half a pixel out.
+                g_menu_cursor.x = x0 + 0.5f;
+                g_menu_cursor.y = y0 + 0.5f;
+                g_menu_cursor.w = x1 - x0;
+                g_menu_cursor.h = y1 - y0;
+                g_menu_cursor.uv[0] = u0;
+                g_menu_cursor.uv[1] = v0;
+                g_menu_cursor.uv[2] = u1;
+                g_menu_cursor.uv[3] = v1;
+                g_flat_icon = false;
+                return D3D_OK;
+            }
+        }
+    }
     bool into_twin = false;
     const bool applied = ApplyState(s, &into_twin);
     g_shadow_srv = nullptr;
+    g_flat_icon = false;
     if (!applied) {
         return D3D_OK;
     }
@@ -2398,6 +2746,9 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
         return DD_OK;
     }
     Resolve(src);
+    if (mw4hdtex::LightFit() && mw4ddraw::ShellMode() == 0) {
+        LightFitFrame();
+    }
     RECT client{};
     GetClientRect(hwnd, &client);
     if (client.right <= 0 || client.bottom <= 0 || IsIconic(hwnd)) {
@@ -2414,6 +2765,10 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     const bool same = content_w == client.right && content_h == client.bottom;
     const RECT view = same ? client : mw4ddraw::FitAspect(client.right, client.bottom, content_w,
                                                           content_h);
+    g_present_hwnd = hwnd;
+    g_present_view = view;
+    g_present_w = content_w;
+    g_present_h = content_h;
     const float black[4] = {0, 0, 0, 1};
     g_ctx->ClearRenderTargetView(g_swap.rtv, black);
     // Menus (anything but a mission) scaled like the Direct3D 7 path: Lanczos
@@ -2437,6 +2792,27 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     UnbindTextures();
     Invalidate();
     }
+    if (g_menu_cursor.valid && !same && g_menu_cursor.srv) {
+        // The menus' cursor (taken out of the frame in Draw) at its own size,
+        // its corner where the scaled frame puts it.
+        const float sx = static_cast<float>(view.right - view.left) / content_w;
+        const float sy = static_cast<float>(view.bottom - view.top) / content_h;
+        const LONG cx = view.left + static_cast<LONG>((g_menu_cursor.x - src_rect.left) * sx + 0.5f);
+        const LONG cy = view.top + static_cast<LONG>((g_menu_cursor.y - src_rect.top) * sy + 0.5f);
+        const RECT r = {cx, cy, cx + static_cast<LONG>(g_menu_cursor.w + 0.5f),
+                        cy + static_cast<LONG>(g_menu_cursor.h + 0.5f)};
+        g_ctx->OMSetRenderTargets(1, &g_swap.rtv, nullptr);
+        SetViewport(g_swap.width, g_swap.height);
+        g_ctx->OMSetBlendState(g_blend_over_rgb ? g_blend_over_rgb : g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+        g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
+        g_ctx->PSSetShaderResources(0, 1, &g_menu_cursor.srv);
+        g_ctx->PSSetSamplers(0, 1, &g_smp_point);
+        DrawQuad(r, g_swap.width, g_swap.height, g_menu_cursor.uv, nullptr, 0.0f);
+        UnbindTextures();
+        Invalidate();
+    }
+    g_menu_cursor.valid = false;
     if (!same) {
         mw4ddraw::PublishFrontendView(view, content_w, content_h);
     }

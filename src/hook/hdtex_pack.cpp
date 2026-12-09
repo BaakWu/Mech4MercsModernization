@@ -146,6 +146,7 @@ bool g_made = false;
 bool g_pack = false;    // index loaded
 bool g_shown = true;    // HD copies drawn (the hotkey flips it)
 bool g_dump = false;
+bool g_light_fit = false;  // [debug] light_fit (issue #71 experiment)
 bool g_automation = false;
 std::wstring g_dir;
 std::unordered_map<uint64_t, std::vector<IndexEntry>> g_index;
@@ -502,6 +503,7 @@ void Init() {
     const std::wstring dir = GameDir();
     const std::wstring ini = dir + L"mw4hook.ini";
     g_dump = GetPrivateProfileIntW(L"debug", L"tex_dump", 0, ini.c_str()) != 0;
+    g_light_fit = GetPrivateProfileIntW(L"debug", L"light_fit", 0, ini.c_str()) != 0;
     g_automation = GetPrivateProfileIntW(L"debug", L"automation", 0, ini.c_str()) != 0;
     if (GetPrivateProfileIntW(L"graphics", L"hd_textures", 0, ini.c_str()) == 0 && !g_dump) {
         return;
@@ -1435,6 +1437,15 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
     const uint64_t key = HdKey(bgra, w, h, w * 4);
     int amin = 255, amax = 0;
     const uint64_t akey = AlphaKey(bgra, w, h, w * 4, &amin, &amax);
+    if (amax == 0) {
+        // Wholly transparent (2026-12-09: a blank 32 x 32 cursor slot the
+        // mission menu draws; black with alpha 0, its colour signature
+        // matched an opaque black picture of the pack and drew a black box
+        // round the cursor). Nothing to upscale: never replaced.
+        Unuse(t);
+        ++g_misses;
+        return;
+    }
     const IndexEntry* found = g_pack ? Find(key, akey, amax - amin <= 3) : nullptr;
     // A composited terrain tile is opaque and is no picture of the pack. The
     // pack's pictures (its terrain pages, trees) come here when their key
@@ -1646,6 +1657,8 @@ bool Tracing() { return g_dump; }
 float TerrainLodBias() { return g_terrain_bias; }
 
 unsigned Antialias() { return g_shown ? g_antialias : 0; }
+
+bool LightFit() { return g_light_fit; }
 
 void Snapshot(GpuTexture* t, unsigned tag) {
     std::vector<BYTE> px(static_cast<size_t>(t->width) * t->height * 4);

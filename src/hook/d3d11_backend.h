@@ -211,6 +211,9 @@ float TerrainLodBias();
 // [graphics] antialias (issue #71): samples per pixel for missions while the
 // enhanced look is shown (Ctrl+F11); 0 or 1 = off (the original picture).
 unsigned Antialias();
+// [debug] light_fit (issue #71 experiment): fit the game's sun from the
+// vertex lighting of mission draws and log it (no change to the picture).
+bool LightFit();
 // [debug] tex_dump: writes |t|'s level 0 among the dumps (5ba9<tag>.bmp).
 void Snapshot(mw4d3d11::GpuTexture* t, unsigned tag);
 // Once per presented frame: the switch hotkey and its badge.
