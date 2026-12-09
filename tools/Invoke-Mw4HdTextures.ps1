@@ -38,7 +38,16 @@ param(
     [switch]$DeployBuild,
     [switch]$MadCat,
     [double]$TerrainLodBias = 0,
-    [int]$MissionSeconds = 25
+    [int]$MissionSeconds = 25,
+    # -StopAtInstantAction: capture the Instant Action screen (ia-screen.png)
+    # and stop (to find its controls). -IaCommands: automation commands run
+    # on the Instant Action screen before LAUNCH (to choose the mission;
+    # captured as ia-chosen.png).
+    [switch]$StopAtInstantAction,
+    # -Antialias N: [graphics] antialias=N (issue #71; with the enhanced look,
+    # so the -hd captures have it and the -orig ones do not).
+    [int]$Antialias = 0,
+    [string[]]$IaCommands = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -177,6 +186,7 @@ try {
     $graphics = "[graphics]`r`nbackend=d3d11`r`n"
     if ($Pack) { $graphics += "hd_textures=1`r`nhd_textures_dir=$([IO.Path]::GetFullPath($Pack))`r`n" }
     if ($TerrainLodBias) { $graphics += "hd_terrain_lod_bias=$TerrainLodBias`r`n" }
+    if ($Antialias) { $graphics += "antialias=$Antialias`r`n" }
     $debug = "[debug]`r`nautomation=1`r`n"
     if ($Dump) { $debug += "tex_dump=1`r`n" }
     Set-Content -LiteralPath $ini -Value ($text.TrimEnd() + "`r`n`r`n$graphics`r`n$debug") -NoNewline
@@ -211,6 +221,18 @@ try {
     Write-Step 'Instant Action'
     Invoke-Ui 'Main Menu > Instant Action' (Click $ui.MainInstantAction) '^shell: 1 ->' 20
     Start-Sleep -Seconds 3
+    if ($IaCommands.Count) {
+        Write-Step 'Instant Action: choosing the mission'
+        Send-Game $IaCommands
+        Start-Sleep -Seconds 2
+        Save-Shot 'ia-chosen'
+    }
+    if ($StopAtInstantAction) {
+        Send-Game @('smove 790 595', 'wait 500')
+        Save-Shot 'ia-screen'
+        Write-Step 'stopped at Instant Action'
+        return
+    }
     if ($MadCat) {
         # The player's 'Mech list: scrolled with its down arrow (75 rows),
         # back up 5: 'Mad Cat' is then the top row.

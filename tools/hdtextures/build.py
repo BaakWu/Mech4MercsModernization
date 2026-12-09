@@ -235,12 +235,34 @@ def cmd_extract(game, work, jobs):
 # prepare
 # ---------------------------------------------------------------------------
 
+HIDDEN_DETAIL = 2.0  # mean RGB step between neighbours under alpha 0; key colours measure 0-2
+
+
+def hidden_detail(rgb, a):
+    """Mean summed RGB difference between horizontal neighbours that both
+    have alpha 0 (0 for a flat key colour). Of the 1876 textures with alpha
+    0 texels, 818 measure below 2 and the rest spread from 2 to over 40."""
+    z = a == 0
+    zz = z[:, 1:] & z[:, :-1]
+    if not zz.any():
+        return 0.0
+    c = rgb.astype(np.int32)
+    return float(np.abs(c[:, 1:] - c[:, :-1]).sum(2)[zz].mean())
+
+
 def bleed(rgb, a):
     """Fills the colour of fully transparent texels from opaque neighbours
-    (push-pull), so the upscaler sees no key colour around cut-outs."""
+    (push-pull), so the upscaler sees no key colour around cut-outs. Only
+    where that colour is a flat key colour: where it holds painted detail
+    the alpha is not (only) transparency and the game draws those texels
+    (2026-12-09: the civilian car textures\\_1acbr1.tga, alpha 0 on its
+    hood, front and back, was drawn near black; the cockpit dash
+    textures\\cdash1.tga took a green wash). Kept as they are then."""
     rgb = rgb.astype(np.float32)
     w = (a > 0).astype(np.float32)
     if w.min() > 0:
+        return rgb
+    if hidden_detail(rgb, a) >= HIDDEN_DETAIL:
         return rgb
     levels = [(rgb * w[..., None], w)]
     while min(levels[-1][1].shape) > 1:
@@ -610,7 +632,14 @@ def mip_chain(rgb, a, alpha_kind_):
         if w == 1 and h == 1:
             break
         w, h = max(1, w // 2), max(1, h // 2)
-        cur = img.resize((w, h), Image.BOX if alpha_kind_ == "none" else Image.LANCZOS)
+        # Colour and alpha apart: Pillow scales RGBA premultiplied, which
+        # left every alpha-0 texel black on the smaller levels (2026-12-09:
+        # the civilian cars, whose alpha is a mask the game draws through,
+        # turned black a few metres away; level 0 was right).
+        f = Image.BOX if alpha_kind_ == "none" else Image.LANCZOS
+        rgb_s = img.convert("RGB").resize((w, h), f)
+        a_s = img.getchannel("A").resize((w, h), f)
+        cur = Image.merge("RGBA", (*rgb_s.split(), a_s))
     return levels
 
 
@@ -734,6 +763,19 @@ def _finish_one(args):
             cutout = bool(sprite and opts.get("alpha_blur") and
                           (e["alpha"] == "binary" or (top and man["items"][top]["alpha"] == "binary") or
                            VEG_RE.search(e["names"][0])))
+            if e["alpha"] == "binary" and not cutout and opts.get("binary_edge"):
+                # A 1-bit mask the game alpha-tests that is not a sprite
+                # (crane and oil rig lattices, railings; owner 2026-12-09:
+                # "stands could be anti aliased or higher resolution"): the
+                # outline from the original alpha, cubic 4x, blurred by
+                # binary_edge 4x pixels and cut at one half, so a painted
+                # staircase becomes a straight edge (3: straight braces,
+                # corners slightly rounded; UltraSharp drew lumpy edges).
+                from PIL import ImageFilter
+                _, a_src = load_src(work, pid)
+                if a_src is not None:
+                    big = Image.fromarray(a_src).resize((a_up.shape[1], a_up.shape[0]), Image.BICUBIC)
+                    a_up = np.asarray(big.filter(ImageFilter.GaussianBlur(opts["binary_edge"])))
             if e["alpha"] == "binary" and not cutout:
                 a_up = np.where(a_up >= 128, 255, 0).astype(np.uint8)
         else:
@@ -1050,6 +1092,8 @@ def main():
     p.add_argument("--alpha-blur", type=float, default=0.0, help="soften sprite alpha before the cut (4x px)")
     p.add_argument("--alpha-source", type=float, default=0.0,
                    help="cut-out outline from the original alpha softened by this many texels (0: the model's)")
+    p.add_argument("--binary-edge", type=float, default=0.0,
+                   help="1-bit masks that are not sprites: outline from the original alpha, blurred this much (4x px) and cut")
     p.add_argument("--boost", action="append", default=[],
                    help="fine/sigma[/clarity/sigma]: strengthen the detail model's detail; repeated: tried in turn")
     p = sub.add_parser("prepare-alpha"); p.add_argument("work"); p.add_argument("--only")
@@ -1072,7 +1116,7 @@ def main():
                    {"detail_dir": a.detail_dir, "sky_dir": a.sky_dir, "raw_dir": a.raw_dir,
                     "model_alpha": a.model_alpha, "boosts": [tuple(float(v) for v in b.split("/")) for b in a.boost],
                     "sprite_dir": a.sprite_dir, "alpha_blur": a.alpha_blur,
-                    "alpha_source": a.alpha_source}, read_only(a.only))
+                    "alpha_source": a.alpha_source, "binary_edge": a.binary_edge}, read_only(a.only))
 
 
 if __name__ == "__main__":

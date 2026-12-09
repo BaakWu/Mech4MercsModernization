@@ -88,6 +88,17 @@ struct GpuTexture {
     float hd_gamma = 1.0f;
     int sig_tries = 0;  // signature lookups that found nothing (a changing texture)
     unsigned long sig_last = 0;  // GetTickCount of the last one
+    // Anti-aliasing ([graphics] antialias, issue #71): a multisampled twin
+    // of a render target or depth buffer the mission draws into. Draws go to
+    // the twin; anything else that reads the target resolves it first
+    // (ms_newer), and anything that writes the target itself marks it newer
+    // (single_newer) so the next draw copies it into the twin.
+    ID3D11Texture2D* ms_tex = nullptr;
+    ID3D11RenderTargetView* ms_rtv = nullptr;
+    ID3D11DepthStencilView* ms_dsv = nullptr;
+    UINT ms_samples = 0;
+    bool ms_newer = false;
+    bool single_newer = false;
 };
 
 // Device state as Direct3D 7 holds it (only what the shaders and state
@@ -121,10 +132,15 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
 void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb);
 // A new size x size texture (with mips): lerp(camo, base, base alpha), the
 // game's painted 'Mech skin (issue #69). nullptr if it cannot be made.
-// One step of the game's terrain compositing (issue #69): kind 0 the
-// background colour, 1 a colour layer through its mask over the map-unit
-// rect x0..x1, y0..y1, 2 the lightmap (colour) times tint. offset: the mask's
-// half-texel offset in uv.
+// One step of the game's terrain compositing (issue #69,
+// tools/hdtextures/compost.py recipe): kind 0 the background colour, 1 a
+// colour layer through its mask, 2 the lightmap (colour) times tint, 3 an
+// unmasked piece (overwrites its rect), 4 a picture (stretched over its
+// rect, cut by its alpha with flag 16), 5 an unmasked piece multiplied in,
+// 6 a constant (tint: the bake's ambient offset) added. x0..y1: the map-unit rect drawn;
+// mx0..my1: the mask's (picture's) rect; cox, coy, cpx, cpy: the colour's
+// origin and repeat in map units; flags: 1 / 2 colour mirrored x / y, 4 / 8
+// mask mirrored x / y, 16 alpha. offset: the mask's half-texel offset in uv.
 struct CompostDraw {
     ID3D11ShaderResourceView* colour;
     ID3D11ShaderResourceView* mask;
@@ -132,6 +148,9 @@ struct CompostDraw {
     float x0, y0, x1, y1;
     float offset;
     float tint[4];
+    float mx0, my0, mx1, my1;
+    float cox, coy, cpx, cpy;
+    int flags;
 };
 // The composited terrain tile at map units tile_x, tile_y (tile_units
 // across) drawn again from the steps at size x size, with mips.
@@ -189,6 +208,9 @@ bool Tracing();  // [debug] tex_dump is on
 // [graphics] hd_terrain_lod_bias: mip bias for composited terrain tiles in the
 // upscaled mode (their fine detail fades out with distance).
 float TerrainLodBias();
+// [graphics] antialias (issue #71): samples per pixel for missions while the
+// enhanced look is shown (Ctrl+F11); 0 or 1 = off (the original picture).
+unsigned Antialias();
 // [debug] tex_dump: writes |t|'s level 0 among the dumps (5ba9<tag>.bmp).
 void Snapshot(mw4d3d11::GpuTexture* t, unsigned tag);
 // Once per presented frame: the switch hotkey and its badge.

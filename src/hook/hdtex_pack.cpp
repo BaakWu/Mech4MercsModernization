@@ -55,18 +55,22 @@ std::vector<POINT> g_camo_points;
 std::vector<CamoPicture> g_camo_bases, g_camo_skins;
 
 // Composited terrain (compost\<map>\compost.txt, tools/hdtextures/compost.py):
-// the game blends the ground near the camera at run time, one tile of a
-// 32 x 32 grid at a time; such a tile is recognised by its baked page block
-// (sig: 8 x 8 RGB) and blended again from the upscaled layers.
+// the game blends the ground near the camera at run time, one tile of the
+// map's grid at a time; such a tile is recognised by its signature (sig: 8 x
+// 8 RGB of compost.py's own composite of the recipe; older packs: of the
+// baked page block) and blended again from the upscaled layers.
 struct CompostPic {
     std::wstring file;
     ID3D11ShaderResourceView* srv = nullptr;
     bool tried = false;
 };
 struct CompostStep {
-    int kind;  // 0 background, 1 layer, 2 light
+    int kind;  // 0 background, 1 layer, 2 light, 3 piece, 4 picture (CompostDraw)
     int colour, mask;
     float x0, y0, x1, y1, offset;
+    float mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;  // the mask's (picture's) rect
+    float cox = 0, coy = 0, cpx = 256, cpy = 256;  // the colour's origin and repeat
+    int flags = 0;
 };
 constexpr int kSig = 8 * 8 * 3;
 struct CompostMap {
@@ -75,12 +79,30 @@ struct CompostMap {
     int tiles = 32;
     float units = 8192;
     float tint[3] = {1, 1, 1};
+    float offset[3] = {0, 0, 0};  // added after the tint (the bake's ambient term)
     std::vector<CompostPic> pics;
     std::vector<CompostStep> steps;
     std::vector<std::array<float, kSig>> sig;  // index ty * tiles + tx
     std::vector<std::array<float, 3>> sig_mean;
+    std::vector<std::wstring> pages;  // the map's baked page files (compost.txt 'pages')
 };
 std::vector<CompostMap> g_compost;
+// The map being played: the one whose baked page the pack replaced last
+// (every map's composited tiles would be ~90 x 1024 signatures to search).
+std::unordered_map<uint64_t, int> g_page_map;  // page file name key -> g_compost index
+int g_active_map = -1;
+
+// The map being played: set from any terrain page the pack replaced, by key
+// or by signature (2026-12-08: the owner's pilot uploads every texture in a
+// changed tone, so the pages were matched by signature and the map was never
+// set; the tiles were then searched across every map and matched to others).
+void NoteMapPage(uint64_t file_key) {
+    auto page = g_page_map.find(file_key);
+    if (page != g_page_map.end() && page->second != g_active_map) {
+        g_active_map = page->second;
+        Log("hdtex: map %s (from its terrain page)\n", g_compost[g_active_map].name.c_str());
+    }
+}
 
 // Colour signatures (sigs.txt, tools/hdtextures/build.py write_sigs): the
 // second lookup when the exact key misses. For some pilots the game uploads
@@ -115,6 +137,12 @@ struct Loaded {
 
 bool g_init = false;
 float g_terrain_bias = 0.0f;  // [graphics] hd_terrain_lod_bias
+unsigned g_antialias = 0;     // [graphics] antialias (issue #71)
+// Upload time (the hitches of issue #69 on Tharkad): total and worst, and
+// what a slow one did (OnUploadImpl's path; g_made: a copy was made).
+double g_upload_ms = 0, g_upload_max_ms = 0;
+const char* g_upload_path = "";
+bool g_made = false;
 bool g_pack = false;    // index loaded
 bool g_shown = true;    // HD copies drawn (the hotkey flips it)
 bool g_dump = false;
@@ -346,6 +374,8 @@ void LoadSigs() {
     Log("hdtex: %zu colour signatures\n", g_sigs.size());
 }
 
+uint64_t NameKey(const std::wstring& s);
+
 void LoadCompost() {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((g_dir + L"compost\\*").c_str(), &fd);
@@ -378,6 +408,8 @@ void LoadCompost() {
                 sscanf_s(line, "%*s %f %d", &m.units, &m.tiles);
             } else if (w == "tint") {
                 sscanf_s(line, "%*s %f %f %f", &m.tint[0], &m.tint[1], &m.tint[2]);
+            } else if (w == "offset") {
+                sscanf_s(line, "%*s %f %f %f", &m.offset[0], &m.offset[1], &m.offset[2]);
             } else if (w == "pic") {
                 int i = -1;
                 if (sscanf_s(line, "%*s %d %63s %15s", &i, a, 64, b, 16) == 3 && i >= 0 && i < 256) {
@@ -386,9 +418,20 @@ void LoadCompost() {
                     }
                     m.pics[i].file = m.dir + std::wstring(a, a + strlen(a));
                 }
+            } else if (w == "step") {
+                // compost.py's recipe (2026-12-08): kind colour mask x0 y0 x1 y1
+                // mx0 my0 mx1 my1 cox coy cpx cpy flags offset (uv).
+                CompostStep st{0, -1, -1, 0, 0, 0, 0, 0};
+                if (sscanf_s(line, "%*s %d %d %d %f %f %f %f %f %f %f %f %f %f %f %f %d %f", &st.kind, &st.colour,
+                             &st.mask, &st.x0, &st.y0, &st.x1, &st.y1, &st.mx0, &st.my0, &st.mx1, &st.my1, &st.cox,
+                             &st.coy, &st.cpx, &st.cpy, &st.flags, &st.offset) == 17) {
+                    m.steps.push_back(st);
+                }
             } else if (w == "bg") {
+                // Older recipes: every colour repeating once per 256 units.
                 CompostStep st{0, -1, -1, 0, 0, m.units, m.units, 0};
                 sscanf_s(line, "%*s %d", &st.colour);
+                st.mx1 = st.my1 = m.units;
                 m.steps.push_back(st);
             } else if (w == "layer") {
                 CompostStep st{1, -1, -1, 0, 0, 0, 0, 0};
@@ -396,6 +439,13 @@ void LoadCompost() {
                 sscanf_s(line, "%*s %d %d %f %f %f %f %f %d", &st.colour, &st.mask, &st.x0, &st.y0, &st.x1,
                          &st.y1, &st.offset, &size);
                 st.offset = size > 0 ? st.offset / size : 0;
+                st.mx0 = st.x0;
+                st.my0 = st.y0;
+                st.mx1 = st.x1;
+                st.my1 = st.y1;
+                if (st.mask < 0) {
+                    st.kind = 3;  // a patch: overwrites its rect
+                }
                 m.steps.push_back(st);
             } else if (w == "light") {
                 CompostStep st{2, -1, -1, 0, 0, m.units, m.units, 0};
@@ -403,6 +453,12 @@ void LoadCompost() {
                 sscanf_s(line, "%*s %d %f %d", &st.colour, &st.offset, &size);
                 st.offset = size > 0 ? st.offset / size : 0;
                 m.steps.push_back(st);
+            } else if (w == "pages") {
+                char* save2 = nullptr;
+                char* tok = strtok_s(line + 5, " \t", &save2);
+                for (; tok; tok = strtok_s(nullptr, " \t", &save2)) {
+                    m.pages.emplace_back(tok, tok + strlen(tok));
+                }
             } else if (w == "sig") {
                 int tx = -1, ty = -1, n = 0;
                 if (sscanf_s(line, "%*s %d %d %n", &tx, &ty, &n) < 2 || tx < 0 || ty < 0 || tx >= m.tiles ||
@@ -426,7 +482,10 @@ void LoadCompost() {
                 }
             }
         }
-        if (!m.name.empty() && !m.steps.empty() && !m.sig.empty() && m.units == 8192.0f) {
+        // Maps are 8x8..32x32 tiles of 256 units (2048..8192 across, issue
+        // #81; eaton01, measured 2026-12-04, is 32x32).
+        if (!m.name.empty() && !m.steps.empty() && !m.sig.empty() &&
+            m.units == static_cast<float>(m.tiles) * 256.0f) {
             Log("hdtex: terrain compositing for %s: %zu pictures, %zu steps\n", m.name.c_str(), m.pics.size(),
                 m.steps.size());
             g_compost.push_back(std::move(m));
@@ -471,11 +530,23 @@ void Init() {
         GetPrivateProfileStringW(L"graphics", L"hd_terrain_lod_bias", L"0", bias, 32, ini.c_str());
         g_terrain_bias = static_cast<float>(_wtof(bias));
     }
+    {
+        const int aa = GetPrivateProfileIntW(L"graphics", L"antialias", 0, ini.c_str());
+        g_antialias = aa >= 2 ? static_cast<unsigned>(aa > 8 ? 8 : aa) : 0;
+        if (g_antialias) {
+            Log("hdtex: anti-aliasing %ux in missions (with the enhanced look)\n", g_antialias);
+        }
+    }
     if (GetPrivateProfileIntW(L"graphics", L"hd_textures", 0, ini.c_str()) != 0) {
         LoadIndex();
         if (g_pack) {
             LoadCamo();
             LoadCompost();
+            for (size_t i = 0; i < g_compost.size(); ++i) {
+                for (const std::wstring& page : g_compost[i].pages) {
+                    g_page_map[NameKey(page)] = static_cast<int>(i);
+                }
+            }
             LoadSigs();
         }
     }
@@ -620,9 +691,10 @@ void Unuse(GpuTexture* t) {
 }
 
 void Stats() {
-    Log("hdtex: %u uploads, %u replaced, %u without a copy, %u failed; %zu copies loaded, %llu MB\n",
-        g_uploads, g_hits, g_misses, g_failed, g_loaded.size(),
-        static_cast<unsigned long long>(g_bytes >> 20));
+    Log("hdtex: %u uploads, %u replaced, %u without a copy, %u failed; %zu copies loaded, %llu MB; "
+        "lookup %.1f ms in all, %.2f ms worst\n",
+        g_uploads, g_hits, g_misses, g_failed, g_loaded.size(), static_cast<unsigned long long>(g_bytes >> 20),
+        g_upload_ms, g_upload_max_ms);
 }
 
 }  // namespace
@@ -707,6 +779,7 @@ bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* w
     auto it = g_loaded.find(key);
     if (it == g_loaded.end()) {
         Loaded l;
+        g_made = true;
         l.srv = make(&l.bytes);
         if (!l.srv) {
             ++g_failed;
@@ -927,7 +1000,10 @@ struct TerrainTile {
 // one tile fits clearly best.
 TerrainTile FindTerrain(const BYTE* bgra, int w, int h) {
     TerrainTile none;
-    if (g_compost.empty() || w != h || (w != 128 && w != 256)) {
+    // Only the map being played: with no map known (none of its pages
+    // replaced yet, or a map without compositing data) the ground stays the
+    // game's own rather than matched against every map's tiles.
+    if (g_compost.empty() || g_active_map < 0 || w != h || (w != 128 && w != 256)) {
         return none;
     }
     std::array<float, kSig> u{};
@@ -947,35 +1023,97 @@ TerrainTile FindTerrain(const BYTE* bgra, int w, int h) {
         u[i] /= area;
         um[i % 3] += u[i] / (kSig / 3);
     }
+    // The map of the last tile found first: when it fits clearly the
+    // other maps are not searched (each map is 1024 signatures; issue #81
+    // brings every map into the pack).
+    static CompostMap* last = nullptr;
+    // The last tile recognised: look-alike tiles (a uniform arena floor,
+    // gladiatorpit2terrain) are told apart by nearness to it, as the game
+    // composites the tiles around the camera.
+    static int last_tx = -1, last_ty = -1;
+    struct Cand {
+        CompostMap* map;
+        int k;
+        double e;
+        float g[3];
+    };
+    std::vector<Cand> cands;
     TerrainTile best;
     double best_e = 1e9, second_e = 1e9;
-    for (CompostMap& m : g_compost) {
-        for (size_t k = 0; k < m.sig.size(); ++k) {
-            const auto& sg = m.sig[k];
-            float g[3];
-            for (int c = 0; c < 3; ++c) {
-                g[c] = m.sig_mean[k][c] > 1 ? um[c] / m.sig_mean[k][c] : 1;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            if (best.map && best_e <= 6.0 && second_e >= best_e * 1.5) {
+                break;
             }
-            double e = 0;
-            for (int i = 0; i < kSig; ++i) {
-                e += fabs(u[i] - sg[i] * g[i % 3]);
+            best = TerrainTile();
+            best_e = second_e = 1e9;
+            cands.clear();
+        }
+        for (CompostMap& m : g_compost) {
+            if (g_active_map >= 0 && &m != &g_compost[g_active_map]) {
+                continue;  // the map being played only
             }
-            e /= kSig;
-            if (e < best_e) {
-                second_e = best_e;
-                best_e = e;
-                best.map = &m;
-                best.tx = static_cast<int>(k % m.tiles);
-                best.ty = static_cast<int>(k / m.tiles);
-                memcpy(best.gain, g, sizeof(g));
-            } else if (e < second_e) {
-                second_e = e;
+            if (pass == 0 && &m != last) {
+                continue;
+            }
+            for (size_t k = 0; k < m.sig.size(); ++k) {
+                const auto& sg = m.sig[k];
+                float g[3];
+                for (int c = 0; c < 3; ++c) {
+                    g[c] = m.sig_mean[k][c] > 1 ? um[c] / m.sig_mean[k][c] : 1;
+                }
+                double e = 0;
+                for (int i = 0; i < kSig; ++i) {
+                    e += fabs(u[i] - sg[i] * g[i % 3]);
+                }
+                e /= kSig;
+                if (e <= 6.0) {
+                    Cand c{&m, static_cast<int>(k), e, {g[0], g[1], g[2]}};
+                    cands.push_back(c);
+                }
+                if (e < best_e) {
+                    second_e = best_e;
+                    best_e = e;
+                    best.map = &m;
+                    best.tx = static_cast<int>(k % m.tiles);
+                    best.ty = static_cast<int>(k / m.tiles);
+                    memcpy(best.gain, g, sizeof(g));
+                } else if (e < second_e) {
+                    second_e = e;
+                }
             }
         }
     }
-    if (!best.map || best_e > 6.0 || second_e < best_e * 1.5) {
+    if (!best.map || best_e > 6.0) {
         return none;
     }
+    if (second_e < best_e * 1.5 && last_tx >= 0 && best.map == last) {
+        // Ambiguous (look-alike tiles, their signatures within 1.5 / 255 of
+        // the best): the one nearest the last tile recognised, within eight
+        // tiles; else the best (look-alikes hold near the same picture).
+        const Cand* pick = nullptr;
+        int pick_d = 1 << 30;
+        for (const Cand& c : cands) {
+            if (c.map != best.map || c.e > best_e + 1.5) {
+                continue;
+            }
+            const int dx = c.k % c.map->tiles - last_tx, dy = c.k / c.map->tiles - last_ty;
+            const int d = dx * dx + dy * dy;
+            if (d < pick_d) {
+                pick_d = d;
+                pick = &c;
+            }
+        }
+        if (pick && pick_d <= 64) {
+            best.tx = pick->k % pick->map->tiles;
+            best.ty = pick->k / pick->map->tiles;
+            memcpy(best.gain, pick->g, sizeof(best.gain));
+            best_e = pick->e;
+        }
+    }
+    last = best.map;
+    last_tx = best.tx;
+    last_ty = best.ty;
     best.error = best_e;
     return best;
 }
@@ -1005,11 +1143,35 @@ ID3D11ShaderResourceView* MakeTerrain(const TerrainTile& tt, UINT size, uint64_t
         d.x1 = st.x1;
         d.y1 = st.y1;
         d.offset = st.offset;
+        d.mx0 = st.mx0;
+        d.my0 = st.my0;
+        d.mx1 = st.mx1 > st.mx0 ? st.mx1 : st.mx0 + 1;
+        d.my1 = st.my1 > st.my0 ? st.my1 : st.my0 + 1;
+        d.cox = st.cox;
+        d.coy = st.coy;
+        d.cpx = st.cpx;
+        d.cpy = st.cpy;
+        d.flags = st.flags;
         for (int c = 0; c < 3; ++c) {
             d.tint[c] = m.tint[c] * tt.gain[c];
         }
         if (!d.colour || (st.kind == 1 && !d.mask)) {
+            // A layer whose mask did not load is left out; pieces and
+            // pictures have none (ComposeTerrain binds the white texture).
             continue;
+        }
+        draws.push_back(d);
+    }
+    if (m.offset[0] > 0 || m.offset[1] > 0 || m.offset[2] > 0) {
+        // The bake's ambient term, scaled like the tint by the tile's gain.
+        CompostDraw d{};
+        d.colour = nullptr;  // ComposeTerrain binds its white texture
+        d.kind = 6;
+        d.x0 = d.y0 = 0;
+        d.x1 = d.y1 = m.units;
+        d.mx1 = d.my1 = m.units;
+        for (int c = 0; c < 3; ++c) {
+            d.tint[c] = m.offset[c] * tt.gain[c];
         }
         draws.push_back(d);
     }
@@ -1208,7 +1370,33 @@ SigMatch FindBySignature(const BYTE* bgra, int w, int h, uint64_t akey, bool fla
 
 }  // namespace
 
+namespace {
+void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int bpp);
+}  // namespace
+
 void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int bpp) {
+    LARGE_INTEGER a, b, f;
+    QueryPerformanceCounter(&a);
+    OnUploadImpl(t, level, rect, bgra, bpp);
+    QueryPerformanceCounter(&b);
+    QueryPerformanceFrequency(&f);
+    const double ms = static_cast<double>(b.QuadPart - a.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart);
+    g_upload_ms += ms;
+    if (ms > g_upload_max_ms) {
+        g_upload_max_ms = ms;
+    }
+    static int slow = 0;
+    if (ms > 8.0 && slow < 60) {
+        ++slow;
+        Log("hdtex: slow upload %.1f ms: %ldx%ld, %s%s\n", ms, rect.right - rect.left, rect.bottom - rect.top,
+            g_upload_path, g_made ? ", copy made" : "");
+    }
+    g_upload_path = "";
+    g_made = false;
+}
+
+namespace {
+void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int bpp) {
     Init();
     if (!g_pack && !g_dump) {
         return;
@@ -1248,10 +1436,38 @@ void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int
     int amin = 255, amax = 0;
     const uint64_t akey = AlphaKey(bgra, w, h, w * 4, &amin, &amax);
     const IndexEntry* found = g_pack ? Find(key, akey, amax - amin <= 3) : nullptr;
-    const TerrainTile tt = found || !g_pack ? TerrainTile() : FindTerrain(bgra, w, h);
-    const PaintedSkin skin = found || tt || !g_pack ? PaintedSkin() : FindPainted(bgra, w, h);
+    // A composited terrain tile is opaque and is no picture of the pack. The
+    // pack's pictures (its terrain pages, trees) come here when their key
+    // misses (a pilot's changed tone, 2026-12-08): the signature search runs
+    // first and its answer is kept for the signature path below; without it
+    // a 256 px page was taken for a tile (its 4 x 4 tiles drawn as one,
+    // stretched) and trees for ground (opaque blocks).
+    bool pack_picture = false;
+    const bool opaque = amax - amin <= 3 && amax >= 250;
+    if (!found && g_pack && opaque && !g_sigs.empty() && (w == 128 || w == 256) && w == h) {
+        const uint64_t seen_key = key ^ (akey * 0x9E3779B97F4A7C15ull);
+        auto seen = g_sig_seen.find(seen_key);
+        if (seen == g_sig_seen.end()) {
+            const SigMatch sm0 = FindBySignature(bgra, w, h, akey, true);
+            if (g_sig_seen.size() < 200000) {
+                g_sig_seen[seen_key] = sm0.entry ? static_cast<int>(sm0.entry - g_sigs.data()) : -1;
+            }
+            pack_picture = sm0.entry != nullptr;
+        } else {
+            pack_picture = seen->second >= 0;
+        }
+    }
+    const TerrainTile tt = found || !g_pack || !opaque || pack_picture ? TerrainTile() : FindTerrain(bgra, w, h);
+    // A surface the game keeps rewriting with pictures not in the pack (its
+    // composited terrain tiles, labels) is not searched again while the
+    // rewrites keep coming: the skin and signature searches cost about a
+    // millisecond each (issue #69, hitches on Tharkad).
+    const bool busy = t->sig_tries >= 8 && GetTickCount() - t->sig_last <= 2000;
+    const PaintedSkin skin = found || tt || !g_pack || busy ? PaintedSkin() : FindPainted(bgra, w, h);
+    g_upload_path = found ? "pack file" : skin.base ? "painted skin" : tt ? "terrain tile" : "searched";
     if (found) {
         const uint64_t file_key = NameKey(found->file);
+        NoteMapPage(file_key);
         if (t->hd && t->hd_key == file_key) {
             return;
         }
@@ -1309,6 +1525,19 @@ void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int
             Log("hdtex: terrain tile %s %d,%d (%dx%d -> %u, error %.1f)\n", tt.map->name.c_str(), tt.tx, tt.ty, w,
                 h, size, tt.error);
         }
+        if (g_dump) {
+            // [debug] tex_dump: the game's own composited tile, to check the
+            // rebuild against it (tools/hdtextures/compost_verify.py):
+            // 7e<map index><tx><ty><size>.bmp, logged with its tile.
+            const uint64_t dump_key = 0x7E00000000000000ull |
+                                  (static_cast<uint64_t>(tt.map - g_compost.data()) << 40) |
+                                  (static_cast<uint64_t>(tt.tx) << 28) | (static_cast<uint64_t>(tt.ty) << 16) |
+                                  static_cast<uint64_t>(w);
+            Log("hdtex: tile dump %016llx = %s %d,%d %dx%d gain %.3f %.3f %.3f\n",
+                static_cast<unsigned long long>(dump_key), tt.map->name.c_str(), tt.tx, tt.ty, w, h, tt.gain[0],
+                tt.gain[1], tt.gain[2]);
+            WriteDump(dump_key, bgra, w, h, bpp);
+        }
     } else if (!g_sigs.empty()) {
         // The exact key missed: by signature (the game changed the tone).
         const uint64_t seen_key = key ^ (akey * 0x9E3779B97F4A7C15ull);
@@ -1342,6 +1571,7 @@ void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int
         }
         if (sm.entry) {
             const uint64_t file_key = NameKey(sm.entry->file);
+            NoteMapPage(file_key);
             if (!(t->hd && t->hd_key == file_key)) {
                 Unuse(t);
                 const std::wstring& file = sm.entry->file;
@@ -1370,6 +1600,7 @@ void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int
         Stats();
     }
 }
+}  // namespace
 
 void OnChanged(GpuTexture* t, UINT level) {
     Init();
@@ -1413,6 +1644,8 @@ bool Enhanced() { return g_pack && g_shown; }
 bool Tracing() { return g_dump; }
 
 float TerrainLodBias() { return g_terrain_bias; }
+
+unsigned Antialias() { return g_shown ? g_antialias : 0; }
 
 void Snapshot(GpuTexture* t, unsigned tag) {
     std::vector<BYTE> px(static_cast<size_t>(t->width) * t->height * 4);

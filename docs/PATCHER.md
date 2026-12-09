@@ -88,7 +88,11 @@ On install it:
    `mw4hook.ini`, and the existing game shortcut,
 5. patches the `[graphics options]` display keys to 1024x768, 32-bit, and
    `windowed=true` (the Options > Video > Windowed checkbox; see
-   `docs/HOOK.md`),
+   `docs/HOOK.md`); a first install also sets the game's own quality
+   settings to their highest (autoconfig's Ultra High values with
+   anti-aliasing on: detail textures, shadows, water, lod, compositing=3;
+   owner 2026-12-08: every current PC runs the original at maximum). An
+   update keeps the player's values,
 6. extracts `dinput.dll`, `ddraw.dll`, and `mw4hook.ini` (with `[controls]
    mw5` set from the MW5 choice, `[campaign] full_company` from the full
    company choice, `[graphics] backend` from the Direct3D 11 choice, and

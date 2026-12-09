@@ -63,6 +63,94 @@ through its mask (map-wide masks half a texel in; patches stretched over
 size x 256 units from their corner), times the lightmap and the tint. Every
 `.bid` level has a 1-texel border.
 
+Owner, 2026-12-08 (Tharkad Overlord): the colour layers without the
+fine-detail boost (`--boost 0`, the default). A boost up to 2.0 (each layer
+the strongest that passes the shrink-back check, `--boost` is that ceiling)
+looked "not bad but not better"; a detail layer (each layer's own fine
+contrast repeated finer) was invisible and was removed. `compost.txt` also
+lists the map's baked page files (`pages`): the hook takes the map being
+played from the first page it replaces and matches composited tiles against
+that map only. Every map: one `compost.py` run per map of the manifest's
+mosaics (`hd-textures-work\compost-v2.log`). The recipe rules (`compost.py`
+`recipe`, `bid`) were fitted against every map's baked pages on 2026-12-08:
+the feature list's order; colours one texel a map unit; masks and
+self-masked pictures at 2^k units a texel (map-sized ones half a texel in);
+pictures cut by their own alpha; mirroring bits (a 0..3); unmasked pieces
+with a & 0xC0 == 0xC0 multiplied in (scorch and skid marks); map-sized
+overlays left out; type-2 pictures grey in the high byte with alpha in the
+low byte; the bake adds an ambient offset after the tint (fitted, >= 0).
+The measure (`map_error`, `--check` fits and measures only) is the whole
+map composited at twice the page resolution against the level-1 pages.
+
+Signatures: the hook recognises the game's composited tiles by 8 x 8
+colour signatures. `--page-sigs` takes them from the baked page blocks (as
+Overlord and Eaton were built); without it they come from our own
+composite of the recipe. Look-alike tiles (uniform floors) are told apart
+by nearness to the last tile recognised, else the best is taken. `--check`
+replays the hook's rule (`hook_recognised`). `--resig` rewrites tint,
+offset and signatures of an existing build.
+
+**The all-maps run did not hold up in play (owner, 2026-12-08).** 63 maps
+were built at once with composite signatures, each within 8 / 255 of its
+pages offline, and in game Overlord and Eaton looked far worse: washed-out
+ground, tiles of other maps pasted in, trees and pages taken for ground
+tiles. The offline fit against the baked pages had not checked what the
+game actually draws. The playable pack went back to the Overlord / Eaton
+builds (`compost_morning.py`, the reader those were made with). Since then
+maps are done **one at a time with the owner's feedback**, and a map counts
+only after an in-game check against the game's own tiles:
+`compost_verify.py` rebuilds every tile a `[debug] tex_dump=1` run dumped
+(`hdtex: tile dump` lines) from the recipe and compares (Eaton 12-04: 4-5 /
+255). Halloran V - Offshore (carps01, 2026-12-09) was the first: 43 tiles
+recognised, all carps01, 6.4 / 255 (worst 13.8) until a masked piece's
+colour was made to start at the piece's corner (it had started at the
+map's), then 4.5 (worst 6.3); that rule also improved the page fit of every
+map tried (thark01 2.18 -> 1.68, hesp03 2.66 -> 1.50). The owner played it
+and found the ground "significantly better".
+
+The offline results of the all-maps run, kept for reference: 63 maps have
+a recipe, every one within 8 / 255 of its pages (most 2-4; the hardest
+desert02 7.7, colsm01/02 6.7).
+`gladiatorpit2terrain` (recipe `gladp02.fgd`, `--fgd gladp02`) and
+`mr_pyramids_pro` (`pyramids.fgd`): their pages hold detail none of their
+layers has (20.9 / 14.2 from the layers; layout and colour match, blurred
+7.6 / 6.4). A map whose layer composite misses the gate is drawn from its
+own upscaled level-1 pages instead (`--page-pack`, the pack's 4x pages
+copied into its compost folder, one picture step per page cell; no light,
+tint or offset): 4.2 / 3.3, the game's tiles still recognised by the
+layer composite's signatures (100%). `base_22`'s layers are
+loose files in `Content\Textures\CompostTexture\` (read after the
+archives). The other 24 maps have no `.fgd` anywhere: no run-time
+compositing, their near ground is the baked pages (upscaled in the pack).
+
+Textures with alpha (2026-12-09, found by the owner on Halloran V: parked
+cars drawn black, the crane and oil rig lattices stepped):
+
+- `bleed` filled the colour under alpha 0 from its neighbours on every
+  texture. Where that colour holds painted detail the alpha is a mask the
+  game draws through, not transparency (the cars `_1acbr1`, the cockpit dash
+  `cdash1`): kept as it is now (`hidden_detail` >= 2; flat key colours
+  measure 0-2 and are still filled).
+- `mip_chain` scaled RGBA with Pillow, which works premultiplied: every
+  alpha-0 texel came out black on every level below 0. Colour and alpha are
+  now scaled apart. Check a fix on every level, not only level 0.
+- `finish --binary-edge 3`: a 1-bit mask that is not a sprite (lattices,
+  railings) gets its outline from the original alpha (cubic 4x, blurred 3,
+  cut at one half): straight braces where the original has a painted
+  staircase. UltraSharp's alpha drew them lumpy.
+- Many textures had never had their UltraSharp alpha (`out-alpha`); every
+  texture with alpha in the playable pack now has it.
+- Rebuilding a texture must keep its index flag: vehicles and buildings
+  were built without the sprite options (`a`), sprites with them (`c`).
+  The playable test pack `hd-textures-halloran5` has every texture with
+  alpha re-finished this way (2,346), flags identical to the old pack.
+
+`halve_pages.py <work> <pack> <out pack>` (2026-12-08): a copy of the pack
+with the baked terrain pages at 2x (each page without its top mip level, so
+nothing is encoded again; every other file hard-linked). The pages are 5.9
+of the pack's 9.3 GB and, with every map's near ground composited again,
+are drawn only beyond that ring. Pending the owner's in-game comparison.
+
 Scoped test (owner, 2026-12-04: settle the method on one mission before the
 whole set): `hd-textures-work\scope-eaton-madcat.txt` holds the 175 units
 Instant Action's Eaton - Merc Alley uses with a Mad Cat (taken from the

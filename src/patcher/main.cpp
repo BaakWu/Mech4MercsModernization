@@ -24,6 +24,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <map>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -616,13 +617,27 @@ bool PatchOptionsIni(const std::wstring& install, std::wstring& error, bool repa
         start = end + 1;
     }
 
-    const std::vector<std::pair<std::string, std::string>> wanted = {
+    std::vector<std::pair<std::string, std::string>> wanted = {
         {"videodriverindex", "0"},
         {"screenwidth", "1024"},
         {"screenheight", "768"},
         {"bitdepth", "32"},
         // Options > Video > Windowed (read by the hook; default on).
         {"windowed", "true"}};
+    if (!repairOnly) {
+        // The game's own quality settings at their highest (owner,
+        // 2026-12-08: every current PC runs the original at maximum). The
+        // values of autoconfig_MERCS.exe's Ultra High (templates/options.ini)
+        // with anti-aliasing on; an update keeps the player's own values.
+        const std::pair<std::string, std::string> quality[] = {
+            {"detailtexture", "true"}, {"multitexture", "true"},    {"lightmaps", "true"},
+            {"culturals", "true"},     {"noblend", "false"},        {"antialias", "true"},
+            {"vertexlighting", "true"}, {"simplelighting", "false"}, {"mipbias", "0"},
+            {"shadowmode", "2"},       {"fancywater", "true"},      {"movietextures", "true"},
+            {"maxlights", "8"},        {"compositing", "3"},        {"effectlod", "0.000000"},
+            {"lod", "-25000.000000"},  {"loadradius", "4"},         {"useextendedvisibility", "1"}};
+        wanted.insert(wanted.end(), std::begin(quality), std::end(quality));
+    }
     std::vector<bool> done(wanted.size(), false);
 
     int sectionStart = -1;
@@ -1192,7 +1207,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     if (updating) {
         Print(L"  - keep the display settings in options.ini; repair invalid ones (update)\n");
     } else {
-        Print(L"  - %ls display keys -> 1024x768, 32-bit\n",
+        Print(L"  - %ls display keys -> 1024x768, 32-bit; quality settings at their highest\n",
               existingOptions ? L"patch" : L"create");
     }
     Print(L"  - install %ls (%hs)\n", kHookName, dinputHash.c_str());

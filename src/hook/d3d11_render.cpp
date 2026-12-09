@@ -69,9 +69,11 @@ ID3D11BlendState* g_blend_copy_rgb = nullptr;   // no blending, RGB only
 ID3D11BlendState* g_blend_copy_all = nullptr;   // no blending, RGBA
 ID3D11BlendState* g_blend_over_rgb = nullptr;   // src.a over, RGB only (terrain layers, #69)
 ID3D11BlendState* g_blend_mul_rgb = nullptr;    // dest * src, RGB only (terrain light, #69)
+ID3D11BlendState* g_blend_add_rgb = nullptr;    // dest + src, RGB only (terrain ambient offset, #69)
 ID3D11SamplerState* g_smp_wrap = nullptr;       // linear, repeating (terrain colour layers)
 ID3D11PixelShader* g_ps_compost = nullptr;      // terrain compositing (#69)
 ID3D11BlendState* g_blend_none = nullptr;       // writes nothing
+ID3D11BlendState* g_blend_a2c = nullptr;        // no blending, RGB, alpha to coverage (issue #71)
 ID3D11DepthStencilState* g_depth_off = nullptr;
 ID3D11DepthStencilState* g_depth_always = nullptr;
 ID3D11RasterizerState* g_raster_quad = nullptr;
@@ -92,7 +94,7 @@ struct Bound {
     D3D11_PRIMITIVE_TOPOLOGY topology;
     bool main_pipeline;
     float frame[4];
-    unsigned char stages[128];  // the Stages constants last sent (size checked where they are built)
+    unsigned char stages[144];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -105,7 +107,8 @@ void Invalidate() {
 
 const char kShaders[] = R"HLSL(
 cbuffer Frame : register(b0) { float4 rt_size; };
-cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color; float4 quad_depth; };
+cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color; float4 quad_depth;
+                              float4 quad_extra; };
 
 Texture2D tex0 : register(t0);
 Texture2D tex1 : register(t1);
@@ -151,6 +154,7 @@ cbuffer Stages : register(b0) {
     float4 fog_color;
     int4 misc;  // alpha test func (0 = off), alpha ref, fog on, specular on
     float4 tone;  // upscaled copies (issue #69): stage 0 gain, gamma; stage 1 gain, gamma
+    int4 misc2;   // x: alpha to coverage (anti-aliasing, issue #71)
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -216,7 +220,16 @@ float4 ps_main(VSOut i) : SV_Target {
     if (misc.w != 0) {
         cur.rgb = saturate(cur.rgb + i.spec.rgb);
     }
-    if (misc.x != 0) {
+    if (misc.x != 0 && misc2.x != 0) {
+        // Anti-aliasing (issue #71): the alpha test as coverage. The cut lies
+        // where the test would put it (half covered at the reference), spread
+        // over one pixel, so a cut-out's outline is smooth instead of stepped.
+        float ref = max(misc.y, 0.5) / 255.0;
+        float w = max(fwidth(cur.a), 1.0 / 255.0);
+        float cov = saturate((cur.a - ref) / w + 0.5);
+        if (cov <= 0.0) discard;
+        cur.a = cov;
+    } else if (misc.x != 0) {
         int a = (int)round(cur.a * 255.0);
         int r = misc.y;
         bool ok = true;
@@ -295,22 +308,41 @@ float4 ps_shadow(QuadOut i) : SV_Target {
     return float4(c.rgb, smoothstep(0.2, 0.8, c.a));
 }
 // The game's terrain compositing (issue #69, tools/hdtextures/compost.py)
-// again at 4x. i.uv: map units (8192 across, 256 a tile). smp0 repeats,
-// smp1 clamps. quad_depth.z: 0 background, 1 layer, 2 light; quad_depth.y:
-// the mask's half-texel offset in uv. Layer: quad_color = the mask's rect
-// (x0, y0, 1 / width, 1 / height); light: quad_color.rgb = the map's tint.
+// again at 4x. i.uv: map units (256 a tile; the map is 2048..8192 across,
+// issue #81). smp0 repeats, smp1 clamps. quad_depth: x 1 / map units (the
+// light's uv), y the mask's half-texel offset in uv, z the step's kind (0
+// background, 1 layer, 2 light, 3 piece, 4 picture, 5 piece multiplied in,
+// 6 the bake's ambient offset added), w its flags (1 / 2
+// colour mirrored x / y, 4 / 8 mask mirrored x / y, 16 cut by the picture's
+// alpha). quad_color: the mask's (picture's) rect (x0, y0, 1 / width,
+// 1 / height); the light's: rgb the map's tint. quad_extra: the colour's
+// origin (xy) and 1 / its repeat (zw), in map units (one texel a unit).
 float4 ps_compost(QuadOut i) : SV_Target {
     float kind = quad_depth.z;
-    if (kind > 1.5) {
-        float3 l = tex0.Sample(smp1, i.uv / 8192.0 + quad_depth.y).rgb;
+    int flags = (int)(quad_depth.w + 0.5);
+    if (kind > 1.5 && kind < 2.5) {
+        float3 l = tex0.Sample(smp1, i.uv * quad_depth.x + quad_depth.y).rgb;
         return float4(l * quad_color.rgb, 1.0);
     }
-    float2 muv = (i.uv - quad_color.xy) * quad_color.zw + quad_depth.y;
-    float3 c = tex0.Sample(smp0, i.uv / 256.0).rgb;
-    if (kind < 0.5) {
-        return float4(c, 1.0);
+    if (kind > 5.5) {
+        return float4(quad_color.rgb, 1.0);
     }
-    float m = tex1.Sample(smp1, muv).r;
+    float2 muv = (i.uv - quad_color.xy) * quad_color.zw;
+    if (kind > 3.5 && kind < 4.5) {
+        float2 puv = float2((flags & 1) ? 1.0 - muv.x : muv.x, (flags & 2) ? 1.0 - muv.y : muv.y);
+        float4 pc = tex0.Sample(smp1, puv + quad_depth.y);
+        return float4(pc.rgb, (flags & 16) ? smoothstep(0.4, 0.6, pc.a) : 1.0);
+    }
+    float2 cuv = (i.uv - quad_extra.xy) * quad_extra.zw;
+    cuv = float2((flags & 1) ? -cuv.x : cuv.x, (flags & 2) ? -cuv.y : cuv.y);
+    float4 ca = tex0.Sample(smp0, cuv);
+    float3 c = ca.rgb;
+    if (kind < 0.5 || kind > 2.5) {
+        return float4(c, (flags & 16) ? ca.a : 1.0);  // a piece cut by its alpha (type-2 pictures)
+    }
+    muv = float2((flags & 4) ? 1.0 - muv.x : muv.x, (flags & 8) ? 1.0 - muv.y : muv.y);
+    float inside = (muv.x >= 0.0 && muv.x < 1.0 && muv.y >= 0.0 && muv.y < 1.0) ? 1.0 : 0.0;
+    float m = tex1.Sample(smp1, muv + quad_depth.y).r * inside;
     return float4(c, m);
 }
 )HLSL";
@@ -677,6 +709,16 @@ bool CreateFixedStates() {
     }
     {
         D3D11_BLEND_DESC b{};
+        b.AlphaToCoverageEnable = TRUE;
+        b.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED |
+                                                  D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                                  D3D11_COLOR_WRITE_ENABLE_BLUE;
+        if (FAILED(g_device->CreateBlendState(&b, &g_blend_a2c))) {
+            g_blend_a2c = nullptr;
+        }
+    }
+    {
+        D3D11_BLEND_DESC b{};
         D3D11_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[0];
         t.BlendEnable = TRUE;
         t.SrcBlend = D3D11_BLEND_SRC_ALPHA;
@@ -694,6 +736,11 @@ bool CreateFixedStates() {
         t.DestBlend = D3D11_BLEND_SRC_COLOR;
         if (FAILED(g_device->CreateBlendState(&b, &g_blend_mul_rgb))) {
             g_blend_mul_rgb = nullptr;
+        }
+        t.SrcBlend = D3D11_BLEND_ONE;
+        t.DestBlend = D3D11_BLEND_ONE;
+        if (FAILED(g_device->CreateBlendState(&b, &g_blend_add_rgb))) {
+            g_blend_add_rgb = nullptr;
         }
     }
     D3D11_DEPTH_STENCIL_DESC depth{};
@@ -826,6 +873,7 @@ struct QuadConstants {
     float uv[4];
     float color[4];
     float depth[4];
+    float extra[4];  // terrain compositing: the colour's origin and 1 / repeat (issue #69)
 };
 
 void SetViewport(UINT width, UINT height) {
@@ -870,6 +918,142 @@ void UnbindTextures() {
 bool ClipRect(RECT* r, UINT width, UINT height) {
     RECT all = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     return IntersectRect(r, r, &all) != FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// Anti-aliasing ([graphics] antialias, issue #71): multisampled twins of the
+// mission's render target and depth buffer (GpuTexture::ms_*).
+// ---------------------------------------------------------------------------
+
+void ReleaseTwin(GpuTexture* t) {
+    if (t->ms_rtv && g_bound.rtv == t->ms_rtv) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g_bound.rtv = nullptr;
+        g_bound.dsv = nullptr;
+    }
+    if (t->ms_dsv && g_bound.dsv == t->ms_dsv) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g_bound.rtv = nullptr;
+        g_bound.dsv = nullptr;
+    }
+    if (t->ms_rtv) t->ms_rtv->Release();
+    if (t->ms_dsv) t->ms_dsv->Release();
+    if (t->ms_tex) t->ms_tex->Release();
+    t->ms_rtv = nullptr;
+    t->ms_dsv = nullptr;
+    t->ms_tex = nullptr;
+    t->ms_samples = 0;
+    t->ms_newer = false;
+    t->single_newer = false;
+}
+
+// The largest count up to |want| both formats support (0: none).
+UINT SupportedSamples(UINT want) {
+    static UINT cached_want = 0, cached = 0;
+    if (want == cached_want) {
+        return cached;
+    }
+    cached_want = want;
+    cached = 0;
+    for (UINT n = want; n >= 2; n /= 2) {
+        UINT q1 = 0, q2 = 0;
+        if (SUCCEEDED(g_device->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, n, &q1)) &&
+            SUCCEEDED(g_device->CheckMultisampleQualityLevels(DXGI_FORMAT_D24_UNORM_S8_UINT, n, &q2)) &&
+            q1 > 0 && q2 > 0) {
+            cached = n;
+            break;
+        }
+    }
+    Log("d3d11: anti-aliasing %ux requested, %ux used\n", want, cached);
+    return cached;
+}
+
+bool EnsureTwin(GpuTexture* t, UINT samples) {
+    if (t->ms_tex && t->ms_samples == samples) {
+        return true;
+    }
+    ReleaseTwin(t);
+    const bool depth = t->kind == GpuKind::Depth;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = t->width;
+    desc.Height = t->height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = depth ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = samples;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET;
+    HRESULT hr = g_device->CreateTexture2D(&desc, nullptr, &t->ms_tex);
+    if (SUCCEEDED(hr)) {
+        hr = depth ? g_device->CreateDepthStencilView(t->ms_tex, nullptr, &t->ms_dsv)
+                   : g_device->CreateRenderTargetView(t->ms_tex, nullptr, &t->ms_rtv);
+    }
+    if (FAILED(hr)) {
+        Log("d3d11: %ux anti-aliasing twin %ux%u failed (%08lX)\n", samples, t->width, t->height, hr);
+        ReleaseTwin(t);
+        return false;
+    }
+    t->ms_samples = samples;
+    if (depth) {
+        g_ctx->ClearDepthStencilView(t->ms_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    } else {
+        t->single_newer = true;  // the twin starts from the target's picture
+    }
+    return true;
+}
+
+// The twin's drawing into the target itself (before anything else reads or
+// writes the target).
+void Resolve(GpuTexture* t) {
+    if (t && t->ms_tex && t->ms_newer && t->kind == GpuKind::RenderTarget) {
+        g_ctx->ResolveSubresource(t->tex, 0, t->ms_tex, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+        t->ms_newer = false;
+    }
+}
+
+// The target itself was written (after Resolve): the twin is out of date.
+void Touched(GpuTexture* t) {
+    if (t && t->ms_tex) {
+        t->single_newer = true;
+    }
+}
+
+// The target's picture into the twin, before drawing into the twin.
+void BringTwinUp(GpuTexture* t) {
+    if (!t->ms_rtv || !t->single_newer || !t->srv) {
+        return;
+    }
+    const RECT all = {0, 0, static_cast<LONG>(t->width), static_cast<LONG>(t->height)};
+    const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    g_ctx->OMSetRenderTargets(1, &t->ms_rtv, nullptr);
+    SetViewport(t->width, t->height);
+    g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
+    g_ctx->PSSetShaderResources(0, 1, &t->srv);
+    g_ctx->PSSetSamplers(0, 1, &g_smp_point);
+    DrawQuad(all, t->width, t->height, uv, nullptr, 0.0f);
+    UnbindTextures();
+    Invalidate();
+    t->single_newer = false;
+}
+
+// Samples for a draw into s->target (0: draw into the target itself):
+// missions only, with the enhanced look, into a render target that has a
+// depth buffer of its size (the 3D picture) or already has a twin.
+UINT DrawSamples(const DrawState* s) {
+    const UINT want = mw4hdtex::Antialias();
+    GpuTexture* rt = s->target;
+    if (want < 2 || !rt || rt->kind != GpuKind::RenderTarget || mw4ddraw::ShellMode() != 0) {
+        return 0;
+    }
+    if (s->depth && (s->depth->width != rt->width || s->depth->height != rt->height)) {
+        return 0;
+    }
+    if (!s->depth && !rt->ms_tex) {
+        return 0;
+    }
+    return SupportedSamples(want);
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,15 +1222,32 @@ void LogOnce(const char* what, DWORD value) {
 }
 
 // Binds the device's pipeline for a draw. Returns false when it cannot draw.
-bool ApplyState(DrawState* s) {
+bool ApplyState(DrawState* s, bool* into_twin) {
     GpuTexture* rt = s->target;
+    *into_twin = false;
     if (!rt || !rt->rtv) {
         return false;
     }
+    // A render target sampled as a texture: its twin's drawing first.
+    for (int stage = 0; stage < 2; ++stage) {
+        if (s->texture[stage] && s->texture[stage] != rt) {
+            Resolve(s->texture[stage]);
+        }
+    }
+    ID3D11RenderTargetView* rtv = rt->rtv;
     ID3D11DepthStencilView* dsv = s->depth ? s->depth->dsv : nullptr;
-    if (g_bound.rtv != rt->rtv || g_bound.dsv != dsv) {
-        g_ctx->OMSetRenderTargets(1, &rt->rtv, dsv);
-        g_bound.rtv = rt->rtv;
+    const UINT samples = DrawSamples(s);
+    if (samples && EnsureTwin(rt, samples) && (!s->depth || EnsureTwin(s->depth, samples))) {
+        BringTwinUp(rt);
+        rtv = rt->ms_rtv;
+        dsv = s->depth ? s->depth->ms_dsv : nullptr;
+        *into_twin = true;
+    } else {
+        Resolve(rt);
+    }
+    if (g_bound.rtv != rtv || g_bound.dsv != dsv) {
+        g_ctx->OMSetRenderTargets(1, &rtv, dsv);
+        g_bound.rtv = rtv;
         g_bound.dsv = dsv;
     }
     if (g_bound.vp_w != rt->width || g_bound.vp_h != rt->height) {
@@ -1095,11 +1296,6 @@ bool ApplyState(DrawState* s) {
         g_ctx->PSSetShader(ps, nullptr, 0);
         g_bound.ps = ps;
     }
-    ID3D11BlendState* blend = BlendFor(*s);
-    if (blend != g_bound.blend) {
-        g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
-        g_bound.blend = blend;
-    }
     ID3D11DepthStencilState* depth = DepthFor(*s);
     if (depth != g_bound.depth) {
         g_ctx->OMSetDepthStencilState(depth, 0);
@@ -1117,8 +1313,9 @@ bool ApplyState(DrawState* s) {
         float fog[4];
         int misc[4];
         float tone[4];
+        int misc2[4];
     } c{};
-    static_assert(sizeof(c) == 128, "stage constants");
+    static_assert(sizeof(c) == 144, "stage constants");
     static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
     const DWORD* t1 = s->tss[1];
@@ -1162,6 +1359,20 @@ bool ApplyState(DrawState* s) {
     c.misc[3] = s->rs[D3DRENDERSTATE_SPECULARENABLE] ? 1 : 0;
     if (s->rs[D3DRENDERSTATE_FOGENABLE] && s->rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE) {
         LogOnce("table fog mode (not emulated)", s->rs[D3DRENDERSTATE_FOGTABLEMODE]);
+    }
+    // Anti-aliasing (issue #71): an alpha-tested cut-out in the 3D picture
+    // (depth on, no blending; "more than" the reference) drawn as coverage
+    // of the multisampled twin, so its outline is smooth.
+    const bool cut = c.misc[0] == D3DCMP_GREATER || c.misc[0] == D3DCMP_GREATEREQUAL ||
+                     (c.misc[0] == D3DCMP_NOTEQUAL && c.misc[1] == 0);
+    c.misc2[0] = *into_twin && g_blend_a2c && cut && !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+                         s->rs[D3DRENDERSTATE_ZENABLE] && s->depth
+                     ? 1
+                     : 0;
+    ID3D11BlendState* blend = c.misc2[0] ? g_blend_a2c : BlendFor(*s);
+    if (blend != g_bound.blend) {
+        g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+        g_bound.blend = blend;
     }
     if (memcmp(&c, g_bound.stages, sizeof(c)) != 0) {
         g_ctx->UpdateSubresource(g_cb_stages, 0, nullptr, &c, 0, 0);
@@ -1269,7 +1480,7 @@ bool RenderInit() {
         return false;
     }
     g_cb_frame = MakeConstantBuffer(16);
-    g_cb_stages = MakeConstantBuffer(128);
+    g_cb_stages = MakeConstantBuffer(144);
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
     if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||
@@ -1392,6 +1603,9 @@ void ForgetBound(ID3D11ShaderResourceView* srv) {
 
 void ReleaseGpuTexture(GpuTexture* t) {
     mw4hdtex::OnRelease(t);
+    if (g_ctx) {
+        ReleaseTwin(t);
+    }
     if (g_ctx && (t->rtv || t->dsv || t->srv)) {
         // Do not leave a released view bound.
         if ((t->rtv && g_bound.rtv == t->rtv) || (t->dsv && g_bound.dsv == t->dsv)) {
@@ -1418,6 +1632,8 @@ void UploadBgra(GpuTexture* t, UINT level, const RECT* rect, const void* pixels,
     if (!t->tex || level >= t->levels) {
         return;
     }
+    Resolve(t);
+    Touched(t);
     const UINT lw = (t->width >> level) ? (t->width >> level) : 1;
     const UINT lh = (t->height >> level) ? (t->height >> level) : 1;
     D3D11_BOX box{0, 0, 0, lw, lh, 1};
@@ -1438,6 +1654,7 @@ bool ReadBgra(GpuTexture* t, void* pixels, UINT pitch) {
     if (!t->tex || t->kind == GpuKind::Depth) {
         return false;
     }
+    Resolve(t);
     // One staging texture, kept while reads keep the same size (the menu
     // present and the HD movie snapshots read the 800x600 frame often).
     static ID3D11Texture2D* staging = nullptr;
@@ -1486,6 +1703,9 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
     if (IsRectEmpty(&dr)) {
         return;
     }
+    Resolve(src);
+    Resolve(dst);
+    Touched(dst);
     const float uv[4] = {static_cast<float>(src_rect.left) / src->width,
                          static_cast<float>(src_rect.top) / src->height,
                          static_cast<float>(src_rect.right) / src->width,
@@ -1584,7 +1804,8 @@ ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
 ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
                                          float tile_y, float tile_units, UINT size,
                                          unsigned long long* bytes) {
-    if (!g_ready || !g_ps_compost || !g_blend_over_rgb || !g_blend_mul_rgb || !g_smp_wrap || size == 0) {
+    if (!g_ready || !g_ps_compost || !g_blend_over_rgb || !g_blend_mul_rgb || !g_blend_add_rgb || !g_smp_wrap ||
+        size == 0) {
         return nullptr;
     }
     D3D11_TEXTURE2D_DESC desc{};
@@ -1630,7 +1851,7 @@ ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count,
         const float y0 = d.y0 > tile_y ? d.y0 : tile_y;
         const float x1 = d.x1 < tile_x + tile_units ? d.x1 : tile_x + tile_units;
         const float y1 = d.y1 < tile_y + tile_units ? d.y1 : tile_y + tile_units;
-        if (x1 <= x0 || y1 <= y0 || !d.colour) {
+        if (x1 <= x0 || y1 <= y0 || (!d.colour && d.kind != 6)) {
             continue;
         }
         RECT r = {static_cast<LONG>((x0 - tile_x) * scale), static_cast<LONG>((y0 - tile_y) * scale),
@@ -1640,16 +1861,26 @@ ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count,
         const float uv[4] = {tile_x + r.left / scale, tile_y + r.top / scale, tile_x + r.right / scale,
                              tile_y + r.bottom / scale};
         float color[4] = {0, 0, 0, 0};
-        float depth[4] = {0, d.offset, static_cast<float>(d.kind), 0};
-        ID3D11ShaderResourceView* views[2] = {d.colour, d.mask ? d.mask : g_white.srv};
-        if (d.kind == 2) {
+        // depth.x: 1 / map units for the light (its rect spans the map, so
+        // 1 / d.x1; smaller maps are 2048..6144 across, issue #81).
+        float depth[4] = {d.kind == 2 ? 1.0f / d.x1 : 0.0f, d.offset, static_cast<float>(d.kind),
+                          static_cast<float>(d.flags)};
+        float extra[4] = {d.cox, d.coy, d.cpx > 0 ? 1.0f / d.cpx : 1.0f / 256, d.cpy > 0 ? 1.0f / d.cpy : 1.0f / 256};
+        ID3D11ShaderResourceView* views[2] = {d.colour ? d.colour : g_white.srv, d.mask ? d.mask : g_white.srv};
+        if (d.kind == 2 || d.kind == 6) {
             memcpy(color, d.tint, sizeof(d.tint));
+            g_ctx->OMSetBlendState(d.kind == 2 ? g_blend_mul_rgb : g_blend_add_rgb, nullptr, 0xFFFFFFFF);
+        } else if (d.kind == 5) {
+            color[0] = d.mx0;
+            color[1] = d.my0;
+            color[2] = 1.0f / (d.mx1 - d.mx0);
+            color[3] = 1.0f / (d.my1 - d.my0);
             g_ctx->OMSetBlendState(g_blend_mul_rgb, nullptr, 0xFFFFFFFF);
         } else {
-            color[0] = d.x0;
-            color[1] = d.y0;
-            color[2] = 1.0f / (d.x1 - d.x0);
-            color[3] = 1.0f / (d.y1 - d.y0);
+            color[0] = d.mx0;
+            color[1] = d.my0;
+            color[2] = 1.0f / (d.mx1 - d.mx0);
+            color[3] = 1.0f / (d.my1 - d.my0);
             g_ctx->OMSetBlendState(d.kind == 0 ? g_blend_copy_rgb : g_blend_over_rgb, nullptr, 0xFFFFFFFF);
         }
         g_ctx->PSSetShaderResources(0, 2, views);
@@ -1661,6 +1892,7 @@ ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count,
         memcpy(q.uv, uv, sizeof(q.uv));
         memcpy(q.color, color, sizeof(q.color));
         memcpy(q.depth, depth, sizeof(q.depth));
+        memcpy(q.extra, extra, sizeof(q.extra));
         g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
         g_ctx->IASetInputLayout(nullptr);
         g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -1695,8 +1927,16 @@ void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb) {
     if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(dst->width) &&
         r.bottom == static_cast<LONG>(dst->height)) {
         g_ctx->ClearRenderTargetView(dst->rtv, color);
+        if (dst->ms_rtv) {
+            // Cleared whole: both copies the same, nothing to copy over.
+            g_ctx->ClearRenderTargetView(dst->ms_rtv, color);
+            dst->ms_newer = false;
+            dst->single_newer = false;
+        }
         return;
     }
+    Resolve(dst);
+    Touched(dst);
     g_ctx->OMSetRenderTargets(1, &dst->rtv, nullptr);
     SetViewport(dst->width, dst->height);
     g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
@@ -1718,14 +1958,23 @@ void ClearDepth(GpuTexture* depth, const RECT* rect, float z) {
     if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(depth->width) &&
         r.bottom == static_cast<LONG>(depth->height)) {
         g_ctx->ClearDepthStencilView(depth->dsv, D3D11_CLEAR_DEPTH, z, 0);
+        if (depth->ms_dsv) {
+            g_ctx->ClearDepthStencilView(depth->ms_dsv, D3D11_CLEAR_DEPTH, z, 0);
+        }
         return;
     }
-    g_ctx->OMSetRenderTargets(0, nullptr, depth->dsv);
-    SetViewport(depth->width, depth->height);
-    g_ctx->OMSetBlendState(g_blend_none, nullptr, 0xFFFFFFFF);
-    g_ctx->OMSetDepthStencilState(g_depth_always, 0);
-    g_ctx->PSSetShader(g_ps_fill, nullptr, 0);
-    DrawQuad(r, depth->width, depth->height, nullptr, nullptr, z);
+    // The anti-aliasing twin (issue #71) too.
+    for (ID3D11DepthStencilView* view : {depth->dsv, depth->ms_dsv}) {
+        if (!view) {
+            continue;
+        }
+        g_ctx->OMSetRenderTargets(0, nullptr, view);
+        SetViewport(depth->width, depth->height);
+        g_ctx->OMSetBlendState(g_blend_none, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_depth_always, 0);
+        g_ctx->PSSetShader(g_ps_fill, nullptr, 0);
+        DrawQuad(r, depth->width, depth->height, nullptr, nullptr, z);
+    }
     Invalidate();
 }
 
@@ -1887,10 +2136,16 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     if (IsMechShadow(s, tv[0]) && mw4hdtex::Enhanced()) {
         g_shadow_srv = SmoothShadow(s->texture[0]);
     }
-    const bool applied = ApplyState(s);
+    bool into_twin = false;
+    const bool applied = ApplyState(s, &into_twin);
     g_shadow_srv = nullptr;
     if (!applied) {
         return D3D_OK;
+    }
+    if (into_twin) {
+        s->target->ms_newer = true;
+    } else {
+        Touched(s->target);
     }
     if (s->texture[0] && mw4hdtex::Tracing() &&
         (mw4hdtex::Traced(s->texture[0]) || tv[0].diffuse == 0x66FFFFFF)) {
@@ -2142,6 +2397,7 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     if (!g_ready || !hwnd || !src || !src->srv) {
         return DD_OK;
     }
+    Resolve(src);
     RECT client{};
     GetClientRect(hwnd, &client);
     if (client.right <= 0 || client.bottom <= 0 || IsIconic(hwnd)) {

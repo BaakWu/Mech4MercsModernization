@@ -1,44 +1,58 @@
-"""Terrain compositing data for the upscaled pack (issue #69).
+"""Terrain compositing data for the upscaled pack (issues #69 and #81).
 
     compost.py <game dir> <work dir> <pack dir> --map eaton01 [--texconv PATH] [--model PATH]
 
 The ground near the camera is not drawn from the baked terrain pages but
 composited by the game at run time (options.ini compositing=3, the game's
-"Compost" library): for each tile of a 32 x 32 grid over the map, 128 or
-256 px, from the map's Compost layers (textures\\composttexture\\*.bid) as
-the map's .fgd lists them. The pack cannot match those tiles by their
+"Compost" library): for each tile of the map's compost grid (every map
+8x8..32x32 tiles across, 256 units a tile; issue #81), 128 or 256 px, from
+the map's Compost layers (textures\\composttexture\\*.bid) as the map's
+.fgd (version 6) lists them. A map's layers can live in any map archive
+(shared roads, tarmac, craters; e.g. crater01.bid is carried by twenty
+archives and arctic05.mw4 is only a texture pack), so every map archive is
+searched, the map's own first. The pack cannot match those tiles by their
 pixels, so the hook composites them again on the GPU at 4x from upscaled
 layers (src/hook/hdtex_pack.cpp, d3d11_render.cpp ComposeTerrain). This
 writes what it needs into <pack>\\compost\\<map>\\:
 
     compost.txt   the recipe (format below)
-    c<i>.dds      colour layers, upscaled 4x (the pack's method: the detail
-                  model, fine detail x1.2, shrink-back check), BC7, mips
+    c<i>.dds      colour layers, upscaled 4x (the detail model, fine
+                  detail x1.2, shrink-back check), BC7, mips
     m<i>.dds      masks and the lightmap as they are (BGRA8)
 
 Measured on eaton01 (2026-12-04; 30 tiles the game composited, dumped with
-[debug] tex_dump, rebuilt within 4-5 / 255 on average):
-  - tile (tx, ty) covers map units [tx*256, tx*256+256) of 8192 (both axes),
-    the same block as 64 px of the level-1 page mosaic (correlation 0.996 to
-    1.000; rows top first as the page);
-  - the .fgd's placed list is drawn in order: the background colour, then
-    each entry: colour (repeating once per 256 units) blended over by its
-    mask (linear: c = c * (1 - m) + colour * m); map-wide entries (flag 4)
-    sample their mask over the whole map, half a texel in; patches stretch
-    theirs over size * 256 units from their (x, y) corner;
+[debug] tex_dump, rebuilt within 4-5 / 255 on average) and fitted against
+every map's baked pages (2026-12-08, `recipe` lists the rules):
+  - tile (tx, ty) covers map units [tx*256, tx*256+256) (the same block as
+    64 px of the level-1 page mosaic; rows top first as the page);
+  - the background, then the features in the feature list's order, each
+    colour blended over by its mask (linear: c = c * (1 - m) + colour * m),
+    unmasked pieces overwriting their rect, pictures cut by their alpha;
   - then times the lightmap (map-wide, half a texel in) and a per-map tint
     (fitted here against the baked pages, which hold the same blend);
-  - every .bid level is stored with a 1-texel border ((w+2) x (h+2)).
+  - every .bid level is stored with a 1-texel border ((w+2) x (h+2)), the
+    level-0 picture first (a .bid holds the mip chain after it).
+
+.tcf picture types (the game's Compost library; 1 and 3 verified on
+eaton01; 2 checked against the tint fit on ruin03, issue #81):
+  1  ARGB1555 colour (5-5-5), with mips   2  RGB565 colour, with mips
+  3  grey 8-bit, no mips                  5  grey 8-bit, with mips
 
 compost.txt:
     map <name>
     size <units across the map> <tiles across>
     tint <r> <g> <b>
+    offset <r> <g> <b>   added after the tint (0..1)
     pic <i> <file> <kind: colour|mask|light>
-    bg <colour pic>
-    layer <colour pic> <mask pic> <x0> <y0> <x1> <y1> <mask offset, texels> <mask size>
-        (the mask spans x0..x1, y0..y1 map units; map-wide: the whole map)
+    step <kind> <colour pic> <mask pic or -1> <x0> <y0> <x1> <y1> <mx0> <my0> <mx1> <my1>
+         <cox> <coy> <cpx> <cpy> <flags> <mask offset, uv>
+        kind 0 background, 1 layer, 3 piece, 4 picture; x0..y1 the rect
+        drawn, mx0..my1 the mask's (picture's) rect, co/cp the colour's
+        origin and repeat (map units); flags 1/2 colour mirrored x/y, 4/8
+        mask mirrored x/y, 16 cut by alpha
     light <pic> <mask offset> <size>
+    (older recipes: 'bg <colour pic>' and 'layer <colour> <mask> x0 y0 x1 y1
+    <offset, texels> <mask size>', every colour repeating once per 256 units)
     sig <tx> <ty> <hex: 8 x 8 RGB of the baked page block, rows top first>
 """
 
@@ -56,47 +70,114 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build  # noqa: E402
 import vbd  # noqa: E402
 
-MAP_UNITS = 8192
-TILES = 32
-TILE_UNITS = MAP_UNITS // TILES
+TILE_UNITS = 256
 MASK_OFFSET = 0.5
 SIG = 8
 
 
-def read_archive(game, name):
-    arc = os.path.join(game, "RESOURCE", "MAPS", name + ".mw4")
+def archive_index(game):
+    """{lowercased member name: (archive name, member)} of every Compost
+    texture and .fgd of every map archive, the first archive that carries
+    the name (a map's own archive is re-read by read_members and wins)."""
+    maps_dir = os.path.join(game, "RESOURCE", "MAPS")
     out = {}
-    with open(arc, "rb") as f:
-        for m in vbd.members(arc):
-            low = m.name.lower()
-            if not (low.endswith(".bid") or low.endswith(".fgd") or low.endswith(".tcf")):
-                continue
-            f.seek(m.offset)
-            if f.read(6) == b"secure":
-                continue
-            out[low.replace("/", "\\")] = vbd.read_member(arc, m, f)
+    for f in sorted(os.listdir(maps_dir)):
+        if not f.lower().endswith(".mw4"):
+            continue
+        arc = os.path.join(maps_dir, f)
+        try:
+            ms = vbd.members(arc)
+        except Exception as e:  # noqa: BLE001
+            print(f"  {f}: {e}", file=sys.stderr)
+            continue
+        with open(arc, "rb") as fh:
+            for m in ms:
+                low = m.name.lower().replace("/", "\\")
+                if not (low.startswith("textures\\composttexture\\") or
+                        (low.startswith("maps\\") and low.endswith(".fgd"))):
+                    continue
+                fh.seek(m.offset)
+                if fh.read(6) == b"secure":
+                    continue
+                out.setdefault(low, (f[:-4], m))
+    return out
+
+
+def read_members(game, name, wanted, index):
+    """{lowercased member name: bytes}: the map's own archive first (its
+    copies of the shared layers win), then the other archives; a map whose
+    data lives inside another archive (gladp02 in gladiatorpit2terrain.mw4)
+    is read from the archive that carries each member."""
+    out = {}
+    own = os.path.join(game, "RESOURCE", "MAPS", name + ".mw4")
+    if os.path.isfile(own):
+        with open(own, "rb") as f:
+            for m in vbd.members(own):
+                low = m.name.lower().replace("/", "\\")
+                if low not in wanted:
+                    continue
+                f.seek(m.offset)
+                if f.read(6) == b"secure":
+                    continue
+                out[low] = vbd.read_member(own, m, f)
+    for low in wanted:
+        if low in out or low not in index:
+            continue
+        arc = os.path.join(game, "RESOURCE", "MAPS", index[low][0] + ".mw4")
+        with open(arc, "rb") as f:
+            out[low] = vbd.read_member(arc, index[low][1], f)
+    # Loose files under Content\ (base_22's layers and its picture list are
+    # not in any archive: Content\Textures\CompostTexture\).
+    for low in wanted:
+        if low in out:
+            continue
+        loose = os.path.join(game, "Content", *low.split("\\"))
+        if os.path.isfile(loose):
+            with open(loose, "rb") as f:
+                out[low] = f.read()
     return out
 
 
 def tcf(text):
     pics = {}
-    for blk in re.findall(r"\[(\d+)\]\s*Name=(\S+)\s*Type=(\d+)\s*Width=(\d+)\s*Height=(\d+)", text):
+    # Names can hold spaces ('v ash', 'cracked mud': trop01, hesp02).
+    for blk in re.findall(r"\[(\d+)\]\s*Name=([^\r\n]+?)[ \t]*\r?\n\s*Type=(\d+)\s*Width=(\d+)\s*Height=(\d+)", text):
         pics[blk[1].lower()] = (int(blk[2]), int(blk[3]), int(blk[4]))
     return pics
 
 
-def bid(raw, typ, w, h):
-    """Level 0 without its border: RGB float32 0..1 (Type 1, ARGB1555) or grey float32."""
+def bid(raw, typ, w, h, alpha=False):
+    """Level 0 without its border: float32 0..1. Type 1 ARGB1555 (5-5-5;
+    with alpha: a fourth channel, the 1-bit alpha), type 2 16-bit with a
+    grey picture in the high byte, types 3 and 5 grey 8-bit (the mip chain follows level 0 in the .bid; only level
+    0 is read)."""
     w2, h2 = w + 2, h + 2
     if typ == 1:
         px = np.frombuffer(raw[:w2 * h2 * 2], "<u2").reshape(h2, w2).astype(np.uint32)[1:-1, 1:-1]
-        return np.dstack([((px >> 10) & 31) / 31.0, ((px >> 5) & 31) / 31.0, (px & 31) / 31.0]).astype(np.float32)
+        ch = [((px >> 10) & 31) / 31.0, ((px >> 5) & 31) / 31.0, (px & 31) / 31.0]
+        if alpha:
+            ch.append((px >> 15) & 1)
+        return np.dstack(ch).astype(np.float32)
+    if typ == 2:
+        px = np.frombuffer(raw[:w2 * h2 * 2], "<u2").reshape(h2, w2)[1:-1, 1:-1]
+        # The high byte is the picture, grey (train101's base roads; read as
+        # RGB565 they came out red and green), the low byte its alpha.
+        g = (px >> 8) / 255.0
+        ch = [g, g, g]
+        if alpha:
+            ch.append((px & 255) / 255.0)  # the low byte: alpha (arctic05's base road pieces)
+        return np.dstack(ch).astype(np.float32)
     return (np.frombuffer(raw[:w2 * h2], np.uint8).reshape(h2, w2)[1:-1, 1:-1] / 255.0).astype(np.float32)
 
 
 def fgd(d):
-    """(features {name: dict}, placed [(name, x, y, flag)]); layout in the module docstring of
-    the scratch notes: version 6 (eaton01)."""
+    """(features {name: dict}, placed [(name, x, y, flag)], tiles): version
+    6; the grid is 8x8..32x32 tiles, 256 units a tile (hdr[1] is 8).
+    A feature: name, a 33-byte block (size x, y: 16.16 fixed-point tiles,
+    0x8000 = 0.5 tile = 128 units; bytes 17 and 21: k, the mask's map units
+    a texel as 2^k), colour and mask picture names, 8 zero bytes, then kind
+    (not used here), a (flags, below) and a hash. A placement: name, x, y
+    (map units), flag (4: the mask spans the map), 8 zero bytes."""
     pos = 0
 
     def u32():
@@ -123,13 +204,15 @@ def fgd(d):
         colour = sstr(True)
         mask = sstr(True)
         pos += 8
-        kind, a, b = struct.unpack_from("<3I", d, pos)
+        kind, a, _ = struct.unpack_from("<3I", d, pos)
         pos += 12
-        feats[name] = dict(size=(struct.unpack_from("<I", blk, 2)[0], struct.unpack_from("<I", blk, 6)[0]),
-                           colour=colour.lower(), mask=mask.lower(), kind=kind)
+        sx, sy = struct.unpack_from("<2I", blk, 0)
+        feats[name] = dict(colour=colour.lower(), mask=mask.lower(), kind=kind, a=a, order=len(feats),
+                           k=(blk[17], blk[21]), units=(sx / 256.0, sy / 256.0))
     hdr = struct.unpack_from("<5I", d, pos)
     pos += 20
-    if hdr[2] != TILES or hdr[3] != TILES:
+    tiles = hdr[2]
+    if hdr[3] != tiles or tiles < 4 or tiles > 64 or hdr[1] != 8:
         raise ValueError(f"unexpected grid {hdr}")
     placed = []
     for _ in range(hdr[4]):
@@ -138,26 +221,103 @@ def fgd(d):
         x, y, flag = struct.unpack_from("<3H", d, pos)
         pos += 14
         placed.append((name, x, y, flag))
-    return feats, placed
+    return feats, placed, tiles
 
 
-def recipe(feats, placed):
-    """[(kind, colour, mask, x0, y0, x1, y1)] in drawing order; the light last."""
-    out, light = [], None
-    for name, x, y, flag in placed:
+# Step kinds (compost.txt 'step', the hook's ps_compost).
+BG, LAYER, LIGHT, PATCH, PICTURE, MUL = 0, 1, 2, 3, 4, 5  # 6: the hook's ambient offset draw
+GATE = 8.0  # / 255: a map whose composite misses its pages by more is drawn from its upscaled pages
+# Step flags: colour mirrored in x / y, mask mirrored in x / y, cut by alpha.
+F_CX, F_CY, F_MX, F_MY, F_ALPHA = 1, 2, 4, 8, 16
+
+
+def recipe(feats, placed, units, meta):
+    """Steps (dicts) in drawing order, the light last. Rules (issues #69 and
+    #81; fitted against every map's baked pages, 2026-12-08):
+      - the feature list's order (the map's layer stack: arctic03 lists
+        'snow ... under', 'rock main', 'snow ... over'), each feature's
+        placements in their own order;
+      - a colour picture repeats every (its size in pixels) map units, one
+        texel a unit (a 256 px layer once per 256-unit tile; 64 px city
+        streets, 128 px tarmac and concrete more often), from the map's
+        corner for map-wide layers (flag 4) and the background, from the
+        piece's corner for every piece, masked or not (an unmasked one
+        overwrites its rectangle);
+      - a mask lies at 2^k units a texel from the feature's corner (map-wide
+        with flag 4: from the map's corner); colsm01's 768 px dirt mask at
+        8 units a texel spans 6144 of the map's 4096 units;
+      - colour == mask: a picture at 2^k units a texel cut by its own 1-bit
+        alpha (talon02's bases, hesp03's base roads); with a & 0x4000 (or
+        'light' in its name) the lightmap; desert07's background is such a
+        picture, opaque;
+      - the background is the feature named 'background' (its mask, a map
+        colour picture on hesp03, is not used); else the unmasked feature
+        the size of the map;
+      - a bits 0 / 1 mirror the colour in x / y, bits 2 / 3 the mask."""
+    out, light, bg = [], None, None
+    for name, x, y, flag in sorted(placed, key=lambda p: feats[p[0]]["order"]):
         f = feats[name]
-        if name == "background" or (not f["mask"] and f["kind"] != 0):
-            out.append(("bg", f["colour"], None, 0, 0, MAP_UNITS, MAP_UNITS))
-        elif f["kind"] == 0:
-            light = ("light", f["colour"], None, 0, 0, MAP_UNITS, MAP_UNITS)
-        elif flag & 4:
-            out.append(("layer", f["colour"], f["mask"], 0, 0, MAP_UNITS, MAP_UNITS))
+        sx, sy = f["units"]
+        kx, ky = f["k"]
+        a = f["a"]
+        selfm = bool(f["mask"]) and f["mask"] == f["colour"]
+        is_bg = name.lower() == "background"
+        if selfm and not is_bg and (a & 0x4000 or "light" in f["colour"]):
+            light = dict(kind=LIGHT, colour=f["colour"], mask=None, x0=0, y0=0, x1=units, y1=units)
+            continue
+        cw, ch = meta[f["colour"]][1], meta[f["colour"]][2]
+        flags = (F_CX if a & 1 else 0) | (F_CY if a & 2 else 0) | (F_MX if a & 4 else 0) | (F_MY if a & 8 else 0)
+        s = dict(colour=f["colour"], mask=None, flags=flags, cox=0, coy=0, cpx=cw, cpy=ch, a=a,
+                 macro=f["mask"] if is_bg and not selfm else None)
+        if selfm:
+            x0, y0 = (0, 0) if is_bg else (x, y)
+            s.update(kind=PICTURE, x0=x0, y0=y0, x1=x0 + (cw << kx), y1=y0 + (ch << ky))
+            s.update(mx0=s["x0"], my0=s["y0"], mx1=s["x1"], my1=s["y1"])
+            if not is_bg:
+                s["flags"] |= F_ALPHA
+        elif is_bg:
+            s.update(kind=BG, x0=0, y0=0, x1=units, y1=units)
+        elif not f["mask"]:
+            # a & 0xC0 == 0xC0: an overlay multiplied into the ground (scorch
+            # marks, skid marks, colsm01's fist; styk02 20.4 -> 12.3 / 255
+            # against covering the ground with it, 2026-12-08).
+            mul = (a & 0xC0) == 0xC0
+            s.update(kind=MUL if mul else PATCH, x0=x, y0=y, x1=x + sx, y1=y + sy, cox=x, coy=y)
+            if not mul and meta[f["colour"]][0] == 2:
+                s["flags"] |= F_ALPHA  # a type-2 piece is cut by its alpha (the low byte)
         else:
-            sx, sy = f["size"][0] * TILE_UNITS, f["size"][1] * TILE_UNITS
-            out.append(("layer", f["colour"], f["mask"], x, y, x + sx, y + sy))
-    if light:
-        out.append(light)
-    return out
+            x0, y0 = (0, 0) if flag & 4 else (x, y)
+            x1, y1 = (units, units) if flag & 4 else (x + sx, y + sy)
+            mw, mh = meta[f["mask"]][1], meta[f["mask"]][2]
+            s.update(kind=LAYER, mask=f["mask"], x0=x0, y0=y0, x1=x1, y1=y1, mx0=x0, my0=y0,
+                     mx1=x0 + (mw << kx), my1=y0 + (mh << ky),
+                     moff=MASK_OFFSET if x1 - x0 == units else 0.0)
+            if not flag & 4:
+                # A masked piece's colour starts at the piece's corner too
+                # (2026-12-09, against the game's own tiles on carps01:
+                # 6.1 -> 4.5 / 255, worst 13.8 -> 6.0; against the pages
+                # carps01 2.60 -> 1.76, thark01 2.18 -> 1.68, hesp03 2.66
+                # -> 1.50, no map worse).
+                s.update(cox=x, coy=y)
+        if s["kind"] in (BG, PICTURE) and is_bg:
+            bg = s
+        else:
+            out.append(s)
+    # Unmasked features the size of the map besides the background
+    # ('sand_red_overlay' on doneg01, 'desert02_cracks'; a & 0x80) are not in
+    # the baked pages: left out (desert02 39.9 -> 9.1 / 255 against drawing
+    # them over the map, 2026-12-08).
+    if bg:
+        out = [s for s in out if not (s["kind"] in (PATCH, MUL) and s["x1"] - s["x0"] >= units and
+                                      s["y1"] - s["y0"] >= units)]
+    if not bg:
+        # No feature named 'background': the first unmasked one the size of
+        # the map is it.
+        for i, s in enumerate(out):
+            if s["kind"] == PATCH and s["x1"] - s["x0"] >= units and s["y1"] - s["y0"] >= units:
+                bg = dict(out.pop(i), kind=BG, cox=0, coy=0)
+                break
+    return ([bg] if bg else []) + out + ([light] if light else [])
 
 
 def sample(a, mx, my, wrap):
@@ -167,59 +327,217 @@ def sample(a, mx, my, wrap):
                      borderMode=border)
 
 
-def compose(pics, steps, tx, ty, n, tint=(1, 1, 1)):
-    """The game's blend of tile (tx, ty) at n x n (numpy; for the tint fit and checks)."""
+def rgb(a):
+    """A grey (2D) picture as three channels (other maps' lightmaps and
+    masks are grey 8-bit; eaton01's light is colour)."""
+    if a.ndim == 2:
+        return np.dstack([a, a, a])
+    return a
+
+
+def compose(pics, steps, tx, ty, n, units, tint=(1, 1, 1), offset=(0, 0, 0)):
+    """The game's blend of tile (tx, ty) at n x n (numpy; for the tint fit
+    and checks; the hook's ps_compost does the same on the GPU)."""
     p = (np.arange(n) + 0.5) / n * TILE_UNITS
     wx, wy = np.meshgrid(tx * TILE_UNITS + p, ty * TILE_UNITS + p)
     c = np.zeros((n, n, 3), np.float32)
-    for kind, colour, mask, x0, y0, x1, y1 in steps:
-        if x1 <= tx * TILE_UNITS or x0 >= (tx + 1) * TILE_UNITS or y1 <= ty * TILE_UNITS or y0 >= (ty + 1) * TILE_UNITS:
+    for s in steps:
+        col = pics[s["colour"]]
+        h, w = col.shape[:2]
+        if s["kind"] == LIGHT:
+            c = c * sample(rgb(col)[..., :3], wx / units * w + MASK_OFFSET, wy / units * h + MASK_OFFSET, False)
             continue
-        col = pics[colour]
-        if kind == "light":
-            s = col.shape[0]
-            c = c * sample(col, wx / MAP_UNITS * s + MASK_OFFSET, wy / MAP_UNITS * s + MASK_OFFSET, False)
+
+        if s["x1"] <= tx * TILE_UNITS or s["x0"] >= (tx + 1) * TILE_UNITS or \
+                s["y1"] <= ty * TILE_UNITS or s["y0"] >= (ty + 1) * TILE_UNITS:
             continue
-        cs = col.shape[0]
-        layer = sample(col, wx / TILE_UNITS * cs, wy / TILE_UNITS * cs, True)
-        if kind == "bg":
+        win = (wx >= s["x0"]) & (wx < s["x1"]) & (wy >= s["y0"]) & (wy < s["y1"])
+        if s["kind"] == PICTURE:
+            u, v = (wx - s["mx0"]) / (s["mx1"] - s["mx0"]), (wy - s["my0"]) / (s["my1"] - s["my0"])
+            u = 1 - u if s["flags"] & F_CX else u
+            v = 1 - v if s["flags"] & F_CY else v
+            # map-sized pictures half a texel in, as map-wide masks (desert07
+            # 3.79 -> 3.15 / 255)
+            po = MASK_OFFSET if s["x1"] - s["x0"] >= units else 0.0
+            d = sample(rgb(col), u * w + po, v * h + po, False)
+            al = (d[..., 3] if s["flags"] & F_ALPHA and d.shape[2] > 3 else 1.0) * win
+            c = c * (1 - al[..., None]) + d[..., :3] * al[..., None]
+            continue
+        # One texel a map unit, from the colour's origin.
+        u, v = wx - s["cox"], wy - s["coy"]
+        u = -u if s["flags"] & F_CX else u
+        v = -v if s["flags"] & F_CY else v
+        layer = sample(rgb(col)[..., :3], u * w / s["cpx"], v * h / s["cpy"], True)
+        if s["kind"] == BG:
             c = layer
             continue
-        m = pics[mask]
-        ms = m.shape[0]
-        u, v = (wx - x0) / (x1 - x0), (wy - y0) / (y1 - y0)
-        off = MASK_OFFSET if (x1 - x0) == MAP_UNITS else 0.0
-        w = sample(m, u * ms + off, v * ms + off, False)
-        w = w * ((u >= 0) & (u < 1) & (v >= 0) & (v < 1))
-        c = c * (1 - w[..., None]) + layer * w[..., None]
-    return c * np.asarray(tint, np.float32)
+        if s["kind"] == PATCH:
+            if s["flags"] & F_ALPHA and col.shape[2] > 3:
+                al = sample(col[..., 3], u * w / s["cpx"], v * h / s["cpy"], True) * win
+                c = c * (1 - al[..., None]) + layer * al[..., None]
+            else:
+                c = np.where(win[..., None], layer, c)
+            continue
+        if s["kind"] == MUL:
+            c = np.where(win[..., None], c * layer, c)
+            continue
+        m = pics[s["mask"]]
+        m = m[..., 0] if m.ndim == 3 else m
+        mh, mw = m.shape
+        u, v = (wx - s["mx0"]) / (s["mx1"] - s["mx0"]), (wy - s["my0"]) / (s["my1"] - s["my0"])
+        u = 1 - u if s["flags"] & F_MX else u
+        v = 1 - v if s["flags"] & F_MY else v
+        wgt = sample(m, u * mw + s["moff"], v * mh + s["moff"], False)
+        wgt = wgt * win * (u >= 0) * (u < 1) * (v >= 0) * (v < 1)
+        c = c * (1 - wgt[..., None]) + layer * wgt[..., None]
+    return c * np.asarray(tint, np.float32) + np.asarray(offset, np.float32)
 
 
-def upscale_colour(model, img, boost=1.2):
-    """4x of a repeating colour layer (wrap padding), then the fine-detail boost (0: none; the
-    pack's 'Mechs use 1.2, on sand it read as speckle, owner 2026-12-04); the shrink-back check
-    falls back to plain, then to Lanczos."""
+def map_error(pics, steps, tiles, units, page, tint, offset):
+    """Mean absolute difference (0..255) of the whole map against its baked
+    level-1 pages: every tile composited at twice the page block's size and
+    boxed down to it (each tile with only the steps that reach it)."""
+    TU = TILE_UNITS
+    bs = page.shape[0] // tiles
+    by_tile = [[[] for _ in range(tiles)] for _ in range(tiles)]
+    for s in steps:
+        if s["kind"] in (BG, LIGHT):
+            for row in by_tile:
+                for cell in row:
+                    cell.append(s)
+            continue
+        for ty in range(max(0, int(s["y0"] // TU)), min(tiles - 1, int((s["y1"] - 1e-3) // TU)) + 1):
+            for tx in range(max(0, int(s["x0"] // TU)), min(tiles - 1, int((s["x1"] - 1e-3) // TU)) + 1):
+                by_tile[ty][tx].append(s)
+    total = 0.0
+    ours_sig, page_sig = [], []
+    ours_img = np.zeros((tiles * bs, tiles * bs, 3), np.float32)
+    cell = bs // SIG
+    for ty in range(tiles):
+        for tx in range(tiles):
+            c = compose(pics, by_tile[ty][tx], tx, ty, bs * 2, units, tint, offset)
+            c = np.clip(c.reshape(bs, 2, bs, 2, 3).mean((1, 3)), 0, 1)
+            blk = page[ty * bs:(ty + 1) * bs, tx * bs:(tx + 1) * bs]
+            ours_img[ty * bs:(ty + 1) * bs, tx * bs:(tx + 1) * bs] = c
+            total += float(np.abs(c - blk).mean())
+            ours_sig.append(c.reshape(SIG, cell, SIG, cell, 3).mean((1, 3)).ravel() * 255)
+            page_sig.append(blk.reshape(SIG, cell, SIG, cell, 3).mean((1, 3)).ravel() * 255)
+    ours_sig = np.array(ours_sig)
+    return (total / (tiles * tiles) * 255, recognised(ours_sig, np.array(page_sig)), distinct(ours_sig),
+            np.clip(ours_sig + 0.5, 0, 255).astype(np.uint8), ours_img)
+
+
+def hook_recognised(sigs, tiles, seed=69):
+    """The share of tiles the hook (hdtex_pack.cpp FindTerrain) recognises
+    when the game's tile is our composite with +-1 noise (its 16-bit
+    upload), visiting the tiles row by row: the best signature after a
+    per-channel gain, at most 6; when the next is not 1.5 times worse, the
+    look-alike (within 1.5 / 255 of the best) nearest the last tile
+    recognised (within 8 tiles), else the best."""
+    rng = np.random.default_rng(seed)
+    n = len(sigs)
+    ref = sigs.astype(np.float32)
+    rm = ref.reshape(n, -1, 3).mean(1)
+    last = None
+    ok = 0
+    for i in range(n):
+        u = ref[i] + rng.uniform(-1, 1, ref[i].shape)
+        um = u.reshape(-1, 3).mean(0)
+        g = np.where(rm > 1, um / np.maximum(rm, 1e-6), 1.0)
+        e = np.abs(u.reshape(-1, 3)[None] - ref.reshape(n, -1, 3) * g[:, None, :]).mean((1, 2))
+        order = np.argsort(e)
+        best = e[order[0]]
+        pick = None
+        if best <= 6.0:
+            pick = order[0]
+            if n > 1 and e[order[1]] < best * 1.5 and last is not None:
+                close = np.nonzero(e <= best + 1.5)[0]
+                d = (close % tiles - last % tiles) ** 2 + (close // tiles - last // tiles) ** 2
+                if d.min() <= 64:
+                    pick = close[np.argmin(d)]
+        if pick is not None:
+            last = pick
+            # right if it is the tile, or a look-alike (its signature within 2)
+            ok += int(pick == i or np.abs(ref[pick] - ref[i]).mean() <= 2.0)
+    return ok / n
+
+
+def distinct(sigs):
+    """The share of tiles whose signature is at least 4 / 255 (the 16-bit
+    upload's rounding and then some) from every other tile's after the
+    per-channel gain: the hook can tell them apart."""
+    n = len(sigs)
+    m = sigs.reshape(n, -1, 3).mean(1)
+    ok = 0
+    for i in range(n):
+        g = np.where(m > 1, m[i] / np.maximum(m, 1e-6), 1.0)
+        e = np.abs(sigs[i].reshape(-1, 3)[None] - sigs.reshape(n, -1, 3) * g[:, None, :]).mean((1, 2))
+        e[i] = 1e9
+        ok += int(e.min() >= 4.0)
+    return ok / n
+
+
+def recognised(ours, pages):
+    """The share of tiles the hook (hdtex_pack.cpp FindTerrain) would match to
+    the right tile, our composite standing for the game's run-time tile: per
+    candidate a gain per channel (the tiles' mean colours), the mean absolute
+    difference of the 8 x 8 cells, taken when at most 6 and the next best at
+    least 1.5 times worse."""
+    n = len(ours)
+    um = ours.reshape(n, -1, 3).mean(1)
+    pm = pages.reshape(n, -1, 3).mean(1)
+    ok = 0
+    for i in range(n):
+        g = np.where(pm > 1, um[i] / np.maximum(pm, 1e-6), 1.0)
+        e = np.abs(ours[i].reshape(-1, 3)[None] - pages.reshape(n, -1, 3) * g[:, None, :]).mean((1, 2))
+        order = np.argsort(e)
+        best, second = e[order[0]], e[order[1]] if n > 1 else 1e9
+        ok += int(order[0] == i and best <= 6.0 and second >= best * 1.5)
+    return ok / n
+
+
+def upscale_colour(model, img, boost=1.2, wrap=True):
+    """4x of a colour layer (wrap padding: it repeats; edge for a picture),
+    then the fine-detail boost (0: none; the pack's 'Mechs use 1.2, on sand
+    it read as speckle, owner 2026-12-04); the shrink-back check falls back
+    to plain, then to Lanczos. Returns (picture, which one and its
+    shrink-back error)."""
     import torch
     pad = build.PAD
-    src8 = np.clip(img * 255 + 0.5, 0, 255).astype(np.uint8)
-    x = np.pad(src8, ((pad, pad), (pad, pad), (0, 0)), mode="wrap")
+    src8 = np.clip(img[..., :3] * 255 + 0.5, 0, 255).astype(np.uint8)
+    x = np.pad(src8, ((pad, pad), (pad, pad), (0, 0)), mode="wrap" if wrap else "edge")
     t = torch.from_numpy(x).permute(2, 0, 1)[None].cuda().to(torch.bfloat16) / 255
     with torch.no_grad():
         o = model(t)[0].float().clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255
     o = o[pad * 4:-pad * 4, pad * 4:-pad * 4]
-    for c in ([build.boost_detail(o, (boost, 2.0))] if boost else []) + [o]:
+    # The strongest boost up to the asked one that still passes the check
+    # (steps of 0.2 down to 0.2; boost b adds b x the fine detail), then none.
+    steps = [round(b, 1) for b in np.arange(boost, 0.19, -0.2)] if boost > 0.2 else ([boost] if boost else [])
+    tries = [(build.boost_detail(o, (b, 2.0)), f"boost {b:g}") for b in steps] + [(o, "no boost")]
+    for c, how in tries:
         cand = np.clip(c + 0.5, 0, 255).astype(np.uint8)
-        if build.shrink_error(cand, src8, None) <= build.SHRINK_LIMIT:
-            return cand
+        err = build.shrink_error(cand, src8, None)
+        if err <= build.SHRINK_LIMIT:
+            return cand, f"{how}, shrink-back {err:.1f}"
     h, w = src8.shape[:2]
-    return np.asarray(Image.fromarray(src8).resize((w * 4, h * 4), Image.LANCZOS))
+    return np.asarray(Image.fromarray(src8).resize((w * 4, h * 4), Image.LANCZOS)), "Lanczos (shrink-back failed)"
+
+
+def upscale_alpha(a):
+    """A picture's alpha at 4x: Lanczos; a 1-bit alpha cut at one half
+    (clean edges, still 0 or 255)."""
+    up = np.asarray(Image.fromarray(np.clip(a * 255 + 0.5, 0, 255).astype(np.uint8)).resize(
+        (a.shape[1] * 4, a.shape[0] * 4), Image.LANCZOS), np.float32)
+    if np.isin(np.unique(a), (0.0, 1.0)).all():
+        return np.where(up >= 128, 255, 0).astype(np.uint8)
+    return np.clip(up + 0.5, 0, 255).astype(np.uint8)  # an 8-bit alpha (type 2) stays smooth
 
 
 def write_bgra(path, grey_or_rgb):
     a = np.clip(grey_or_rgb * 255 + 0.5, 0, 255).astype(np.uint8)
     if a.ndim == 2:
         a = np.dstack([a, a, a])
-    rgba = np.dstack([a, np.full(a.shape[:2], 255, np.uint8)])
+    rgba = np.dstack([a[..., :3], np.full(a.shape[:2], 255, np.uint8)])
     build.write_dds_bgra(path, [rgba])
 
 
@@ -232,85 +550,211 @@ def main():
     ap.add_argument("--texconv", default=os.environ.get("TEXCONV", "texconv.exe"))
     ap.add_argument("--model", default=build.DETAIL_MODEL)
     ap.add_argument("--boost", type=float, default=0.0, help="fine-detail boost of the colour layers (0: none)")
+    ap.add_argument("--check", action="store_true", help="fit and measure against the pages only (no pictures)")
+    ap.add_argument("--resig", action="store_true",
+                    help="rewrite tint, offset and signatures of the pack's existing compost.txt only")
+    ap.add_argument("--fgd", default=None, help="the recipe's name when it differs from the map's pages")
+    ap.add_argument("--page-sigs", action="store_true",
+                    help="signatures from the baked pages (as Overlord and Eaton) instead of our composite")
+    ap.add_argument("--page-pack", default="hd-textures-play7",
+                    help="a pack with the 4x level-1 pages (for maps drawn from their pages)")
     a = ap.parse_args()
     name = a.map.lower()
-    files = read_archive(a.game, name)
-    pics_meta = tcf(files["textures\\composttexture\\" + name + ".index.tcf"].decode("latin1"))
-    feats, placed = fgd(files["maps\\" + name + "\\" + name + ".fgd"])
-    steps = recipe(feats, placed)
-    used = sorted({s[1] for s in steps} | {s[2] for s in steps if s[2]})
+    index = archive_index(a.game)
+    # The recipe can carry another name than the map's pages (the
+    # gladiatorpit2terrain pages, gladp02.fgd; mr_pyramids_pro, pyramids.fgd).
+    recipe_name = (a.fgd or name).lower()
+    fgd_key = next((k for k in index if k.endswith("\\" + recipe_name + ".fgd")), None)
+    if fgd_key is None:
+        raise SystemExit(f"no .fgd for map {name}")
+    tcf_key = "textures\\composttexture\\" + recipe_name + ".index.tcf"
+    if tcf_key not in index:
+        tcf_key = "textures\\composttexture\\" + name + ".index.tcf"
+    files = read_members(a.game, name, {fgd_key, tcf_key}, index)
+    pics_meta = tcf(files[tcf_key].decode("latin1"))
+    feats, placed, tiles = fgd(files[fgd_key])
+    units = tiles * TILE_UNITS
+    missing_meta = sorted({f[k] for f in feats.values() for k in ("colour", "mask")
+                           if f[k] and f[k] not in pics_meta})
+    feats = {n: f for n, f in feats.items() if f["colour"] in pics_meta and (not f["mask"] or f["mask"] in pics_meta)}
+    placed = [p for p in placed if p[0] in feats]
+    steps = recipe(feats, placed, units, pics_meta)
+    used = sorted({s["colour"] for s in steps} | {s["mask"] for s in steps if s["mask"]})
+    wanted = {"textures\\composttexture\\" + p + ".bid" for p in used}
+    files.update(read_members(a.game, name, wanted, index))
+    missing = [p for p in used if "textures\\composttexture\\" + p + ".bid" not in files]
+    if missing or missing_meta:
+        raise SystemExit("missing layers: " + ", ".join(sorted(set(missing) | set(missing_meta))))
+    with_alpha = {s["colour"] for s in steps if s.get("flags", 0) & F_ALPHA}
+    pictures = {s["colour"] for s in steps if s["kind"] == PICTURE}
     pics = {}
     for p in used:
         typ, w, h = pics_meta[p]
-        pics[p] = bid(files["textures\\composttexture\\" + p + ".bid"], typ, w, h)
+        pics[p] = bid(files["textures\\composttexture\\" + p + ".bid"], typ, w, h, alpha=p in with_alpha)
     out = os.path.join(a.pack, "compost", name)
     os.makedirs(out, exist_ok=True)
 
     # The tint: the baked level-1 pages hold the same blend (64 px a tile).
     man = build._manifest(a.work)
     page = build.mosaic_src(a.work, man["mosaics"][name + "_L1"]).astype(np.float32) / 255
-    bs = page.shape[0] // TILES
+    bs = page.shape[0] // tiles
     rng = np.random.default_rng(69)
-    tiles = [tuple(t) for t in rng.integers(0, TILES, (24, 2))]
-    num, den = np.zeros(3), np.zeros(3)
-    for tx, ty in tiles:
-        c = compose(pics, steps, tx, ty, 256)
+    sample_tiles = [tuple(t) for t in rng.integers(0, tiles, (24, 2))]
+    # baked = ours * tint + offset per channel (the bake adds an ambient
+    # term: train101's grass has no blue of its own, its page has; fitted
+    # 2026-12-08, train101 10.5 -> 7.4 / 255), offset kept >= 0 (the hook
+    # adds it).
+    cs, gs = [], []
+    for tx, ty in sample_tiles:
+        c = compose(pics, steps, tx, ty, 256, units)
         c = np.asarray(Image.fromarray(np.clip(c * 255, 0, 255).astype(np.uint8)).resize((bs, bs), Image.BOX),
                        np.float32) / 255
-        g = page[ty * bs:(ty + 1) * bs, tx * bs:(tx + 1) * bs]
-        num += (c * g).reshape(-1, 3).sum(0)
-        den += (c * c).reshape(-1, 3).sum(0)
-    tint = num / den
-    err = []
-    for tx, ty in tiles[:6]:
-        c = compose(pics, steps, tx, ty, 256, tint)
-        c = np.asarray(Image.fromarray(np.clip(c * 255, 0, 255).astype(np.uint8)).resize((bs, bs), Image.BOX),
-                       np.float32) / 255
-        err.append(np.abs(c - page[ty * bs:(ty + 1) * bs, tx * bs:(tx + 1) * bs]).mean() * 255)
-    print(f"tint {tint.round(3)}, against the pages {np.mean(err):.2f} / 255")
+        cs.append(c.reshape(-1, 3))
+        gs.append(page[ty * bs:(ty + 1) * bs, tx * bs:(tx + 1) * bs].reshape(-1, 3))
+    cs, gs = np.concatenate(cs), np.concatenate(gs)
+    tint, offset = np.zeros(3), np.zeros(3)
+    for ch in range(3):
+        lhs = np.stack([cs[:, ch], np.ones(len(cs))], 1)
+        g, o = np.linalg.lstsq(lhs, gs[:, ch], rcond=None)[0]
+        if o < 0:
+            g, o = float((cs[:, ch] * gs[:, ch]).sum() / max((cs[:, ch] ** 2).sum(), 1e-6)), 0.0
+        tint[ch], offset[ch] = g, o
+    err, rec, dist, sigs, ours_img = map_error(pics, steps, tiles, units, page, tint, offset)
+    print(f"map {name}: grid {tiles}x{tiles} ({units} units), {len(used)} layers, {len(steps)} steps", flush=True)
+    hook = hook_recognised(sigs, tiles)
+    # Where the layers cannot make the pages (gladiatorpit2terrain and
+    # mr_pyramids_pro: their pages hold detail no layer has, 2026-12-08), the
+    # near ground is drawn from the map's upscaled level-1 pages themselves
+    # (the pack's 4x copies, shrink-back checked), one picture per page
+    # cell; no light, tint or offset (the pages hold them). The game's tiles
+    # are still recognised by the signatures of the layer composite.
+    page_cells = None
+    if err > GATE:
+        mo = man["mosaics"][name + "_L1"]
+        t = mo["tile"]
+        upt = units / (mo["cols"] * t)  # map units a page pixel
+        page_cells = []
+        for k, pid in sorted(mo["cells"].items()):
+            c, r = (int(v) for v in k.split(","))
+            x0, y0 = c * t * upt, r * t * upt
+            page_cells.append(dict(kind=PICTURE, colour="__page_" + pid, mask=None, flags=0, cox=0, coy=0,
+                                   cpx=t, cpy=t, x0=x0, y0=y0, x1=x0 + t * upt, y1=y0 + t * upt,
+                                   mx0=x0, my0=y0, mx1=x0 + t * upt, my1=y0 + t * upt, pid=pid))
+            pics["__page_" + pid] = build.load_src(a.work, pid)[0].astype(np.float32) / 255
+        after = map_error(pics, page_cells, tiles, units, page, (1, 1, 1), (0, 0, 0))[0]
+        print(f"drawn from its upscaled pages: {err:.2f} -> {after:.2f} / 255", flush=True)
+        err = after
+    print(f"tint {tint.round(3)}, offset {(offset * 255).round(1)}, against the pages {err:.2f} / 255, "
+          f"tiles the hook recognises {hook * 100:.0f}% (distinct {dist * 100:.0f}%; by the pages' "
+          f"signatures {rec * 100:.0f}%)", flush=True)
+    # The hook recognises the game's composited tiles by these signatures:
+    # our composite of the same recipe, not the baked pages (on
+    # gladiatorpit2terrain the pages hold detail the layers do not, and only
+    # 4% of tiles would have matched them).
+    sig_lines = [f"sig {i % tiles} {i // tiles} {sigs[i].tobytes().hex()}" for i in range(tiles * tiles)]
+    if a.page_sigs:
+        # The baked page block of each tile (as for Overlord and Eaton): sharp
+        # and particular to the tile. The composite's own signatures are
+        # smoother and let other pictures pass for tiles (2026-12-08: pages,
+        # trees, other maps' tiles).
+        bs = page.shape[0] // tiles
+        sig_lines = []
+        for ty in range(tiles):
+            for tx in range(tiles):
+                blk = page[ty * bs:(ty + 1) * bs, tx * bs:(tx + 1) * bs]
+                sg = np.asarray(Image.fromarray(np.clip(blk * 255 + 0.5, 0, 255).astype(np.uint8))
+                                .resize((SIG, SIG), Image.BOX))
+                sig_lines.append(f"sig {tx} {ty} {sg.tobytes().hex()}")
+    if a.resig:
+        path = os.path.join(a.pack, "compost", name, "compost.txt")
+        old = open(path).read().split("\n")
+        keep = [ln for ln in old if ln and not ln.startswith(("sig ", "tint ", "offset "))]
+        head = [ln for ln in keep if ln.startswith(("#", "map ", "size "))]
+        rest = [ln for ln in keep if ln not in head]
+        body = head + ["tint %.4f %.4f %.4f" % tuple(tint), "offset %.4f %.4f %.4f" % tuple(offset)] + rest + sig_lines
+        with open(path, "w") as f:
+            f.write("\n".join(body) + "\n")
+        print(f"{path}: tint, offset and signatures rewritten")
+        return
+    if a.check:
+        return
+    if page_cells is not None:
+        import shutil
+        body = [f"map {name}", f"size {units} {tiles}", "tint 1 1 1", "offset 0 0 0"]
+        for i, s in enumerate(page_cells):
+            src = os.path.join(a.page_pack, s["pid"] + ".dds")
+            if not os.path.isfile(src):
+                raise SystemExit(f"no upscaled page {src} (--page-pack: a pack with the 4x pages)")
+            shutil.copyfile(src, os.path.join(out, f"p{i}.dds"))
+            body.append(f"pic {i} p{i}.dds colour")
+        for i, s in enumerate(page_cells):
+            body.append(f"step {PICTURE} {i} -1 {s['x0']:g} {s['y0']:g} {s['x1']:g} {s['y1']:g} {s['mx0']:g} "
+                        f"{s['my0']:g} {s['mx1']:g} {s['my1']:g} 0 0 {s['cpx']:g} {s['cpy']:g} 0 0")
+        page_files = sorted({c for lv in ("_L0", "_L1") if name + lv in man["mosaics"]
+                             for c in man["mosaics"][name + lv]["cells"].values()})
+        for k in range(0, len(page_files), 16):
+            body.append("pages " + " ".join(f"{c}.dds" for c in page_files[k:k + 16]))
+        body += sig_lines
+        with open(os.path.join(out, "compost.txt"), "w") as f:
+            f.write("# MW4 terrain compositing (issue #69), tools/hdtextures/compost.py: from the upscaled pages\n")
+            f.write("\n".join(body) + "\n")
+        print(f"{out}: {len(page_cells)} upscaled pages")
+        return
 
-    # Pictures: colour layers upscaled, masks and light as they are.
+    # Pictures: colour layers upscaled (pictures with their alpha), masks
+    # and light as they are.
     import torch
     torch.backends.cudnn.enabled = False
     from spandrel import ModelLoader
     model = ModelLoader().load_from_file(a.model).model.cuda().eval().to(torch.bfloat16)
-    index, lines, todo_bc7 = {}, [], []
+    index_by_pic, lines, todo_bc7 = {}, [], []
+    lights = {s["colour"] for s in steps if s["kind"] == LIGHT}
+    colours = {s["colour"] for s in steps if s["kind"] != LIGHT}
     for i, p in enumerate(used):
-        typ = pics_meta[p][0]
-        is_light = any(s[0] == "light" and s[1] == p for s in steps)
-        is_colour = typ == 1 and not is_light
-        if is_colour:
+        if p in colours and pics_meta[p][0] in (1, 2):
             fn = f"c{i}.dds"
             png = os.path.join(out, f"c{i}.png")
-            Image.fromarray(upscale_colour(model, pics[p], a.boost)).save(png)
+            up, how = upscale_colour(model, pics[p], a.boost, wrap=p not in pictures)
+            if p in with_alpha:
+                up = np.dstack([up, upscale_alpha(pics[p][..., 3])])
+                how += ", 1-bit alpha"
+            Image.fromarray(up).save(png)
             todo_bc7.append(png)
-            kind = "colour"
+            kind = "colour, " + how
         else:
             fn = f"m{i}.dds"
             write_bgra(os.path.join(out, fn), pics[p])
-            kind = "light" if is_light else "mask"
-        index[p] = i
-        lines.append(f"pic {i} {fn} {kind}")
+            kind = "light" if p in lights else ("colour (grey)" if p in colours else "mask")
+        index_by_pic[p] = i
+        lines.append(f"pic {i} {fn} {kind.split(',')[0].split(' ')[0]}")
         print(f"  {fn} {p} ({kind})", flush=True)
     if todo_bc7:
         subprocess.run([a.texconv, "-nologo", "-y", "-f", "BC7_UNORM", "-m", "0", "-wrap", "-dx10", "-o", out]
                        + todo_bc7, check=True, stdout=subprocess.DEVNULL)
         for png in todo_bc7:
             os.remove(png)
-    body = [f"map {name}", f"size {MAP_UNITS} {TILES}", "tint %.4f %.4f %.4f" % tuple(tint)] + lines
-    for kind, colour, mask, x0, y0, x1, y1 in steps:
-        if kind == "bg":
-            body.append(f"bg {index[colour]}")
-        elif kind == "light":
-            body.append(f"light {index[colour]} {MASK_OFFSET} {pics[colour].shape[0]}")
-        else:
-            off = MASK_OFFSET if (x1 - x0) == MAP_UNITS else 0.0
-            body.append(f"layer {index[colour]} {index[mask]} {x0} {y0} {x1} {y1} {off} {pics[mask].shape[0]}")
-    for ty in range(TILES):
-        for tx in range(TILES):
-            blk = page[ty * bs:(ty + 1) * bs, tx * bs:(tx + 1) * bs]
-            s = np.asarray(Image.fromarray(np.clip(blk * 255 + 0.5, 0, 255).astype(np.uint8)).resize((SIG, SIG), Image.BOX))
-            body.append(f"sig {tx} {ty} {s.tobytes().hex()}")
+    body = [f"map {name}", f"size {units} {tiles}", "tint %.4f %.4f %.4f" % tuple(tint),
+            "offset %.4f %.4f %.4f" % tuple(offset)] + lines
+    for s in steps:
+        if s["kind"] == LIGHT:
+            body.append(f"light {index_by_pic[s['colour']]} {MASK_OFFSET} {pics[s['colour']].shape[0]}")
+            continue
+        mask = index_by_pic[s["mask"]] if s["mask"] else -1
+        m = (s.get("mx0", s["x0"]), s.get("my0", s["y0"]), s.get("mx1", s["x1"]), s.get("my1", s["y1"]))
+        moff = s.get("moff", 0.0) / pics[s["mask"]].shape[0] if s["mask"] else 0.0
+        if s["kind"] == PICTURE and s["x1"] - s["x0"] >= units:
+            moff = MASK_OFFSET / pics[s["colour"]].shape[0]  # a map-sized picture half a texel in
+        body.append(f"step {s['kind']} {index_by_pic[s['colour']]} {mask} {s['x0']:g} {s['y0']:g} {s['x1']:g} "
+                    f"{s['y1']:g} {m[0]:g} {m[1]:g} {m[2]:g} {m[3]:g} {s['cox']:g} {s['coy']:g} {s['cpx']:g} "
+                    f"{s['cpy']:g} {s['flags']} {moff:.6g}")
+    # The map's baked page files: the hook knows which map is loaded from the
+    # first page it replaces and matches composited tiles against that map
+    # only (every map in the pack is ~90 x 1024 signatures).
+    page_files = sorted({c for lv in ("_L0", "_L1") if name + lv in man["mosaics"]
+                         for c in man["mosaics"][name + lv]["cells"].values()})
+    for k in range(0, len(page_files), 16):
+        body.append("pages " + " ".join(f"{c}.dds" for c in page_files[k:k + 16]))
+    body += sig_lines
     with open(os.path.join(out, "compost.txt"), "w") as f:
         f.write("# MW4 terrain compositing (issue #69), tools/hdtextures/compost.py\n")
         f.write("\n".join(body) + "\n")
