@@ -123,6 +123,33 @@ loose files in `Content\Textures\CompostTexture\` (read after the
 archives). The other 24 maps have no `.fgd` anywhere: no run-time
 compositing, their near ground is the baked pages (upscaled in the pack).
 
+**Approved and frozen (owner, 2026-12-09).** Tharkad Overlord (thark01),
+Eaton (eaton01: Merc Alley, A and B and four more missions) and Halloran V -
+Offshore (carps01: four missions) are approved in play; their textures
+"are considered good and shouldn't be touched anymore; if we find other
+maps that share them we should only update the new textures". The record:
+
+```
+python tools\hdtextures\freeze.py <game> hd-textures-work hd-textures-halloran5 thark01 eaton01 carps01
+python tools\hdtextures\frozen_layers.py <game> hd-textures-work
+```
+
+`freeze.py` writes `frozen.json`: the three maps, their 12 missions, and
+5,323 texture ids, every texture of the shared archives (vehicles,
+buildings, 'Mechs, effects: seen on all three) and of those maps' and
+missions' own archives, with their terrain pages. `frozen_layers.py`
+writes `frozen-layers.json`: the 37 approved ground layers by name (found by
+shrinking each approved picture back and matching it to the map's original
+layers). The tools hold to it: `build.py finish` leaves frozen textures as
+they are, `merge.py` stops if an override would replace one (or an approved
+map's compost build), and `compost.py` refuses to rebuild an approved map and
+copies a shared layer's approved picture instead of upscaling it again
+(`--unfreeze` / `MERGE_UNFREEZE=1` only on the owner's word).
+
+`mission_maps.py <game> <pack>` lists which terrain map each mission plays
+on: 32 maps for the 78 missions, all composited at run time; the work is
+one build per map, not per mission.
+
 Textures with alpha (2026-12-09, found by the owner on Halloran V: parked
 cars drawn black, the crane and oil rig lattices stepped):
 

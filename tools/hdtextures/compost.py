@@ -57,6 +57,7 @@ compost.txt:
 """
 
 import argparse
+import json
 import os
 import re
 import struct
@@ -558,8 +559,23 @@ def main():
                     help="signatures from the baked pages (as Overlord and Eaton) instead of our composite")
     ap.add_argument("--page-pack", default="hd-textures-play7",
                     help="a pack with the 4x level-1 pages (for maps drawn from their pages)")
+    ap.add_argument("--unfreeze", action="store_true",
+                    help="allow rebuilding a map the owner approved (frozen.json), and upscale its shared layers again")
     a = ap.parse_args()
     name = a.map.lower()
+    # The owner's approved maps and their ground layers (freeze.py,
+    # frozen_layers.py; 2026-12-09: "considered good and shouldn't be touched
+    # anymore; if other maps share them only update the new textures").
+    frozen_maps, frozen_layers = set(), {}
+    if not a.unfreeze:
+        fz = os.path.join(a.work, "frozen.json")
+        if os.path.exists(fz):
+            frozen_maps = set(json.load(open(fz)).get("maps", []))
+        fl = os.path.join(a.work, "frozen-layers.json")
+        if os.path.exists(fl):
+            frozen_layers = json.load(open(fl))
+    if name in frozen_maps and not (a.check or a.resig):
+        raise SystemExit(f"{name} is approved (frozen.json): not rebuilt (--unfreeze to override)")
     index = archive_index(a.game)
     # The recipe can carry another name than the map's pages (the
     # gladiatorpit2terrain pages, gladp02.fgd; mr_pyramids_pro, pyramids.fgd).
@@ -711,6 +727,15 @@ def main():
     lights = {s["colour"] for s in steps if s["kind"] == LIGHT}
     colours = {s["colour"] for s in steps if s["kind"] != LIGHT}
     for i, p in enumerate(used):
+        if p in colours and pics_meta[p][0] in (1, 2) and p in frozen_layers and p not in with_alpha:
+            # A layer an approved map has: its approved picture, as it is.
+            import shutil
+            fn = f"c{i}.dds"
+            shutil.copyfile(frozen_layers[p][0], os.path.join(out, fn))
+            index_by_pic[p] = i
+            lines.append(f"pic {i} {fn} colour")
+            print(f"  {fn} {p} (colour, the approved layer {frozen_layers[p][0]})", flush=True)
+            continue
         if p in colours and pics_meta[p][0] in (1, 2):
             fn = f"c{i}.dds"
             png = os.path.join(out, f"c{i}.png")

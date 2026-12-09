@@ -443,6 +443,24 @@ def is_sky_unit(man, uid):
     return not uid.startswith("m_") and any(SKY_RE.search(n) for n in man["items"][uid]["names"])
 
 
+def frozen(work):
+    """(texture ids, map names) the owner approved (freeze.py, frozen.json in
+    the work folder; 2026-12-09: "considered good and shouldn't be touched
+    anymore"). Empty when there is no such file."""
+    path = os.path.join(work, "frozen.json")
+    if not os.path.exists(path):
+        return set(), set()
+    with open(path) as f:
+        d = json.load(f)
+    return set(d.get("textures", [])), set(d.get("maps", []))
+
+
+def is_frozen(unit, ids, maps):
+    if unit.startswith("m_"):
+        return unit[2:].rsplit("_", 1)[0].lower() in maps
+    return unit in ids
+
+
 def read_only(path):
     """A scope file: one upscale unit per line ('m_<mosaic>' or a texture id)."""
     if not path:
@@ -1003,6 +1021,13 @@ def cmd_finish(work, pack, ai, texconv, jobs, tc_jobs, opts=None, only=None):
     os.makedirs(pack, exist_ok=True)
     os.makedirs(os.path.join(work, opts["raw_dir"]), exist_ok=True)
     us = [(u, k) for u, k in units(man) if only is None or u in only]
+    if not opts.get("unfreeze"):
+        ids, maps = frozen(work)
+        kept = [(u, k) for u, k in us if not is_frozen(u, ids, maps)]
+        if len(kept) != len(us):
+            print(f"{len(us) - len(kept)} approved (frozen) units left as they are (frozen.json; --unfreeze "
+                  f"to override)", flush=True)
+        us = kept
     entries = []
     failed = []
     raws = []
@@ -1092,6 +1117,8 @@ def main():
     p.add_argument("--alpha-blur", type=float, default=0.0, help="soften sprite alpha before the cut (4x px)")
     p.add_argument("--alpha-source", type=float, default=0.0,
                    help="cut-out outline from the original alpha softened by this many texels (0: the model's)")
+    p.add_argument("--unfreeze", action="store_true",
+                   help="also rebuild the textures the owner approved (frozen.json); normally left as they are")
     p.add_argument("--binary-edge", type=float, default=0.0,
                    help="1-bit masks that are not sprites: outline from the original alpha, blurred this much (4x px) and cut")
     p.add_argument("--boost", action="append", default=[],
@@ -1116,7 +1143,8 @@ def main():
                    {"detail_dir": a.detail_dir, "sky_dir": a.sky_dir, "raw_dir": a.raw_dir,
                     "model_alpha": a.model_alpha, "boosts": [tuple(float(v) for v in b.split("/")) for b in a.boost],
                     "sprite_dir": a.sprite_dir, "alpha_blur": a.alpha_blur,
-                    "alpha_source": a.alpha_source, "binary_edge": a.binary_edge}, read_only(a.only))
+                    "alpha_source": a.alpha_source, "binary_edge": a.binary_edge,
+                    "unfreeze": a.unfreeze}, read_only(a.only))
 
 
 if __name__ == "__main__":
