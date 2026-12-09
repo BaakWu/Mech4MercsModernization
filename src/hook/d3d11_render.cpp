@@ -1598,6 +1598,17 @@ bool ApplyState(DrawState* s, bool* into_twin) {
                          s->rs[D3DRENDERSTATE_ZENABLE] && s->depth
                      ? 1
                      : 0;
+    // An upscaled 1-bit mask (lattices, railings) drawn as coverage: its
+    // levels blended (linear mips, below) and cut at one half, the mask's
+    // own edge. With the game's "not 0" on stepped mip levels the outline
+    // crept along thin bars as the view moved (owner, 2026-12-09: "like an
+    // escalator" on the oil rig's derrick).
+    const GpuTexture* mask_tex = s->texture[0];
+    const bool a2c_mask = c.misc2[0] && mask_tex && mask_tex->hd && mw4hdtex::Enhanced() && !g_flat_icon &&
+                          mask_tex->hd_alpha && !mask_tex->hd_cutout;
+    if (a2c_mask) {
+        c.misc[1] = 128;
+    }
     ID3D11BlendState* blend = c.misc2[0] ? g_blend_a2c : BlendFor(*s);
     if (blend != g_bound.blend) {
         g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
@@ -1643,9 +1654,10 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         if (hd && (mip == D3DTFP_NONE || mip == 0 || tex->hd_alpha || tex->hd_cutout || terrain_bias != 0.0f)) {
             DWORD t[32];
             memcpy(t, s->tss[stage], sizeof(t));
-            t[D3DTSS_MIPFILTER] = tex->hd_alpha && !tex->hd_cutout ? D3DTFP_POINT : D3DTFP_LINEAR;
+            const bool smooth_mask = stage == 0 && a2c_mask;  // drawn as coverage (above)
+            t[D3DTSS_MIPFILTER] = tex->hd_alpha && !tex->hd_cutout && !smooth_mask ? D3DTFP_POINT : D3DTFP_LINEAR;
             t[D3DTSS_MAXMIPLEVEL] = 0;
-            if (tex->hd_cutout) {
+            if (tex->hd_cutout || smooth_mask) {
                 t[D3DTSS_MAGFILTER] = D3DTFG_LINEAR;
                 t[D3DTSS_MINFILTER] = D3DTFN_LINEAR;
             }
@@ -1656,7 +1668,7 @@ bool ApplyState(DrawState* s, bool* into_twin) {
                 const float b = AsFloat(t[D3DTSS_MIPMAPLODBIAS]) + terrain_bias;
                 memcpy(&t[D3DTSS_MIPMAPLODBIAS], &b, sizeof(b));
             }
-            smp = SamplerFor(t, aniso && (!tex->hd_alpha || tex->hd_cutout));
+            smp = SamplerFor(t, aniso && (!tex->hd_alpha || tex->hd_cutout || smooth_mask));
         } else {
             smp = SamplerFor(s->tss[stage], aniso && !(hd && tex->hd_alpha));
         }
