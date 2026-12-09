@@ -330,7 +330,8 @@ float4 ps_shadow(QuadOut i) : SV_Target {
 // issue #81). smp0 repeats, smp1 clamps. quad_depth: x 1 / map units (the
 // light's uv), y the mask's half-texel offset in uv, z the step's kind (0
 // background, 1 layer, 2 light, 3 piece, 4 picture, 5 piece multiplied in,
-// 6 the bake's ambient offset added), w its flags (1 / 2
+// 6 the bake's ambient offset added, 7 piece added: runway light strips,
+// a & 0x1C0 == 0x80), w its flags (1 / 2
 // colour mirrored x / y, 4 / 8 mask mirrored x / y, 16 cut by the picture's
 // alpha). quad_color: the mask's (picture's) rect (x0, y0, 1 / width,
 // 1 / height); the light's: rgb the map's tint. quad_extra: the colour's
@@ -342,7 +343,7 @@ float4 ps_compost(QuadOut i) : SV_Target {
         float3 l = tex0.Sample(smp1, i.uv * quad_depth.x + quad_depth.y).rgb;
         return float4(l * quad_color.rgb, 1.0);
     }
-    if (kind > 5.5) {
+    if (kind > 5.5 && kind < 6.5) {
         return float4(quad_color.rgb, 1.0);
     }
     float2 muv = (i.uv - quad_color.xy) * quad_color.zw;
@@ -2115,12 +2116,12 @@ ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count,
         if (d.kind == 2 || d.kind == 6) {
             memcpy(color, d.tint, sizeof(d.tint));
             g_ctx->OMSetBlendState(d.kind == 2 ? g_blend_mul_rgb : g_blend_add_rgb, nullptr, 0xFFFFFFFF);
-        } else if (d.kind == 5) {
+        } else if (d.kind == 5 || d.kind == 7) {
             color[0] = d.mx0;
             color[1] = d.my0;
             color[2] = 1.0f / (d.mx1 - d.mx0);
             color[3] = 1.0f / (d.my1 - d.my0);
-            g_ctx->OMSetBlendState(g_blend_mul_rgb, nullptr, 0xFFFFFFFF);
+            g_ctx->OMSetBlendState(d.kind == 5 ? g_blend_mul_rgb : g_blend_add_rgb, nullptr, 0xFFFFFFFF);
         } else {
             color[0] = d.mx0;
             color[1] = d.my0;

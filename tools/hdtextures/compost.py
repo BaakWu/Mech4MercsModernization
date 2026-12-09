@@ -46,7 +46,8 @@ compost.txt:
     pic <i> <file> <kind: colour|mask|light>
     step <kind> <colour pic> <mask pic or -1> <x0> <y0> <x1> <y1> <mx0> <my0> <mx1> <my1>
          <cox> <coy> <cpx> <cpy> <flags> <mask offset, uv>
-        kind 0 background, 1 layer, 3 piece, 4 picture; x0..y1 the rect
+        kind 0 background, 1 layer, 3 piece, 4 picture, 5 piece multiplied in,
+        7 piece added; x0..y1 the rect
         drawn, mx0..my1 the mask's (picture's) rect, co/cp the colour's
         origin and repeat (map units); flags 1/2 colour mirrored x/y, 4/8
         mask mirrored x/y, 16 cut by alpha
@@ -227,6 +228,7 @@ def fgd(d):
 
 # Step kinds (compost.txt 'step', the hook's ps_compost).
 BG, LAYER, LIGHT, PATCH, PICTURE, MUL = 0, 1, 2, 3, 4, 5  # 6: the hook's ambient offset draw
+ADD = 7  # a piece added onto the ground (a & 0x1C0 == 0x80: runway light strips)
 GATE = 8.0  # / 255: a map whose composite misses its pages by more is drawn from its upscaled pages
 # Step flags: colour mirrored in x / y, mask mirrored in x / y, cut by alpha.
 F_CX, F_CY, F_MX, F_MY, F_ALPHA = 1, 2, 4, 8, 16
@@ -282,9 +284,15 @@ def recipe(feats, placed, units, meta):
             # a & 0xC0 == 0xC0: an overlay multiplied into the ground (scorch
             # marks, skid marks, colsm01's fist; styk02 20.4 -> 12.3 / 255
             # against covering the ground with it, 2026-12-08).
+            # a & 0x1C0 == 0x80: added onto the ground (the runway and taxi
+            # light strips of eaton03 and swamp01, type 1, dots on black with
+            # alpha 0: the baked pages show the dots on the tarmac, no black
+            # box; owner 2026-12-09). Roads, craters and medians are 0x180,
+            # type 2, cut by their alpha as before.
             mul = (a & 0xC0) == 0xC0
-            s.update(kind=MUL if mul else PATCH, x0=x, y0=y, x1=x + sx, y1=y + sy, cox=x, coy=y)
-            if not mul and meta[f["colour"]][0] == 2:
+            add = (a & 0x1C0) == 0x80
+            s.update(kind=MUL if mul else ADD if add else PATCH, x0=x, y0=y, x1=x + sx, y1=y + sy, cox=x, coy=y)
+            if not mul and not add and meta[f["colour"]][0] == 2:
                 s["flags"] |= F_ALPHA  # a type-2 piece is cut by its alpha (the low byte)
         else:
             x0, y0 = (0, 0) if flag & 4 else (x, y)
@@ -309,13 +317,13 @@ def recipe(feats, placed, units, meta):
     # the baked pages: left out (desert02 39.9 -> 9.1 / 255 against drawing
     # them over the map, 2026-12-08).
     if bg:
-        out = [s for s in out if not (s["kind"] in (PATCH, MUL) and s["x1"] - s["x0"] >= units and
+        out = [s for s in out if not (s["kind"] in (PATCH, MUL, ADD) and s["x1"] - s["x0"] >= units and
                                       s["y1"] - s["y0"] >= units)]
     if not bg:
         # No feature named 'background': the first unmasked one the size of
         # the map is it.
         for i, s in enumerate(out):
-            if s["kind"] == PATCH and s["x1"] - s["x0"] >= units and s["y1"] - s["y0"] >= units:
+            if s["kind"] in (PATCH, ADD) and s["x1"] - s["x0"] >= units and s["y1"] - s["y0"] >= units:
                 bg = dict(out.pop(i), kind=BG, cox=0, coy=0)
                 break
     return ([bg] if bg else []) + out + ([light] if light else [])
@@ -381,6 +389,9 @@ def compose(pics, steps, tx, ty, n, units, tint=(1, 1, 1), offset=(0, 0, 0)):
             continue
         if s["kind"] == MUL:
             c = np.where(win[..., None], c * layer, c)
+            continue
+        if s["kind"] == ADD:
+            c = np.where(win[..., None], c + layer, c)
             continue
         m = pics[s["mask"]]
         m = m[..., 0] if m.ndim == 3 else m
@@ -551,6 +562,8 @@ def main():
     ap.add_argument("--texconv", default=os.environ.get("TEXCONV", "texconv.exe"))
     ap.add_argument("--model", default=build.DETAIL_MODEL)
     ap.add_argument("--boost", type=float, default=0.0, help="fine-detail boost of the colour layers (0: none)")
+    ap.add_argument("--layer-boost", action="append", default=[], metavar="LAYER=B",
+                    help="the boost ceiling for one colour layer by name (repeatable), over --boost")
     ap.add_argument("--check", action="store_true", help="fit and measure against the pages only (no pictures)")
     ap.add_argument("--resig", action="store_true",
                     help="rewrite tint, offset and signatures of the pack's existing compost.txt only")
@@ -608,7 +621,8 @@ def main():
         typ, w, h = pics_meta[p]
         pics[p] = bid(files["textures\\composttexture\\" + p + ".bid"], typ, w, h, alpha=p in with_alpha)
     out = os.path.join(a.pack, "compost", name)
-    os.makedirs(out, exist_ok=True)
+    if not a.check:  # --check writes nothing (it left empty map folders in approved packs)
+        os.makedirs(out, exist_ok=True)
 
     # The tint: the baked level-1 pages hold the same blend (64 px a tile).
     man = build._manifest(a.work)
@@ -723,6 +737,8 @@ def main():
     torch.backends.cudnn.enabled = False
     from spandrel import ModelLoader
     model = ModelLoader().load_from_file(a.model).model.cuda().eval().to(torch.bfloat16)
+    # Per-layer ceilings over --boost (owner, eaton02: grass boosted, sand not).
+    layer_boost = {k.lower(): float(v) for k, v in (x.split("=", 1) for x in a.layer_boost)}
     index_by_pic, lines, todo_bc7 = {}, [], []
     lights = {s["colour"] for s in steps if s["kind"] == LIGHT}
     colours = {s["colour"] for s in steps if s["kind"] != LIGHT}
@@ -739,7 +755,7 @@ def main():
         if p in colours and pics_meta[p][0] in (1, 2):
             fn = f"c{i}.dds"
             png = os.path.join(out, f"c{i}.png")
-            up, how = upscale_colour(model, pics[p], a.boost, wrap=p not in pictures)
+            up, how = upscale_colour(model, pics[p], layer_boost.get(p, a.boost), wrap=p not in pictures)
             if p in with_alpha:
                 up = np.dstack([up, upscale_alpha(pics[p][..., 3])])
                 how += ", 1-bit alpha"

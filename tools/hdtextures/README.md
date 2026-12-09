@@ -127,18 +127,51 @@ compositing, their near ground is the baked pages (upscaled in the pack).
 Eaton (eaton01: Merc Alley, A and B and four more missions) and Halloran V -
 Offshore (carps01: four missions) are approved in play; their textures
 "are considered good and shouldn't be touched anymore; if we find other
-maps that share them we should only update the new textures". The record:
+maps that share them we should only update the new textures".
+
+Halloran V - Checkpoint (mission hallor02, its own terrain carps02) followed
+the same day: `compost.py --map carps02 --page-sigs` (1.71 / 255 against
+its pages, 100% of tiles recognised; the ice layer taken from Overlord's
+approved build) into `hd-textures-checkpoint1`, the halloran5 pack with
+that one compost folder added. The owner played it and approved it.
+
+Eaton - Governor's Mansion (eaton02: also Wernke - Country Life, Manor
+House and its assault): the unboosted build (1.55 / 255, 100%) was too
+plain for the owner ("could be more aggressively scaled to add detail");
+`--boost 2.0` made the grass good but the sand "too noisy and aggressive".
+Approved: `--boost 2.0 --layer-boost scrub04_color_sand=0` (`--layer-boost
+LAYER=B` sets one layer's ceiling), pack `hd-textures-eaton02c`. So the
+boost is decided map by map, layer by layer, with the owner; no boost
+remains the starting point.
+
+Eaton - Bandit Hideaway (eaton03, night; the last Eaton map), approved
+without a boost (1.95 / 255), pack `hd-textures-eaton03`. Two fixes came
+out of it:
+
+- The runway-end light strips (`a = 0x80`, type 1: lit dots on black,
+  alpha 0) were drawn as covering pieces, black boxes. The game adds them
+  onto the ground (the baked pages show the dots on the tarmac): recipe
+  step kind 7 (`ADD`, `a & 0x1C0 == 0x80`; the hook's `ps_compost` adds
+  it). Only light strips match (eaton03, swamp01, volcan03); roads,
+  craters and medians are `0x180`, type 2, cut by their alpha as before.
+- `textures\lightspot.tga` (the searchlight pool on the ground, shared)
+  had a hard orange-brown rim from the detail model: an orange ring round
+  every searchlight at night. Replaced by a smooth bicubic 4x (shrink-back
+  0.13): soft light gradients gain nothing from the model.
+
+`--check` no longer leaves an empty `compost\<map>` folder in the pack it
+is given (it had put five in approved packs). The record now:
 
 ```
-python tools\hdtextures\freeze.py <game> hd-textures-work hd-textures-halloran5 thark01 eaton01 carps01
+python tools\hdtextures\freeze.py <game> hd-textures-work hd-textures-eaton03 thark01 eaton01 carps01 carps02 eaton02 eaton03
 python tools\hdtextures\frozen_layers.py <game> hd-textures-work
 ```
 
-`freeze.py` writes `frozen.json`: the three maps, their 12 missions, and
-5,323 texture ids, every texture of the shared archives (vehicles,
-buildings, 'Mechs, effects: seen on all three) and of those maps' and
+`freeze.py` writes `frozen.json`: the six maps, their 18 missions, and
+5,733 texture ids, every texture of the shared archives (vehicles,
+buildings, 'Mechs, effects: seen on every map) and of those maps' and
 missions' own archives, with their terrain pages. `frozen_layers.py`
-writes `frozen-layers.json`: the 37 approved ground layers by name (found by
+writes `frozen-layers.json`: the 60 approved ground layers by name (found by
 shrinking each approved picture back and matching it to the map's original
 layers). The tools hold to it: `build.py finish` leaves frozen textures as
 they are, `merge.py` stops if an override would replace one (or an approved
