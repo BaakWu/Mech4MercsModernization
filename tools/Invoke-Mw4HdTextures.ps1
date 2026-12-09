@@ -200,11 +200,11 @@ try {
     while ((Get-Date) -lt $deadline -and -not $script:gamePid) {
         Start-Sleep -Milliseconds 500
         foreach ($p in Get-GameProcesses) {
-            $log = Join-Path $install "mw4hook-$($p.Id).log"
+            $log = Join-Path $install "mw4hook-logs\mw4hook-$($p.Id).log"
             if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -Pattern 'auto: automation enabled' -Quiet)) {
                 $script:gamePid = $p.Id
                 $script:logPath = $log
-                $script:ddrawLog = Join-Path $install "mw4hook-ddraw-$($p.Id).log"
+                $script:ddrawLog = Join-Path $install "mw4hook-logs\mw4hook-ddraw-$($p.Id).log"
             }
         }
     }
@@ -284,7 +284,7 @@ try {
     Write-Step 'done'
 }
 finally {
-    $logs = Get-ChildItem -LiteralPath $install -File | Where-Object { $_.Name -match "^mw4hook-(ddraw-)?$($script:gamePid)\.log$" }
+    $logs = Get-ChildItem -LiteralPath (Join-Path $install "mw4hook-logs") -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^mw4hook-(ddraw-)?$($script:gamePid)\.log$" }
     Stop-Game
     foreach ($f in $logs) { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $OutDir $f.Name) -Force }
     $dumpDir = Join-Path $install 'mw4hook-texdump'

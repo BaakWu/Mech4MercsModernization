@@ -498,7 +498,7 @@ function Invoke-Ui([string]$Name, [string[]]$Commands, [string]$Expect, [double]
 
 function Start-Game {
     Stop-Game
-    Get-ChildItem -LiteralPath $install -Filter 'mw4hook-*.log' -ErrorAction SilentlyContinue | Remove-Item -Force
+    Get-ChildItem -LiteralPath (Join-Path $install 'mw4hook-logs') -Filter 'mw4hook-*.log' -ErrorAction SilentlyContinue | Remove-Item -Force
     $shortcut = Join-Path $install 'MechWarrior 4 Mercenaries (Windowed).lnk'
     Assert (Test-Path -LiteralPath $shortcut) "patch shortcut missing: $shortcut"
     Start-Process -FilePath $shortcut | Out-Null
@@ -506,7 +506,7 @@ function Start-Game {
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
         foreach ($p in Get-GameProcesses) {
-            $log = Join-Path $install "mw4hook-$($p.Id).log"
+            $log = Join-Path $install "mw4hook-logs\mw4hook-$($p.Id).log"
             if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -Pattern 'auto: automation enabled' -Quiet)) {
                 $script:gamePid = $p.Id
                 $script:logPath = $log
@@ -1746,7 +1746,7 @@ try {
         # Whole-session checks from the logs, then close the game.
         Save-Evidence 'session'
         $hookLog = Read-Log
-        $ddraw = if ($script:gamePid) { Join-Path $install "mw4hook-ddraw-$script:gamePid.log" } else { '' }
+        $ddraw = if ($script:gamePid) { Join-Path $install "mw4hook-logs\mw4hook-ddraw-$script:gamePid.log" } else { '' }
         $ddrawLog = if ($ddraw -and (Test-Path -LiteralPath $ddraw)) { Get-Content -LiteralPath $ddraw } else { @() }
         if ($hookLog.Count) {
             Test-Scenario 'DISP-4' {

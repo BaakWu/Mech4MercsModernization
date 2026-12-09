@@ -143,14 +143,14 @@ function Set-Backend([string]$Name) {
 
 function Start-Session([string]$Tag) {
     Stop-Game
-    Get-ChildItem -LiteralPath $install -Filter 'mw4hook-*' -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath (Join-Path $install 'mw4hook-logs') -Filter 'mw4hook-*' -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^mw4hook-(\d+|ddraw-\d+)\.log$' } | Remove-Item -Force
     Start-Process -FilePath (Join-Path $install 'MechWarrior 4 Mercenaries (Windowed).lnk') | Out-Null
     $deadline = (Get-Date).AddSeconds(90)
     while ((Get-Date) -lt $deadline -and -not $script:gamePid) {
         Start-Sleep -Milliseconds 500
         foreach ($p in Get-GameProcesses) {
-            $log = Join-Path $install "mw4hook-$($p.Id).log"
+            $log = Join-Path $install "mw4hook-logs\mw4hook-$($p.Id).log"
             if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -Pattern 'auto: automation enabled' -Quiet)) {
                 $script:gamePid = $p.Id
                 $script:logPath = $log
@@ -169,7 +169,7 @@ function Start-Session([string]$Tag) {
 }
 
 function Save-Logs([string]$Tag) {
-    foreach ($f in Get-ChildItem -LiteralPath $install -File | Where-Object { $_.Name -match "^mw4hook-(ddraw-)?$($script:gamePid)\.log$" }) {
+    foreach ($f in Get-ChildItem -LiteralPath (Join-Path $install "mw4hook-logs") -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^mw4hook-(ddraw-)?$($script:gamePid)\.log$" }) {
         Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $OutDir "$Tag-$($f.Name)") -Force
     }
 }

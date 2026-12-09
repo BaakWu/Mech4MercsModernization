@@ -1622,7 +1622,8 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     if (RestoreImagehlp(install)) {
         Print(L"Restored %ls\n", kImagehlpName);
     }
-    // Hook log files.
+    // Hook log files: the log folder (since 2026-12-09) and any older ones
+    // in the game folder.
     WIN32_FIND_DATAW found{};
     HANDLE find = FindFirstFileW(Join(install, L"mw4hook-*.log").c_str(), &found);
     if (find != INVALID_HANDLE_VALUE) {
@@ -1631,6 +1632,15 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
         } while (FindNextFileW(find, &found));
         FindClose(find);
     }
+    const std::wstring logFolder = Join(install, L"mw4hook-logs");
+    find = FindFirstFileW(Join(logFolder, L"mw4hook-*.log").c_str(), &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            DeleteFileW(Join(logFolder, found.cFileName).c_str());
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    RemoveDirectoryW(logFolder.c_str());  // only when empty: the player's own files stay
 
     if (FileExists(shortcutPath)) {
         DeleteFileW(shortcutPath.c_str());

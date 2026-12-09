@@ -209,9 +209,10 @@ remove only files that match the recorded hooks and to restore the backups.
 If a recorded `dinput.dll` / `ddraw.dll` hash does not match the file on
 disk, uninstall leaves that file alone and keeps the backup rather than
 overwriting user changes. `mw4hook.ini` is always removed (the game writes
-the Throttle Decay choice to it, so its hash changes), as are the
-`mw4hook-*.log` files; a pre-existing `mw4hook.ini` is restored from its
-backup.
+the Throttle Decay choice to it, so its hash changes), as are the hook's
+logs (`mw4hook-logs\`, the folder removed when nothing else is in it, and
+any `mw4hook-*.log` older builds left in the game folder); a pre-existing
+`mw4hook.ini` is restored from its backup.
 
 ## Build
 

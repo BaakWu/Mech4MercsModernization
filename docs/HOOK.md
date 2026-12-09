@@ -1585,8 +1585,16 @@ other_devices=0 ; (default, not in the shipped ini) also offer other HID devices
 stretch=1     ; scale the picture into the window
 badge=1       ; Main Menu "MODERNIZED / PATCH vX.Y.Z" badge (bottom left)
 [log]
-enabled=1     ; mw4hook-<pid>.log and mw4hook-ddraw-<pid>.log
+enabled=1     ; mw4hook-<pid>.log and mw4hook-ddraw-<pid>.log in mw4hook-logs\
 ```
+
+The logs are in `mw4hook-logs\` in the game folder (owner, 2026-12-09).
+When the game starts, the dinput hook moves any logs older builds left in
+the game folder there and keeps the last three sessions: a session is a
+process that ran the game (it has a ddraw log; the short process that only
+relaunches with `-window` does not count); logs of processes older than the
+third newest session (and its relaunch, up to a minute before it) are
+deleted.
 
 `mw4hook-ddraw-<pid>.log` records the present rate every 5 seconds
 (`present: N fps, blit avg/max, longest gap`), failed Clears and depth-buffer
