@@ -187,18 +187,21 @@ pack `hd-textures-hallor03`. Two fixes came out of it:
   step kind 8 multiplies it in (hallor03 2.19 -> 1.95 / 255). eaton02 was
   approved with the old rule; the owner checked its roads and keeps it.
 
-The record now:
+Halloran V - Industry Raid (hallor04), approved without a boost (2.52 /
+255), pack `hd-textures-hallor04`: 10 of its 13 colour layers were already
+approved elsewhere. Every Halloran V and Eaton mission is done. The record
+now:
 
 ```
-python tools\hdtextures\freeze.py <game> hd-textures-work hd-textures-hallor03 thark01 eaton01 carps01 carps02 eaton02 eaton03 hallor03
+python tools\hdtextures\freeze.py <game> hd-textures-work hd-textures-hallor04 thark01 eaton01 carps01 carps02 eaton02 eaton03 hallor03 hallor04
 python tools\hdtextures\frozen_layers.py <game> hd-textures-work
 ```
 
-`freeze.py` writes `frozen.json`: the seven maps, their 19 missions, and
-5,839 texture ids, every texture of the shared archives (vehicles,
+`freeze.py` writes `frozen.json`: the eight maps, their 20 missions, and
+5,905 texture ids, every texture of the shared archives (vehicles,
 buildings, 'Mechs, effects: seen on every map) and of those maps' and
 missions' own archives, with their terrain pages. `frozen_layers.py`
-writes `frozen-layers.json`: the 67 approved ground layers by name (found by
+writes `frozen-layers.json`: the 70 approved ground layers by name (found by
 shrinking each approved picture back and matching it to the map's original
 layers). The tools hold to it: `build.py finish` leaves frozen textures as
 they are, `merge.py` stops if an override would replace one (or an approved
