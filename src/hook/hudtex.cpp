@@ -906,6 +906,19 @@ int HudFactor() {
 
 }  // namespace
 
+void* GameMemberAlloc(DWORD size, void* archive) {
+    if (!g_alloc || !g_free || !archive) {
+        return nullptr;
+    }
+    return g_alloc(size, *reinterpret_cast<DWORD*>(static_cast<char*>(archive) + kArchiveHeap));
+}
+
+void GameMemberFree(void* block) {
+    if (g_free && block) {
+        g_free(block);
+    }
+}
+
 void SetGameAllocator(void* alloc, void* free_fn) {
     g_alloc = reinterpret_cast<GameAlloc_t>(alloc);
     g_free = reinterpret_cast<GameFree_t>(free_fn);

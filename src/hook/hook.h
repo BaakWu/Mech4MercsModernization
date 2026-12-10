@@ -87,6 +87,7 @@ struct Config {
     bool aim_auto_center = false;    // [aim] auto_center: keep auto-centering in aim mode (#31)
     bool full_company = false;  // [campaign] full_company: 7 lancemates where 1-6 (#21)
     bool vanilla_campaign = true;  // [campaign] vanilla: Join Regiment's Vanilla Campaign box (#48)
+    bool ia_all_missions = true;   // [instant_action] all_missions: the 4 campaign missions IA leaves out (#88)
     bool hud_sharp = true;          // [hud] sharp: 4x HUD images (#27)
     bool mechlab_filter = true;     // [mechlab] class_filter: weight-class filter (#28)
     bool menu_badge = true;         // [frontend] badge: Main Menu patch badge (#24)
@@ -164,6 +165,10 @@ bool InstallCampaignHooks();
 // Sharper HUD images (hudtex.cpp, issue #27): the archive member hook passes
 // each fetched entry; textures\hud\*.tga are replaced by a 4x copy.
 void SetGameAllocator(void* alloc, void* free_fn);
+// A buffer from the game's archive heap (an archive member's own allocator),
+// so the game can free a member buffer the hook replaced; null if unknown.
+void* GameMemberAlloc(DWORD size, void* archive);
+void GameMemberFree(void* block);
 void SharpenHudImage(unsigned char* entry, void* archive);
 
 // HUD panels keep their 4:3 shape on wide screens (hudlayout.cpp, issue #43).

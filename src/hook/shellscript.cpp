@@ -957,6 +957,121 @@ void ReportTerrainMap(const char* name, size_t len) {
     }
 }
 
+// Instant Action lists the missions of campaigns\instantaction.campaign
+// (props.mw4): 51 of the campaign's 55. Issue #88 (owner, 2026-12-09): all
+// of them. The file: 24 header bytes, a count, that many length-prefixed
+// mission paths (each followed by a NUL), one 180-byte record per mission,
+// then a tail (the first mission's path, a briefing). A record differs from
+// mission to mission only in its name (string id, offset 0), mission type
+// (8), description (string id, 26) and a flag (48); the four are appended
+// with a copy of the first record and the campaign file's values for them,
+// so the existing entries keep their places. The buffer grows, so it is
+// replaced by one from the game's archive heap (as the HUD images are).
+constexpr char kIaTarget[] = "campaigns\\instantaction.campaign";
+constexpr size_t kIaRecord = 180;
+struct IaMission {
+    const char* path;
+    DWORD name, type, flag;
+    WORD desc;
+};
+const IaMission kIaMissing[] = {
+    {"content\\missions\\thark03_checkmate\\thark03_checkmate.instance", 31352, 3, 1, 8932},
+    {"content\\missions\\carse01_wolftrial\\carse01_wolftrial.instance", 20619, 0, 0, 8935},
+    {"content\\missions\\canton01_griffonbase\\canton01_griffonbase.instance", 20624, 7, 1, 8952},
+    {"content\\missions\\colsm06_grandchampionship\\colsm06_grandchampionship.instance", 20725, 0, 0, 8946},
+};
+
+void ExtendInstantAction(unsigned char* entry, void* archive) {
+    constexpr size_t kEntryOwned = 0x26;
+    constexpr size_t kEntryOffset = 0x20;
+    const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
+    const DWORD size = *reinterpret_cast<DWORD*>(entry + kEntrySize);
+    unsigned char* data = *reinterpret_cast<unsigned char**>(entry + kEntryData);
+    if (!data || stored >= size || !entry[kEntryOwned] || *reinterpret_cast<int*>(entry + kEntryOffset) == -1 ||
+        size < 32 || size > 256 * 1024) {
+        Log("script: %s not in a private buffer; Instant Action list unchanged\n", kIaTarget);
+        return;
+    }
+    // Walk the layout; anything unexpected leaves the list as it is.
+    const DWORD count = *reinterpret_cast<DWORD*>(data + 24);
+    if (count == 0 || count > 200) {
+        Log("script: %s: unexpected count %lu; unchanged\n", kIaTarget, count);
+        return;
+    }
+    size_t pos = 28;
+    for (DWORD i = 0; i < count; ++i) {
+        if (pos + 4 > size) {
+            Log("script: %s: paths run past the end; unchanged\n", kIaTarget);
+            return;
+        }
+        const DWORD len = *reinterpret_cast<DWORD*>(data + pos);
+        if (len == 0 || len > 260 || pos + 4 + len + 1 > size || data[pos + 4 + len] != 0) {
+            Log("script: %s: path %lu not as expected; unchanged\n", kIaTarget, i);
+            return;
+        }
+        for (const IaMission& m : kIaMissing) {
+            if (len == strlen(m.path) && _strnicmp(reinterpret_cast<char*>(data + pos + 4), m.path, len) == 0) {
+                Log("script: %s already lists %s; unchanged\n", kIaTarget, m.path);
+                return;
+            }
+        }
+        pos += 4 + len + 1;
+    }
+    const size_t paths_end = pos;
+    const size_t records_end = paths_end + count * kIaRecord;
+    // The tail starts with a path to a mission .instance.
+    if (records_end + 4 > size) {
+        Log("script: %s: records run past the end; unchanged\n", kIaTarget);
+        return;
+    }
+    const DWORD tail_len = *reinterpret_cast<DWORD*>(data + records_end);
+    if (tail_len == 0 || records_end + 4 + tail_len > size ||
+        _strnicmp(reinterpret_cast<char*>(data + records_end + 4), "content\\missions\\", 17) != 0) {
+        Log("script: %s: tail not as expected; unchanged\n", kIaTarget);
+        return;
+    }
+    size_t extra_paths = 0;
+    for (const IaMission& m : kIaMissing) {
+        extra_paths += 4 + strlen(m.path) + 1;
+    }
+    const size_t added = extra_paths + _countof(kIaMissing) * kIaRecord;
+    const DWORD out_size = static_cast<DWORD>(size + added);
+    auto* out = static_cast<unsigned char*>(GameMemberAlloc(out_size, archive));
+    if (!out) {
+        Log("script: %s: no game allocator; unchanged\n", kIaTarget);
+        return;
+    }
+    unsigned char* w = out;
+    memcpy(w, data, paths_end);  // header, count, the paths
+    *reinterpret_cast<DWORD*>(out + 24) = count + _countof(kIaMissing);
+    w += paths_end;
+    for (const IaMission& m : kIaMissing) {
+        const DWORD len = static_cast<DWORD>(strlen(m.path));
+        memcpy(w, &len, 4);
+        memcpy(w + 4, m.path, len);
+        w[4 + len] = 0;
+        w += 4 + len + 1;
+    }
+    memcpy(w, data + paths_end, count * kIaRecord);  // the records
+    w += count * kIaRecord;
+    const unsigned char* tmpl = data + paths_end;  // the first record
+    for (const IaMission& m : kIaMissing) {
+        memcpy(w, tmpl, kIaRecord);
+        memcpy(w + 0, &m.name, 4);
+        memcpy(w + 8, &m.type, 4);
+        memcpy(w + 26, &m.desc, 2);
+        memcpy(w + 48, &m.flag, 4);
+        w += kIaRecord;
+    }
+    memcpy(w, data + records_end, size - records_end);  // the tail
+    GameMemberFree(data);
+    *reinterpret_cast<unsigned char**>(entry + kEntryData) = out;
+    *reinterpret_cast<DWORD*>(entry + kEntrySize) = out_size;
+    Log("script: Instant Action lists %lu missions (+%u: Checkmate, Wolf Trial, Griffon Base, Grand "
+        "Championship)\n",
+        count + static_cast<DWORD>(_countof(kIaMissing)), static_cast<unsigned>(_countof(kIaMissing)));
+}
+
 void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive) {
     g_member_fetch(entry, edx, archive);
     __try {
@@ -967,6 +1082,10 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         const char* name = reinterpret_cast<char*>(entry + kEntryName);
         const size_t len = entry[kEntryNameLen];
         ReportTerrainMap(name, len);
+        if (GetConfig().ia_all_missions && len == sizeof(kIaTarget) - 1 && _stricmp(name, kIaTarget) == 0) {
+            ExtendInstantAction(entry, archive);
+            return;
+        }
         const bool video = len == sizeof(kTargetName) - 1 && _stricmp(name, kTargetName) == 0;
         const bool controls =
             len == sizeof(kControlsTarget) - 1 && _stricmp(name, kControlsTarget) == 0;
