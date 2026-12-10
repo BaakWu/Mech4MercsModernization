@@ -47,7 +47,7 @@ compost.txt:
     step <kind> <colour pic> <mask pic or -1> <x0> <y0> <x1> <y1> <mx0> <my0> <mx1> <my1>
          <cox> <coy> <cpx> <cpy> <flags> <mask offset, uv>
         kind 0 background, 1 layer, 3 piece, 4 picture, 5 piece multiplied in,
-        7 piece added; x0..y1 the rect
+        7 piece added, 8 picture multiplied in; x0..y1 the rect
         drawn, mx0..my1 the mask's (picture's) rect, co/cp the colour's
         origin and repeat (map units); flags 1/2 colour mirrored x/y, 4/8
         mask mirrored x/y, 16 cut by alpha
@@ -229,6 +229,7 @@ def fgd(d):
 # Step kinds (compost.txt 'step', the hook's ps_compost).
 BG, LAYER, LIGHT, PATCH, PICTURE, MUL = 0, 1, 2, 3, 4, 5  # 6: the hook's ambient offset draw
 ADD = 7  # a piece added onto the ground (a & 0x1C0 == 0x80: runway light strips)
+PICMUL = 8  # a picture multiplied into the ground (base roads: a & 0xC0 == 0xC0)
 GATE = 8.0  # / 255: a map whose composite misses its pages by more is drawn from its upscaled pages
 # Step flags: colour mirrored in x / y, mask mirrored in x / y, cut by alpha.
 F_CX, F_CY, F_MX, F_MY, F_ALPHA = 1, 2, 4, 8, 16
@@ -249,8 +250,9 @@ def recipe(feats, placed, units, meta):
       - a mask lies at 2^k units a texel from the feature's corner (map-wide
         with flag 4: from the map's corner); colsm01's 768 px dirt mask at
         8 units a texel spans 6144 of the map's 4096 units;
-      - colour == mask: a picture at 2^k units a texel cut by its own 1-bit
-        alpha (talon02's bases, hesp03's base roads); with a & 0x4000 (or
+      - colour == mask: a picture at 2^k units a texel, multiplied in with
+        a & 0xC0 == 0xC0 (talon02's bases, hesp03's base roads: near white,
+        alpha 0), else cut by its own 1-bit alpha; with a & 0x4000 (or
         'light' in its name) the lightmap; desert07's background is such a
         picture, opaque;
       - the background is the feature named 'background' (its mask, a map
@@ -274,9 +276,15 @@ def recipe(feats, placed, units, meta):
                  macro=f["mask"] if is_bg and not selfm else None)
         if selfm:
             x0, y0 = (0, 0) if is_bg else (x, y)
-            s.update(kind=PICTURE, x0=x0, y0=y0, x1=x0 + (cw << kx), y1=y0 + (ch << ky))
+            # a & 0xC0 == 0xC0: multiplied into the ground. Every such picture
+            # (base roads and markings: hallor03, hesp03, talon02, eaton02's
+            # Wernke base...) is near white with its lines dark and alpha 0;
+            # cut by that alpha it drew nothing (owner, Halloran V - Escort,
+            # 2026-12-09: "base doesn't stay with how it used to look").
+            mul = not is_bg and (a & 0xC0) == 0xC0
+            s.update(kind=PICMUL if mul else PICTURE, x0=x0, y0=y0, x1=x0 + (cw << kx), y1=y0 + (ch << ky))
             s.update(mx0=s["x0"], my0=s["y0"], mx1=s["x1"], my1=s["y1"])
-            if not is_bg:
+            if not is_bg and not mul:
                 s["flags"] |= F_ALPHA
         elif is_bg:
             s.update(kind=BG, x0=0, y0=0, x1=units, y1=units)
@@ -361,7 +369,7 @@ def compose(pics, steps, tx, ty, n, units, tint=(1, 1, 1), offset=(0, 0, 0)):
                 s["y1"] <= ty * TILE_UNITS or s["y0"] >= (ty + 1) * TILE_UNITS:
             continue
         win = (wx >= s["x0"]) & (wx < s["x1"]) & (wy >= s["y0"]) & (wy < s["y1"])
-        if s["kind"] == PICTURE:
+        if s["kind"] in (PICTURE, PICMUL):
             u, v = (wx - s["mx0"]) / (s["mx1"] - s["mx0"]), (wy - s["my0"]) / (s["my1"] - s["my0"])
             u = 1 - u if s["flags"] & F_CX else u
             v = 1 - v if s["flags"] & F_CY else v
@@ -369,6 +377,9 @@ def compose(pics, steps, tx, ty, n, units, tint=(1, 1, 1), offset=(0, 0, 0)):
             # 3.79 -> 3.15 / 255)
             po = MASK_OFFSET if s["x1"] - s["x0"] >= units else 0.0
             d = sample(rgb(col), u * w + po, v * h + po, False)
+            if s["kind"] == PICMUL:
+                c = np.where(win[..., None], c * d[..., :3], c)
+                continue
             al = (d[..., 3] if s["flags"] & F_ALPHA and d.shape[2] > 3 else 1.0) * win
             c = c * (1 - al[..., None]) + d[..., :3] * al[..., None]
             continue
@@ -615,7 +626,7 @@ def main():
     if missing or missing_meta:
         raise SystemExit("missing layers: " + ", ".join(sorted(set(missing) | set(missing_meta))))
     with_alpha = {s["colour"] for s in steps if s.get("flags", 0) & F_ALPHA}
-    pictures = {s["colour"] for s in steps if s["kind"] == PICTURE}
+    pictures = {s["colour"] for s in steps if s["kind"] in (PICTURE, PICMUL)}
     pics = {}
     for p in used:
         typ, w, h = pics_meta[p]
@@ -783,7 +794,7 @@ def main():
         mask = index_by_pic[s["mask"]] if s["mask"] else -1
         m = (s.get("mx0", s["x0"]), s.get("my0", s["y0"]), s.get("mx1", s["x1"]), s.get("my1", s["y1"]))
         moff = s.get("moff", 0.0) / pics[s["mask"]].shape[0] if s["mask"] else 0.0
-        if s["kind"] == PICTURE and s["x1"] - s["x0"] >= units:
+        if s["kind"] in (PICTURE, PICMUL) and s["x1"] - s["x0"] >= units:
             moff = MASK_OFFSET / pics[s["colour"]].shape[0]  # a map-sized picture half a texel in
         body.append(f"step {s['kind']} {index_by_pic[s['colour']]} {mask} {s['x0']:g} {s['y0']:g} {s['x1']:g} "
                     f"{s['y1']:g} {m[0]:g} {m[1]:g} {m[2]:g} {m[3]:g} {s['cox']:g} {s['coy']:g} {s['cpx']:g} "

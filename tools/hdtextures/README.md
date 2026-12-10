@@ -68,9 +68,10 @@ fine-detail boost (`--boost 0`, the default). A boost up to 2.0 (each layer
 the strongest that passes the shrink-back check, `--boost` is that ceiling)
 looked "not bad but not better"; a detail layer (each layer's own fine
 contrast repeated finer) was invisible and was removed. `compost.txt` also
-lists the map's baked page files (`pages`): the hook takes the map being
-played from the first page it replaces and matches composited tiles against
-that map only. Every map: one `compost.py` run per map of the manifest's
+lists the map's baked page files (`pages`): the hook matches composited
+tiles against the map being played only (since 2026-12-09 named by the
+game's own map files, below; before, taken from the first page it
+replaced). Every map: one `compost.py` run per map of the manifest's
 mosaics (`hd-textures-work\compost-v2.log`). The recipe rules (`compost.py`
 `recipe`, `bid`) were fitted against every map's baked pages on 2026-12-08:
 the feature list's order; colours one texel a map unit; masks and
@@ -160,18 +161,44 @@ out of it:
   0.13): soft light gradients gain nothing from the model.
 
 `--check` no longer leaves an empty `compost\<map>` folder in the pack it
-is given (it had put five in approved packs). The record now:
+is given (it had put five in approved packs).
+
+Halloran V - Escort (hallor03), approved without a boost (1.95 / 255),
+pack `hd-textures-hallor03`. Two fixes came out of it:
+
+- **The map comes from the game's own files.** The hook used to take the
+  map from the first baked page it replaced. The owner's pilot uploads
+  every texture in a changed tone, so pages are found by colour signature,
+  and a plain green Escort page matched a plain green Eaton page: the hook
+  drew 40 of Escort's ground tiles from eaton01's recipe ("unacceptably
+  enhanced"). Now the dinput proxy's archive member hook sees the map's
+  `Textures\CompostTexture\<map>.index.tcf` and `maps\<map>\<map>.fgd`
+  being read and reports the map to the ddraw proxy (`Mw4TerrainMap`,
+  logged as `script: terrain map ...` and `hdtex: map ... (from the game's
+  map files)`); then the pages no longer set the map, a signature match to
+  another map's page is refused, and a map without a build keeps the
+  game's own near ground.
+- **Base roads are multiplied in.** Every self-masked picture other than a
+  background or lightmap (base roads and markings: hallor03, hallor04,
+  hesp03, hesp04, mountn01, mountn03, styk01, talon02, trop01, volcan01,
+  volcan03, eaton02) has `a & 0xC0 == 0xC0`, is near white with the
+  markings dark, and has alpha 0. Cut by that alpha it drew nothing (the
+  owner: "base doesn't seem to stay with how it used to look"). Recipe
+  step kind 8 multiplies it in (hallor03 2.19 -> 1.95 / 255). eaton02 was
+  approved with the old rule; the owner checked its roads and keeps it.
+
+The record now:
 
 ```
-python tools\hdtextures\freeze.py <game> hd-textures-work hd-textures-eaton03 thark01 eaton01 carps01 carps02 eaton02 eaton03
+python tools\hdtextures\freeze.py <game> hd-textures-work hd-textures-hallor03 thark01 eaton01 carps01 carps02 eaton02 eaton03 hallor03
 python tools\hdtextures\frozen_layers.py <game> hd-textures-work
 ```
 
-`freeze.py` writes `frozen.json`: the six maps, their 18 missions, and
-5,733 texture ids, every texture of the shared archives (vehicles,
+`freeze.py` writes `frozen.json`: the seven maps, their 19 missions, and
+5,839 texture ids, every texture of the shared archives (vehicles,
 buildings, 'Mechs, effects: seen on every map) and of those maps' and
 missions' own archives, with their terrain pages. `frozen_layers.py`
-writes `frozen-layers.json`: the 60 approved ground layers by name (found by
+writes `frozen-layers.json`: the 67 approved ground layers by name (found by
 shrinking each approved picture back and matching it to the map's original
 layers). The tools hold to it: `build.py finish` leaves frozen textures as
 they are, `merge.py` stops if an override would replace one (or an approved

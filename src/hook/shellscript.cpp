@@ -909,6 +909,54 @@ bool EndsWithI(const char* name, size_t len, const char* suffix) {
     return len >= n && _strnicmp(name + len - n, suffix, n) == 0;
 }
 
+// The terrain map being loaded, named by its own files: the compositing
+// index textures\composttexture\<map>.index.tcf and the recipe <map>.fgd.
+// Reported to the ddraw proxy's upscaled textures (Mw4TerrainMap): guessing
+// the map from its pages took an Eaton page for a plain Halloran one
+// (2026-12-09, issue #69).
+void ReportTerrainMap(const char* name, size_t len) {
+    constexpr char kIndexDir[] = "textures\\composttexture\\";
+    constexpr char kIndexExt[] = ".index.tcf";
+    constexpr char kRecipeExt[] = ".fgd";
+    const size_t dir = sizeof(kIndexDir) - 1;
+    size_t from = 0;
+    size_t to = 0;
+    if (len > dir + sizeof(kIndexExt) - 1 && _strnicmp(name, kIndexDir, dir) == 0 &&
+        EndsWithI(name, len, kIndexExt)) {
+        from = dir;
+        to = len - (sizeof(kIndexExt) - 1);
+    } else if (EndsWithI(name, len, kRecipeExt)) {
+        to = len - (sizeof(kRecipeExt) - 1);
+        for (size_t i = 0; i < to; ++i) {
+            if (name[i] == '\\' || name[i] == '/') {
+                from = i + 1;
+            }
+        }
+    }
+    if (to <= from || to - from > 63) {
+        return;
+    }
+    char map[64] = {};
+    memcpy(map, name + from, to - from);
+    using TerrainMap_t = void(WINAPI*)(const char*);
+    static TerrainMap_t report = nullptr;
+    if (!report) {
+        wchar_t path[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        wchar_t* slash = n ? wcsrchr(path, L'\\') : nullptr;
+        if (slash) {
+            wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"ddraw.dll");
+            if (HMODULE ddraw = GetModuleHandleW(path)) {
+                report = reinterpret_cast<TerrainMap_t>(GetProcAddress(ddraw, "Mw4TerrainMap"));
+            }
+        }
+    }
+    Log("script: terrain map %s (%.*s)\n", map, static_cast<int>(len), name);
+    if (report) {
+        report(map);
+    }
+}
+
 void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive) {
     g_member_fetch(entry, edx, archive);
     __try {
@@ -918,6 +966,7 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         SharpenHudImage(entry, archive);
         const char* name = reinterpret_cast<char*>(entry + kEntryName);
         const size_t len = entry[kEntryNameLen];
+        ReportTerrainMap(name, len);
         const bool video = len == sizeof(kTargetName) - 1 && _stricmp(name, kTargetName) == 0;
         const bool controls =
             len == sizeof(kControlsTarget) - 1 && _stricmp(name, kControlsTarget) == 0;

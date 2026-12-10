@@ -331,7 +331,7 @@ float4 ps_shadow(QuadOut i) : SV_Target {
 // light's uv), y the mask's half-texel offset in uv, z the step's kind (0
 // background, 1 layer, 2 light, 3 piece, 4 picture, 5 piece multiplied in,
 // 6 the bake's ambient offset added, 7 piece added: runway light strips,
-// a & 0x1C0 == 0x80), w its flags (1 / 2
+// a & 0x1C0 == 0x80, 8 picture multiplied in: base roads), w its flags (1 / 2
 // colour mirrored x / y, 4 / 8 mask mirrored x / y, 16 cut by the picture's
 // alpha). quad_color: the mask's (picture's) rect (x0, y0, 1 / width,
 // 1 / height); the light's: rgb the map's tint. quad_extra: the colour's
@@ -347,7 +347,7 @@ float4 ps_compost(QuadOut i) : SV_Target {
         return float4(quad_color.rgb, 1.0);
     }
     float2 muv = (i.uv - quad_color.xy) * quad_color.zw;
-    if (kind > 3.5 && kind < 4.5) {
+    if ((kind > 3.5 && kind < 4.5) || kind > 7.5) {
         float2 puv = float2((flags & 1) ? 1.0 - muv.x : muv.x, (flags & 2) ? 1.0 - muv.y : muv.y);
         float4 pc = tex0.Sample(smp1, puv + quad_depth.y);
         return float4(pc.rgb, (flags & 16) ? smoothstep(0.4, 0.6, pc.a) : 1.0);
@@ -2127,7 +2127,10 @@ ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count,
             color[1] = d.my0;
             color[2] = 1.0f / (d.mx1 - d.mx0);
             color[3] = 1.0f / (d.my1 - d.my0);
-            g_ctx->OMSetBlendState(d.kind == 0 ? g_blend_copy_rgb : g_blend_over_rgb, nullptr, 0xFFFFFFFF);
+            g_ctx->OMSetBlendState(d.kind == 0   ? g_blend_copy_rgb
+                                   : d.kind == 8 ? g_blend_mul_rgb
+                                                 : g_blend_over_rgb,
+                                   nullptr, 0xFFFFFFFF);
         }
         g_ctx->PSSetShaderResources(0, 2, views);
         QuadConstants q{};

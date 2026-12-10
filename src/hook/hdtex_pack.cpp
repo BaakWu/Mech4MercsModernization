@@ -96,7 +96,19 @@ int g_active_map = -1;
 // or by signature (2026-12-08: the owner's pilot uploads every texture in a
 // changed tone, so the pages were matched by signature and the map was never
 // set; the tiles were then searched across every map and matched to others).
+// The map named by the game's own files (Mw4TerrainMap: the dinput proxy sees
+// the map's .fgd / compost index read from its archive). Once known it wins
+// over the pages: 2026-12-09, Halloran V - Escort (hallor03, no compositing
+// data) uploaded a plain green page in the pilot's tone, the signature search
+// took an Eaton page for it, the map was set to eaton01 and 40 of Escort's
+// ground tiles were drawn from eaton01's recipe.
+bool g_map_by_name = false;
+std::string g_map_name;
+
 void NoteMapPage(uint64_t file_key) {
+    if (g_map_by_name) {
+        return;
+    }
     auto page = g_page_map.find(file_key);
     if (page != g_page_map.end() && page->second != g_active_map) {
         g_active_map = page->second;
@@ -1580,6 +1592,19 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
             sm.gain = g_tone.known ? g_tone.gain : 1.0f;
             sm.gamma = g_tone.known ? g_tone.gamma : 1.0f;
         }
+        if (sm.entry && g_map_by_name) {
+            // Another map's baked page for this map's upload: a look-alike
+            // (plain ground matches plain ground), not this map's picture.
+            auto page = g_page_map.find(NameKey(sm.entry->file));
+            if (page != g_page_map.end() && page->second != g_active_map) {
+                static int refused = 0;
+                if (refused++ < 20) {
+                    Log("hdtex: %ls refused (a page of %s; playing %s)\n", sm.entry->file.c_str(),
+                        g_compost[page->second].name.c_str(), g_map_name.c_str());
+                }
+                sm.entry = nullptr;
+            }
+        }
         if (sm.entry) {
             const uint64_t file_key = NameKey(sm.entry->file);
             NoteMapPage(file_key);
@@ -1713,4 +1738,33 @@ void OnPresent(GpuTexture* frame, const RECT& area) {
     }
 }
 
+// The map being loaded, from the game's own files (the dinput proxy's
+// archive member hook: textures\composttexture\<map>.index.tcf, <map>.fgd).
+// A map without a compositing build keeps the game's own near ground.
+void SetTerrainMap(const char* name) {
+    std::string n = name ? name : "";
+    for (char& c : n) {
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    }
+    if (n.empty() || (g_map_by_name && n == g_map_name)) {
+        return;
+    }
+    int found = -1;
+    for (size_t i = 0; i < g_compost.size(); ++i) {
+        if (g_compost[i].name == n) {
+            found = static_cast<int>(i);
+        }
+    }
+    g_map_by_name = true;
+    g_map_name = n;
+    g_active_map = found;
+    Log("hdtex: map %s (from the game's map files)%s\n", n.c_str(),
+        found < 0 ? ", no compositing build: the game's own near ground" : "");
+}
+
 }  // namespace mw4hdtex
+
+extern "C" void WINAPI Mw4TerrainMap(const char* name) {
+    mw4hdtex::SetTerrainMap(name);
+}
+

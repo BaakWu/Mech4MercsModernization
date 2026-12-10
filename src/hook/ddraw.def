@@ -26,3 +26,4 @@ EXPORTS
     Mw4D3DLimitRemoved=Mw4D3DLimitRemoved
     Mw4MovieEvent=Mw4MovieEvent
     Mw4MovieRect=Mw4MovieRect
+    Mw4TerrainMap=Mw4TerrainMap
