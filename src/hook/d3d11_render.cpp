@@ -114,7 +114,7 @@ struct Bound {
     D3D11_PRIMITIVE_TOPOLOGY topology;
     bool main_pipeline;
     float frame[4];
-    unsigned char stages[144];  // the Stages constants last sent (size checked where they are built)
+    unsigned char stages[192];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -175,6 +175,12 @@ cbuffer Stages : register(b0) {
     int4 misc;  // alpha test func (0 = off), alpha ref, fog on, specular on
     float4 tone;  // upscaled copies (issue #69): stage 0 gain, gamma; stage 1 gain, gamma
     int4 misc2;   // x: alpha to coverage (anti-aliasing, issue #71)
+    // Per-pixel lighting (issue #71, effects.cpp): view-space direction to
+    // the sun (w = on for this draw), sun colour (w = its strength in the
+    // game's terrain shadow), ambient colour.
+    float4 lsun;
+    float4 lcol;
+    float4 lamb;
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -230,11 +236,29 @@ float4 ps_main(VSOut i) : SV_Target {
     // The game's tone of the texture, when it changed it (issue #69)
     if (tone.x != 1.0 || tone.y != 1.0) t0.rgb = saturate(tone.x * pow(t0.rgb, tone.y));
     if (tone.z != 1.0 || tone.w != 1.0) t1.rgb = saturate(tone.z * pow(t1.rgb, tone.w));
-    float4 cur = i.diff;
+    float4 diff = i.diff;
+    // Per-pixel lighting (issue #71): the vertex's normal (view space) rides
+    // in the specular colour, its length the game's terrain shadow (0.5 in
+    // shadow .. 1 lit). The vertex colour is replaced by the sun and ambient
+    // light at this pixel.
+    if (lsun.w > 0.5) {
+        float3 e = i.spec.rgb * 2.0 - 1.0;
+        float len = length(e);
+        if (len > 0.4 && len < 1.08) {
+            float3 n = e / len;
+            float vis = saturate((len - 0.5) * 2.0);
+            float d = saturate(dot(n, lsun.xyz));
+            // The vertex colour holds the light the shading does not model
+            // (the game's colour minus its sun and ambient), 0.5 + d / 2.
+            diff.rgb = saturate(lamb.rgb + lcol.rgb * (d * lerp(lcol.w, 1.0, vis)) +
+                                (i.diff.rgb * 2.0 - 1.0));
+        }
+    }
+    float4 cur = diff;
     if (s0c.x != 1) {
-        cur = Stage(s0c, s0a, i.diff, cur, t0, i.spec);
+        cur = Stage(s0c, s0a, diff, cur, t0, i.spec);
         if (s1c.x != 1) {
-            cur = Stage(s1c, s1a, i.diff, cur, t1, i.spec);
+            cur = Stage(s1c, s1a, diff, cur, t1, i.spec);
         }
     }
     if (misc.w != 0) {
@@ -1434,6 +1458,7 @@ UINT FvfLayout(DWORD fvf, UINT* diffuse, UINT* specular, UINT* tex) {
 
 std::vector<Vertex> g_convert;
 std::vector<WORD> g_fan;
+bool g_draw_lit = false;  // this draw is lit per pixel (issue #71)
 
 const void* GameVertices(DWORD fvf, const void* vertices, DWORD count) {
     if (fvf == kGameFvf) {
@@ -1569,8 +1594,11 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         int misc[4];
         float tone[4];
         int misc2[4];
+        float lsun[4];
+        float lcol[4];
+        float lamb[4];
     } c{};
-    static_assert(sizeof(c) == 144, "stage constants");
+    static_assert(sizeof(c) == 192, "stage constants");
     static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
     const DWORD* t1 = s->tss[1];
@@ -1634,6 +1662,16 @@ bool ApplyState(DrawState* s, bool* into_twin) {
                           mask_tex->hd_alpha && !mask_tex->hd_cutout;
     if (a2c_mask) {
         c.misc[1] = 128;
+    }
+    if (g_draw_lit) {
+        mw4fx::FrameLight light;
+        if (mw4fx::GetFrameLight(&light)) {
+            memcpy(c.lsun, light.to_sun, sizeof(float) * 3);
+            c.lsun[3] = 1.0f;
+            memcpy(c.lcol, light.sun, sizeof(float) * 3);
+            c.lcol[3] = light.shadow;
+            memcpy(c.lamb, light.ambient, sizeof(float) * 3);
+        }
     }
     ID3D11BlendState* blend = c.misc2[0] ? g_blend_a2c : BlendFor(*s);
     if (blend != g_bound.blend) {
@@ -1751,7 +1789,7 @@ bool RenderInit() {
         return false;
     }
     g_cb_frame = MakeConstantBuffer(16);
-    g_cb_stages = MakeConstantBuffer(144);
+    g_cb_stages = MakeConstantBuffer(192);
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
     if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||
@@ -2517,10 +2555,30 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
             LogOnce("unsupported primitive type", type);
             return D3D_OK;
     }
+    // Per-pixel lighting (issue #71): a mission draw of opaque models
+    // (cut-outs such as foliage cards keep the game's light) whose vertices
+    // carry normals (effects.cpp put them in the specular colour); checked
+    // on a copy, as the vertices are the game's.
+    g_draw_lit = false;
+    if (mw4fx::Lighting() && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
+        !s->rs[D3DRENDERSTATE_ALPHATESTENABLE] && !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+        topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && mw4ddraw::ShellMode() == 0) {
+        if (data != g_convert.data()) {
+            g_convert.resize(vertex_count);
+            memcpy(g_convert.data(), data, vertex_count * sizeof(Vertex));
+            data = g_convert.data();
+        }
+        g_draw_lit = mw4fx::CheckNormals(reinterpret_cast<BYTE*>(g_convert.data()), sizeof(Vertex),
+                                         offsetof(Vertex, diffuse), offsetof(Vertex, specular),
+                                         vertex_count) > 0;
+    }
     const Vertex* tv = static_cast<const Vertex*>(data);
     if (mw4hdtex::LightFit() && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->depth &&
         s->rs[D3DRENDERSTATE_ZENABLE] && mw4ddraw::ShellMode() == 0) {
         LightFitDraw(s, tv, vertex_count, indices, index_count);
+    }
+    if (mw4fx::LightLog() && s->depth && s->rs[D3DRENDERSTATE_ZENABLE]) {
+        mw4fx::NoteVertices(&tv->specular, sizeof(Vertex), vertex_count);
     }
     if (mw4hdtex::Tracing() && s->texture[0] && s->texture[0]->width >= 64) {
         // [debug] tex_dump: the first draw of each texture with alpha test or

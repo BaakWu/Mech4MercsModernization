@@ -1432,6 +1432,7 @@ HRESULT Surface::Blt(LPRECT dst_rect, LPDIRECTDRAWSURFACE7 src7, LPRECT src_rect
             }
             if (src->kind == Kind::RenderTarget) {
                 mw4hdtex::OnPresent(from, sr);  // upscaled textures: hotkey, badge
+                mw4fx::OnPresent(from, sr);     // new effects: hotkey, badge
             }
             return Present(PresentWindow(this), from, sr);
         }
@@ -2193,6 +2194,7 @@ HRESULT CreateDirectDraw(GUID* guid, REFIID iid, void** out) {
     if (!RenderInit()) {
         return DDERR_GENERIC;
     }
+    mw4fx::Start();  // new effects' settings; hooks the game's lighting when asked
     auto* dd = new DirectDraw();
     if (!dd->Init(guid)) {
         delete dd;

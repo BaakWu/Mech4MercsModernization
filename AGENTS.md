@@ -375,7 +375,7 @@ dinput.dll / ddraw.dll          native runtime hook
 | `docs/REBIRTH.md` | Rebirth status and the unverified Phase 2 claim |
 | `docs/ROADMAP.md` | Milestones and non-goals |
 | `docs/HOOK.md` | Development `dinput.dll` hook: windowed mode, Windowed checkbox, frontend scaling |
-| `docs/D3D11.md` | Direct3D 11 backend (issue #70): what the game uses of DirectDraw / Direct3D 7 (API census), the backend design and plan |
+| `docs/D3D11.md` | Direct3D 11 backend (issue #70): what the game uses of DirectDraw / Direct3D 7 (API census), the backend design and plan; the Ctrl+F10 effects switch and per-pixel lighting (#71, #173) |
 | `docs/KNOWN-ISSUES.md` | Open problems from play testing (rendering, audio, fullscreen) |
 | `docs/PATCHER.md` | Development `mw4patch.exe`: verification, install, backups, uninstall |
 | `docs/REGRESSION.md` | Release regression test (`tools/Test-Mw4Regression.ps1`): scenarios, output, failures |

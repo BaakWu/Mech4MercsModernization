@@ -222,3 +222,36 @@ void Snapshot(mw4d3d11::GpuTexture* t, unsigned tag);
 // Once per presented frame: the switch hotkey and its badge.
 void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area);
 }  // namespace mw4hdtex
+
+// effects.cpp: new shader effects (issue #71), switched with Ctrl+F10, and
+// the game's own lighting (per-pixel lighting groundwork).
+namespace mw4fx {
+void Start();
+// True while the new effects are drawn: one is configured ([graphics]
+// lighting, ...) and the switch ([graphics] effects_key) is on. False draws
+// the game's own picture.
+bool Shown();
+// [debug] light_log: the game's lighting is logged (read only).
+bool LightLog();
+// Per-pixel lighting is drawn now ([graphics] lighting, effects on).
+bool Lighting();
+// The light of the frame being drawn, as the per-pixel lighting uses it:
+// the direction to the sun in view space, the sun's colour, its fraction in
+// the game's terrain shadow and the ambient colour (already re-balanced by
+// [graphics] lighting_strength). False when none was captured.
+struct FrameLight {
+    float to_sun[3];
+    float sun[3];
+    float shadow;
+    float ambient[3];
+};
+bool GetFrameLight(FrameLight* out);
+// Draw time: keeps a vertex's normal (in its specular colour) only where
+// its colour is what the game's lighting gives for that normal; the others
+// get white (no normal). Returns the normals kept.
+DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+// Mission draws: the specular colours of |count| vertices |stride| apart.
+void NoteVertices(const DWORD* specular, UINT stride, DWORD count);
+// Once per presented frame: the switch hotkey and its badge.
+void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area);
+}  // namespace mw4fx
