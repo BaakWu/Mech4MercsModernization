@@ -153,10 +153,13 @@ struct CompostDraw {
     int flags;
 };
 // The composited terrain tile at map units tile_x, tile_y (tile_units
-// across) drawn again from the steps at size x size, with mips.
+// across) drawn again from the steps at size x size, with mips. With game
+// (the game's own tile, 32-bit BGRA, game_w across) its broad colour is the
+// game's and only the fine detail the steps' (ps_tmatch).
 ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
                                          float tile_y, float tile_units, UINT size,
-                                         unsigned long long* bytes);
+                                         unsigned long long* bytes, const BYTE* game = nullptr,
+                                         int game_w = 0);
 // game: the skin the game painted (game_size across): where it differs
 // from base + camouflage (the pilot's insignia, decals) it is kept.
 ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,

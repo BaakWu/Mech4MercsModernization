@@ -90,6 +90,8 @@ ID3D11BlendState* g_blend_mul_rgb = nullptr;    // dest * src, RGB only (terrain
 ID3D11BlendState* g_blend_add_rgb = nullptr;    // dest + src, RGB only (terrain ambient offset, #69)
 ID3D11SamplerState* g_smp_wrap = nullptr;       // linear, repeating (terrain colour layers)
 ID3D11PixelShader* g_ps_compost = nullptr;      // terrain compositing (#69)
+ID3D11PixelShader* g_ps_tmatch = nullptr;       // terrain tile on the game's colours (#69)
+ID3D11SamplerState* g_smp_clamp_mip = nullptr;  // linear, clamped, every mip level
 ID3D11BlendState* g_blend_none = nullptr;       // writes nothing
 ID3D11BlendState* g_blend_a2c = nullptr;        // no blending, RGB, alpha to coverage (issue #71)
 ID3D11DepthStencilState* g_depth_off = nullptr;
@@ -303,6 +305,17 @@ float4 ps_camo(QuadOut i) : SV_Target {
     }
     return float4(hd, 1.0);
 }
+// A composited terrain tile on the game's own colours (issue #69, owner
+// 2026-12-09: Jungle Recon's gravel bank grey-green against Classic's beige):
+// the 4x tile (tex0, every mip level, smp0 clamped) keeps its fine detail,
+// its broad colour comes from the game's tile reduced to quad_color.y px
+// (tex1, smp1). quad_color.x: tex0's mip level at that size.
+float4 ps_tmatch(QuadOut i) : SV_Target {
+    float3 hd = tex0.SampleLevel(smp0, i.uv, 0).rgb;
+    float3 lo = tex0.SampleLevel(smp0, i.uv, quad_color.x).rgb;
+    float3 g = tex1.SampleLevel(smp1, i.uv, 0).rgb;
+    return float4(saturate(hd + g - lo), 1.0);
+}
 // A 'Mech shadow again at 4x (issue #69): the game draws the silhouette into
 // a 64x64 texture with on/off alpha; stretched over the ground its pixel
 // steps showed. Cubic B-spline (four bilinear taps, smp0 linear clamp) turns
@@ -407,6 +420,13 @@ bool CreateShaders() {
             g_ps_compost = nullptr;  // only the composited terrain needs it
         }
         psk->Release();
+    }
+    if (ID3DBlob* pst = Compile(compile, "ps_tmatch", "ps_4_0", false)) {
+        if (FAILED(g_device->CreatePixelShader(pst->GetBufferPointer(), pst->GetBufferSize(), nullptr,
+                                               &g_ps_tmatch))) {
+            g_ps_tmatch = nullptr;  // terrain tiles then keep the recipe's colours
+        }
+        pst->Release();
     }
     if (ID3DBlob* pss = Compile(compile, "ps_shadow", "ps_4_0", false)) {
         if (FAILED(g_device->CreatePixelShader(pss->GetBufferPointer(), pss->GetBufferSize(), nullptr,
@@ -798,6 +818,11 @@ bool CreateFixedStates() {
         w.MaxLOD = D3D11_FLOAT32_MAX;
         if (FAILED(g_device->CreateSamplerState(&w, &g_smp_wrap))) {
             g_smp_wrap = nullptr;
+        }
+        D3D11_SAMPLER_DESC c = smp;
+        c.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(g_device->CreateSamplerState(&c, &g_smp_clamp_mip))) {
+            g_smp_clamp_mip = nullptr;
         }
     }
     if (!CreateGpuTexture(GpuKind::Texture, 1, 1, 1, &g_white)) {
@@ -2047,9 +2072,121 @@ ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
     return srv;
 }
 
+// The composited tile (hd, size across, with mips) on the game's own colours
+// (ps_tmatch): the game's tile (32-bit BGRA, game_w across) reduced to 64 px,
+// the resolution of the baked level-1 page and of the far pages' colour
+// (tools/hdtextures/compost_pages.py --match-page), so near and far agree.
+ID3D11ShaderResourceView* MatchTerrain(ID3D11ShaderResourceView* hd, UINT size, const BYTE* game, int game_w) {
+    if (!g_ps_tmatch || !g_smp_clamp_mip || !g_smp_linear) {
+        return nullptr;
+    }
+    const int low = game_w < 64 ? game_w : 64;
+    const int k = game_w / low;
+    if (k * low != game_w || size % static_cast<UINT>(low) != 0) {
+        return nullptr;
+    }
+    float level = 0.0f;
+    for (UINT s = size; s > static_cast<UINT>(low); s /= 2) {
+        level += 1.0f;
+    }
+    if ((static_cast<UINT>(low) << static_cast<int>(level)) != size) {
+        return nullptr;  // the mip chain would not line up with the reduced tile
+    }
+    // The game's tile box-reduced, 16 bits a channel (RGBA).
+    std::vector<uint16_t> px(static_cast<size_t>(low) * low * 4);
+    for (int y = 0; y < low; ++y) {
+        for (int x = 0; x < low; ++x) {
+            unsigned sum[3] = {0, 0, 0};
+            for (int j = 0; j < k; ++j) {
+                const BYTE* row = game + (static_cast<size_t>(y * k + j) * game_w + x * k) * 4;
+                for (int i = 0; i < k; ++i) {
+                    sum[0] += row[i * 4 + 2];
+                    sum[1] += row[i * 4 + 1];
+                    sum[2] += row[i * 4];
+                }
+            }
+            uint16_t* o = &px[(static_cast<size_t>(y) * low + x) * 4];
+            for (int c = 0; c < 3; ++c) {
+                o[c] = static_cast<uint16_t>((sum[c] * 257u + (k * k) / 2) / (k * k));
+            }
+            o[3] = 0xFFFF;
+        }
+    }
+    D3D11_TEXTURE2D_DESC ld{};
+    ld.Width = ld.Height = static_cast<UINT>(low);
+    ld.MipLevels = 1;
+    ld.ArraySize = 1;
+    ld.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+    ld.SampleDesc.Count = 1;
+    ld.Usage = D3D11_USAGE_IMMUTABLE;
+    ld.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{px.data(), static_cast<UINT>(low) * 8, 0};
+    ID3D11Texture2D* gtex = nullptr;
+    ID3D11ShaderResourceView* gsrv = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&ld, &init, &gtex)) ||
+        FAILED(g_device->CreateShaderResourceView(gtex, nullptr, &gsrv))) {
+        if (gtex) {
+            gtex->Release();
+        }
+        return nullptr;
+    }
+    gtex->Release();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = size;
+    desc.MipLevels = 0;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = desc.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &tex)) ||
+        FAILED(g_device->CreateRenderTargetView(tex, &rd, &rtv)) ||
+        FAILED(g_device->CreateShaderResourceView(tex, nullptr, &srv))) {
+        if (rtv) {
+            rtv->Release();
+        }
+        if (tex) {
+            tex->Release();
+        }
+        gsrv->Release();
+        return nullptr;
+    }
+    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    SetViewport(size, size);
+    g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_tmatch, nullptr, 0);
+    ID3D11ShaderResourceView* views[2] = {hd, gsrv};
+    g_ctx->PSSetShaderResources(0, 2, views);
+    ID3D11SamplerState* smp[2] = {g_smp_clamp_mip, g_smp_linear};
+    g_ctx->PSSetSamplers(0, 2, smp);
+    const RECT all = {0, 0, static_cast<LONG>(size), static_cast<LONG>(size)};
+    const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    const float c[4] = {level, static_cast<float>(low), 0.0f, 0.0f};
+    DrawQuad(all, size, size, uv, c, 0.0f);
+    ID3D11ShaderResourceView* none2[2] = {};
+    g_ctx->PSSetShaderResources(0, 2, none2);
+    UnbindTextures();
+    ID3D11RenderTargetView* none = nullptr;
+    g_ctx->OMSetRenderTargets(1, &none, nullptr);
+    Invalidate();
+    g_ctx->GenerateMips(srv);
+    rtv->Release();
+    tex->Release();
+    gsrv->Release();
+    return srv;
+}
+
 ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
                                          float tile_y, float tile_units, UINT size,
-                                         unsigned long long* bytes) {
+                                         unsigned long long* bytes, const BYTE* game, int game_w) {
     if (!g_ready || !g_ps_compost || !g_blend_over_rgb || !g_blend_mul_rgb || !g_blend_add_rgb || !g_smp_wrap ||
         size == 0) {
         return nullptr;
@@ -2159,6 +2296,12 @@ ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count,
     rtv->Release();
     tex->Release();
     *bytes = static_cast<unsigned long long>(size) * size * 4 * 4 / 3;
+    if (game && game_w > 0) {
+        if (ID3D11ShaderResourceView* matched = MatchTerrain(srv, size, game, game_w)) {
+            srv->Release();
+            srv = matched;
+        }
+    }
     return srv;
 }
 

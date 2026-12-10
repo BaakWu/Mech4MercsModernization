@@ -43,6 +43,11 @@ compost.txt:
     size <units across the map> <tiles across>
     tint <r> <g> <b>
     offset <r> <g> <b>   added after the tint (0..1)
+    match 1              the hook takes each tile's broad colour from the
+                         game's own tile (reduced to 64 px) and only the fine
+                         detail from the rebuild (d3d11_render.cpp ps_tmatch;
+                         trop01 2026-12-09: the map-wide tint turned gravel
+                         grey-green). Approved maps have none.
     pic <i> <file> <kind: colour|mask|light>
     step <kind> <colour pic> <mask pic or -1> <x0> <y0> <x1> <y1> <mx0> <my0> <mx1> <my1>
          <cox> <coy> <cpx> <cpy> <flags> <mask offset, uv>

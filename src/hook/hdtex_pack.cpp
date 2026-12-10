@@ -80,6 +80,7 @@ struct CompostMap {
     float units = 8192;
     float tint[3] = {1, 1, 1};
     float offset[3] = {0, 0, 0};  // added after the tint (the bake's ambient term)
+    bool match = false;           // compost.txt 'match 1': tiles on the game's colours (ps_tmatch)
     std::vector<CompostPic> pics;
     std::vector<CompostStep> steps;
     std::vector<std::array<float, kSig>> sig;  // index ty * tiles + tx
@@ -423,6 +424,10 @@ void LoadCompost() {
                 sscanf_s(line, "%*s %f %f %f", &m.tint[0], &m.tint[1], &m.tint[2]);
             } else if (w == "offset") {
                 sscanf_s(line, "%*s %f %f %f", &m.offset[0], &m.offset[1], &m.offset[2]);
+            } else if (w == "match") {
+                int v = 0;
+                sscanf_s(line, "%*s %d", &v);
+                m.match = v != 0;
             } else if (w == "pic") {
                 int i = -1;
                 if (sscanf_s(line, "%*s %d %63s %15s", &i, a, 64, b, 16) == 3 && i >= 0 && i < 256) {
@@ -1132,7 +1137,8 @@ TerrainTile FindTerrain(const BYTE* bgra, int w, int h) {
     return best;
 }
 
-ID3D11ShaderResourceView* MakeTerrain(const TerrainTile& tt, UINT size, uint64_t* bytes) {
+ID3D11ShaderResourceView* MakeTerrain(const TerrainTile& tt, UINT size, uint64_t* bytes, const BYTE* game,
+                                      int game_w) {
     CompostMap& m = *tt.map;
     for (CompostPic& p : m.pics) {
         if (!p.tried && !p.file.empty()) {
@@ -1192,7 +1198,8 @@ ID3D11ShaderResourceView* MakeTerrain(const TerrainTile& tt, UINT size, uint64_t
     const float tu = m.units / m.tiles;
     unsigned long long b = 0;
     ID3D11ShaderResourceView* srv =
-        ComposeTerrain(draws.data(), draws.size(), tt.tx * tu, tt.ty * tu, tu, size, &b);
+        ComposeTerrain(draws.data(), draws.size(), tt.tx * tu, tt.ty * tu, tu, size, &b,
+                       m.match ? game : nullptr, game_w);
     *bytes = b;
     return srv;
 }
@@ -1537,7 +1544,7 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
         }
         Unuse(t);
         const UINT size = static_cast<UINT>(w) * 4;
-        if (!Attach(t, file_key, false, [&](uint64_t* bytes) { return MakeTerrain(tt, size, bytes); }, name)) {
+        if (!Attach(t, file_key, false, [&](uint64_t* bytes) { return MakeTerrain(tt, size, bytes, bgra, w); }, name)) {
             return;
         }
         t->hd_terrain = true;
