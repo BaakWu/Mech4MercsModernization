@@ -527,7 +527,25 @@ def recognised(ours, pages):
     return ok / n
 
 
-def upscale_colour(model, img, boost=1.2, wrap=True):
+def pin_to_original(c, src8, wrap=True):
+    """c (4x, float 0..255) with the original's broad shading put back: c
+    plus the original less c scaled back, scaled up again (bilinear). The
+    boost's fine detail stays; what it changed at the original's resolution
+    goes, so the result scales back to the original (owner 2026-12-10,
+    Tharkad - Resupply: the gravel 'could be better detailed', its boost
+    capped at 0.6 by the shrink-back check)."""
+    h, w = src8.shape[:2]
+    back = np.asarray(Image.fromarray(np.clip(c + 0.5, 0, 255).astype(np.uint8)).resize((w, h), Image.BOX),
+                      np.float32)
+    diff = src8.astype(np.float32) - back
+    p = 2
+    diff = np.pad(diff, ((p, p), (p, p), (0, 0)), mode="wrap" if wrap else "edge")
+    up = np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(diff[..., k]), "F").resize(
+        ((w + 2 * p) * 4, (h + 2 * p) * 4), Image.BILINEAR)) for k in range(3)], -1)
+    return c + up[p * 4:-p * 4, p * 4:-p * 4]
+
+
+def upscale_colour(model, img, boost=1.2, wrap=True, pin=False):
     """4x of a colour layer (wrap padding: it repeats; edge for a picture),
     then the fine-detail boost (0: none; the pack's 'Mechs use 1.2, on sand
     it read as speckle, owner 2026-12-04); the shrink-back check falls back
@@ -545,6 +563,8 @@ def upscale_colour(model, img, boost=1.2, wrap=True):
     # (steps of 0.2 down to 0.2; boost b adds b x the fine detail), then none.
     steps = [round(b, 1) for b in np.arange(boost, 0.19, -0.2)] if boost > 0.2 else ([boost] if boost else [])
     tries = [(build.boost_detail(o, (b, 2.0)), f"boost {b:g}") for b in steps] + [(o, "no boost")]
+    if pin:
+        tries = [(pin_to_original(c, src8, wrap), how + ", pinned") for c, how in tries]
     for c, how in tries:
         cand = np.clip(c + 0.5, 0, 255).astype(np.uint8)
         err = build.shrink_error(cand, src8, None)
@@ -593,6 +613,13 @@ def main():
                     help="a pack with the 4x level-1 pages (for maps drawn from their pages)")
     ap.add_argument("--unfreeze", action="store_true",
                     help="allow rebuilding a map the owner approved (frozen.json), and upscale its shared layers again")
+    ap.add_argument("--pin-layer", action="append", default=[], metavar="LAYER",
+                    help="boost this colour layer, then put the original's broad shading back (pin_to_original), "
+                         "so a stronger boost still scales back to the original (repeatable)")
+    ap.add_argument("--own-layer", action="append", default=[], metavar="LAYER",
+                    help="upscale this approved shared layer again for this map only (repeatable); the approved "
+                         "maps keep their copy (owner 2026-12-10, Tharkad - Resupply: the riverbed dirt, "
+                         "Overlord's approved layer, 'could be enhanced further')")
     a = ap.parse_args()
     name = a.map.lower()
     # The owner's approved maps and their ground layers (freeze.py,
@@ -762,7 +789,9 @@ def main():
     lights = {s["colour"] for s in steps if s["kind"] == LIGHT}
     colours = {s["colour"] for s in steps if s["kind"] != LIGHT}
     for i, p in enumerate(used):
-        if p in colours and pics_meta[p][0] in (1, 2) and p in frozen_layers and p not in with_alpha:
+        own = {x.lower() for x in a.own_layer}
+        if (p in colours and pics_meta[p][0] in (1, 2) and p in frozen_layers and p not in with_alpha
+                and p.lower() not in own):
             # A layer an approved map has: its approved picture, as it is.
             import shutil
             fn = f"c{i}.dds"
@@ -774,7 +803,8 @@ def main():
         if p in colours and pics_meta[p][0] in (1, 2):
             fn = f"c{i}.dds"
             png = os.path.join(out, f"c{i}.png")
-            up, how = upscale_colour(model, pics[p], layer_boost.get(p, a.boost), wrap=p not in pictures)
+            up, how = upscale_colour(model, pics[p], layer_boost.get(p, a.boost), wrap=p not in pictures,
+                                     pin=p.lower() in {x.lower() for x in a.pin_layer})
             if p in with_alpha:
                 up = np.dstack([up, upscale_alpha(pics[p][..., 3])])
                 how += ", 1-bit alpha"
