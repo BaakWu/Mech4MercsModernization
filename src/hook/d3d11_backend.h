@@ -159,7 +159,7 @@ struct CompostDraw {
 ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
                                          float tile_y, float tile_units, UINT size,
                                          unsigned long long* bytes, const BYTE* game = nullptr,
-                                         int game_w = 0);
+                                         int game_w = 0, int match_px = 64);
 // game: the skin the game painted (game_size across): where it differs
 // from base + camouflage (the pilot's insignia, decals) it is kept.
 ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,

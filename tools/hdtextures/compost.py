@@ -340,9 +340,13 @@ def recipe(feats, placed, units, meta):
     # ('sand_red_overlay' on doneg01, 'desert02_cracks'; a & 0x80) are not in
     # the baked pages: left out (desert02 39.9 -> 9.1 / 255 against drawing
     # them over the map, 2026-12-08).
+    # A type-2 one cut by its alpha stays, in its place in the feature list
+    # (2026-12-10, doneg01's 'sand_red_overlay': left out only because the
+    # old type-2 decode made it flat grey; with RGBA4444 against the pages
+    # 4.32 -> 1.62 / 255, owner: Griffon Base's ground had lost its grain).
     if bg:
         out = [s for s in out if not (s["kind"] in (PATCH, MUL, ADD) and s["x1"] - s["x0"] >= units and
-                                      s["y1"] - s["y0"] >= units)]
+                                      s["y1"] - s["y0"] >= units and not s["flags"] & F_ALPHA)]
     if not bg:
         # No feature named 'background': the first unmasked one the size of
         # the map is it.

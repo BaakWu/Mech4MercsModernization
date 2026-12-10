@@ -2073,14 +2073,19 @@ ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
 }
 
 // The composited tile (hd, size across, with mips) on the game's own colours
-// (ps_tmatch): the game's tile (32-bit BGRA, game_w across) reduced to 64 px,
+// (ps_tmatch): the game's tile (32-bit BGRA, game_w across) reduced to match_px (64 by default),
 // the resolution of the baked level-1 page and of the far pages' colour
 // (tools/hdtextures/compost_pages.py --match-page), so near and far agree.
-ID3D11ShaderResourceView* MatchTerrain(ID3D11ShaderResourceView* hd, UINT size, const BYTE* game, int game_w) {
+ID3D11ShaderResourceView* MatchTerrain(ID3D11ShaderResourceView* hd, UINT size, const BYTE* game, int game_w,
+                                       int match_px) {
     if (!g_ps_tmatch || !g_smp_clamp_mip || !g_smp_linear) {
         return nullptr;
     }
-    const int low = game_w < 64 ? game_w : 64;
+    // match_px: 64 (compost.txt 'match 1', the far pages' scale); 128 with
+    // 'match 2' (2026-12-10, Griffon Base: the original asphalt's grime
+    // blotches are finer than 4 units and were lost at 64).
+    const int want = match_px > 0 ? match_px : 64;
+    const int low = game_w < want ? game_w : want;
     const int k = game_w / low;
     if (k * low != game_w || size % static_cast<UINT>(low) != 0) {
         return nullptr;
@@ -2186,7 +2191,7 @@ ID3D11ShaderResourceView* MatchTerrain(ID3D11ShaderResourceView* hd, UINT size, 
 
 ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
                                          float tile_y, float tile_units, UINT size,
-                                         unsigned long long* bytes, const BYTE* game, int game_w) {
+                                         unsigned long long* bytes, const BYTE* game, int game_w, int match_px) {
     if (!g_ready || !g_ps_compost || !g_blend_over_rgb || !g_blend_mul_rgb || !g_blend_add_rgb || !g_smp_wrap ||
         size == 0) {
         return nullptr;
@@ -2297,7 +2302,7 @@ ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count,
     tex->Release();
     *bytes = static_cast<unsigned long long>(size) * size * 4 * 4 / 3;
     if (game && game_w > 0) {
-        if (ID3D11ShaderResourceView* matched = MatchTerrain(srv, size, game, game_w)) {
+        if (ID3D11ShaderResourceView* matched = MatchTerrain(srv, size, game, game_w, match_px)) {
             srv->Release();
             srv = matched;
         }

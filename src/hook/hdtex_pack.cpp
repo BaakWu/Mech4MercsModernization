@@ -80,7 +80,7 @@ struct CompostMap {
     float units = 8192;
     float tint[3] = {1, 1, 1};
     float offset[3] = {0, 0, 0};  // added after the tint (the bake's ambient term)
-    bool match = false;           // compost.txt 'match 1': tiles on the game's colours (ps_tmatch)
+    int match = 0;  // compost.txt 'match N': tiles on the game's colours at 64 x N px a tile (ps_tmatch)
     std::vector<CompostPic> pics;
     std::vector<CompostStep> steps;
     std::vector<std::array<float, kSig>> sig;  // index ty * tiles + tx
@@ -427,7 +427,7 @@ void LoadCompost() {
             } else if (w == "match") {
                 int v = 0;
                 sscanf_s(line, "%*s %d", &v);
-                m.match = v != 0;
+                m.match = v > 0 ? v : 0;
             } else if (w == "pic") {
                 int i = -1;
                 if (sscanf_s(line, "%*s %d %63s %15s", &i, a, 64, b, 16) == 3 && i >= 0 && i < 256) {
@@ -1199,7 +1199,7 @@ ID3D11ShaderResourceView* MakeTerrain(const TerrainTile& tt, UINT size, uint64_t
     unsigned long long b = 0;
     ID3D11ShaderResourceView* srv =
         ComposeTerrain(draws.data(), draws.size(), tt.tx * tu, tt.ty * tu, tu, size, &b,
-                       m.match ? game : nullptr, game_w);
+                       m.match ? game : nullptr, game_w, 64 * m.match);
     *bytes = b;
     return srv;
 }
