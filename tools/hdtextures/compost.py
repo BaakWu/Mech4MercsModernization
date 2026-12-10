@@ -35,7 +35,7 @@ every map's baked pages (2026-12-08, `recipe` lists the rules):
 
 .tcf picture types (the game's Compost library; 1 and 3 verified on
 eaton01; 2 checked against the tint fit on ruin03, issue #81):
-  1  ARGB1555 colour (5-5-5), with mips   2  RGB565 colour, with mips
+  1  ARGB1555 colour (5-5-5), with mips   2  RGBA4444 colour, with mips
   3  grey 8-bit, no mips                  5  grey 8-bit, with mips
 
 compost.txt:
@@ -155,8 +155,8 @@ def tcf(text):
 
 def bid(raw, typ, w, h, alpha=False):
     """Level 0 without its border: float32 0..1. Type 1 ARGB1555 (5-5-5;
-    with alpha: a fourth channel, the 1-bit alpha), type 2 16-bit with a
-    grey picture in the high byte, types 3 and 5 grey 8-bit (the mip chain follows level 0 in the .bid; only level
+    with alpha: a fourth channel, the 1-bit alpha), type 2 RGBA4444 (red in
+    the high nibble, alpha in the low), types 3 and 5 grey 8-bit (the mip chain follows level 0 in the .bid; only level
     0 is read)."""
     w2, h2 = w + 2, h + 2
     if typ == 1:
@@ -166,13 +166,16 @@ def bid(raw, typ, w, h, alpha=False):
             ch.append((px >> 15) & 1)
         return np.dstack(ch).astype(np.float32)
     if typ == 2:
-        px = np.frombuffer(raw[:w2 * h2 * 2], "<u2").reshape(h2, w2)[1:-1, 1:-1]
-        # The high byte is the picture, grey (train101's base roads; read as
-        # RGB565 they came out red and green), the low byte its alpha.
-        g = (px >> 8) / 255.0
-        ch = [g, g, g]
+        px = np.frombuffer(raw[:w2 * h2 * 2], "<u2").reshape(h2, w2).astype(np.uint32)[1:-1, 1:-1]
+        # RGBA4444, red in the high nibble (2026-12-10, Styk - Peace Talks:
+        # the median pieces are a green grass strip in a rounded alpha, the
+        # craters brown scorch in a soft star; read before as a grey high byte
+        # and a low-byte alpha they were flat grey under a noisy alpha, and
+        # the owner saw washed-out grass and no scorch marks). Grey pictures
+        # (train101's base roads) come out nearly as before.
+        ch = [((px >> 12) & 15) / 15.0, ((px >> 8) & 15) / 15.0, ((px >> 4) & 15) / 15.0]
         if alpha:
-            ch.append((px & 255) / 255.0)  # the low byte: alpha (arctic05's base road pieces)
+            ch.append((px & 15) / 15.0)
         return np.dstack(ch).astype(np.float32)
     return (np.frombuffer(raw[:w2 * h2], np.uint8).reshape(h2, w2)[1:-1, 1:-1] / 255.0).astype(np.float32)
 
