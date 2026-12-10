@@ -275,6 +275,14 @@ def recipe(feats, placed, units, meta):
         a = f["a"]
         selfm = bool(f["mask"]) and f["mask"] == f["colour"]
         is_bg = name.lower() == "background"
+        if is_bg and selfm and not a & 0x200:
+            # A self-masked background is a picture of the whole map only with
+            # a & 0x200 (desert02, desert07, gladp02, pyramids: 0x240, map
+            # sized). carse01's (0x40, a 256 px sand texture) repeats like a
+            # layer; stretched at 32 units a texel its grain became smooth
+            # smears (owner 2026-12-10, Carse - Wolf Trial: "detail is lost";
+            # against 42 of the game's tiles 5.2 -> 4.0 / 255, worst 8.7 -> 5.4).
+            selfm = False
         if selfm and not is_bg and (a & 0x4000 or "light" in f["colour"]):
             light = dict(kind=LIGHT, colour=f["colour"], mask=None, x0=0, y0=0, x1=units, y1=units)
             continue
