@@ -1549,7 +1549,14 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
         }
         t->hd_terrain = true;
         ++g_hits;
+        // The first 40 tiles of each map (2026-12-10: per session, the first
+        // map played used them all and the next showed none).
         static int logged = 0;
+        static const CompostMap* logged_map = nullptr;
+        if (tt.map != logged_map) {
+            logged_map = tt.map;
+            logged = 0;
+        }
         if (logged < 40 || g_dump) {
             ++logged;
             Log("hdtex: terrain tile %s %d,%d (%dx%d -> %u, error %.1f)\n", tt.map->name.c_str(), tt.tx, tt.ty, w,
