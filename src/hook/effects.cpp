@@ -48,6 +48,9 @@ bool g_shown = true;     // effects drawn (the hotkey flips it)
 bool g_lighting = false; // [graphics] lighting: per-pixel lighting (in progress)
 bool g_light_log = false;
 bool g_light_tint = false; // [debug] light_tint
+bool g_light_views = false; // [debug] light_views: Ctrl+F9 cycles diagnostic views
+int g_debug_view = 0;
+bool g_f9_down = false;
 float g_strength = 0.6f;    // [graphics] lighting_strength
 float g_relief = 1.0f;      // [graphics] lighting_relief
 float g_view = 1.0f;        // [graphics] view_distance: far clip and fog x this with effects on (shelved, #174: off)
@@ -59,7 +62,13 @@ bool g_frame_valid = false;
 long g_lit_meshes = 0, g_lit_vertices = 0, g_lit_mismatch = 0, g_lit_mismatch_total = 0;
 long g_checked = 0, g_rejected = 0;  // vertices checked at draw time, normals refused
 long g_other_light = 0;  // of those, lit noticeably by lights the shading does not model
-constexpr DWORD kMarkAlpha = 0xFE;  // diffuse alpha of the vertices given a normal
+// The diffuse alpha of a vertex given a normal: 0x80 + the terrain shadow
+// (0 in shadow .. 126 in the sun), where the game had 0xFF.
+constexpr DWORD kMarkBase = 0x80;
+constexpr DWORD kMarkTop = 0xFE;
+bool Marked(DWORD argb) { return (argb >> 24) >= kMarkBase && (argb >> 24) <= kMarkTop; }
+constexpr float kCosSlack = 0.02f;
+constexpr float kResidualFloor = 0.04f;  // "other light" below this is dropped  // the cosine's error from an 8-bit normal (and interpolation)
 constexpr int kTrialCalls = 4;  // transforms watched before a lit class is trusted
 bool g_automation = false;
 UINT g_vk = VK_F10;
@@ -107,6 +116,7 @@ void Init() {
     g_lighting = GetPrivateProfileIntW(L"graphics", L"lighting", 0, ini.c_str()) != 0;
     g_light_log = GetPrivateProfileIntW(L"debug", L"light_log", 0, ini.c_str()) != 0;
     g_light_tint = GetPrivateProfileIntW(L"debug", L"light_tint", 0, ini.c_str()) != 0;
+    g_light_views = GetPrivateProfileIntW(L"debug", L"light_views", 0, ini.c_str()) != 0;
     {
         wchar_t text[32] = {};
         GetPrivateProfileStringW(L"graphics", L"lighting_strength", L"0.6", text, 32, ini.c_str());
@@ -807,7 +817,12 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
     float nv[9];
     for (int row = 0; row < 3; ++row) {
         for (int col = 0; col < 3; ++col) {
-            nv[row * 3 + col] = r[row][0] * w2s[col] + r[row][1] * w2s[4 + col] + r[row][2] * w2s[8 + col];
+            // (view rotation x world-to-mesh transposed): world-to-mesh's
+            // row k, column col is w2s[k * 4 + col], so its transpose takes
+            // w2s[col * 4 + k] (2026-12-10: this read w2s[k * 4 + col], the
+            // matrix itself, which turned a rotated mesh's normals the wrong
+            // way: Styk's Biotech Research, the 'Mechs).
+            nv[row * 3 + col] = r[row][0] * w2s[col * 4] + r[row][1] * w2s[col * 4 + 1] + r[row][2] * w2s[col * 4 + 2];
         }
     }
     const long vertices = static_cast<long>(g_pending.vis.size());
@@ -819,8 +834,9 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
             v[k] = nv[k * 3] * n[0] + nv[k * 3 + 1] * n[1] + nv[k * 3 + 2] * n[2];
         }
         const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-        const float s = l > 1e-6f ? (0.5f + 0.5f * g_pending.vis[i]) / l : 0.0f;
-        g_encoded[i] = 0xFF000000u | static_cast<DWORD>(ToByte(v[0] * s)) << 16 |
+        const float s = l > 1e-6f ? 1.0f / l : 0.0f;
+        const float vis = max(0.0f, min(1.0f, g_pending.vis[i]));
+        g_encoded[i] = static_cast<DWORD>(vis * 255.0f + 0.5f) << 24 | static_cast<DWORD>(ToByte(v[0] * s)) << 16 |
                        static_cast<DWORD>(ToByte(v[1] * s)) << 8 | ToByte(v[2] * s);
     }
     // The projection: row 0 of world-to-clip is P00 * r0 + P02 * r2 (r the
@@ -1053,7 +1069,8 @@ int Twice(BYTE* mesh, LitClass& c, const float* matrix, BYTE* pool, Call call) {
             // the game's alpha is 0xFF (an opaque colour).
             DWORD* argb = reinterpret_cast<DWORD*>(vb + k * 32 + 0x10);
             if ((*argb >> 24) == 0xFF) {
-                *argb = (*argb & 0x00FFFFFFu) | (kMarkAlpha << 24);
+                const DWORD vis = (g_carried[k] >> 24) * (kMarkTop - kMarkBase) / 255;
+                *argb = (*argb & 0x00FFFFFFu) | ((kMarkBase + vis) << 24);
             }
         }
         g_written.emplace_back(vb, nb);
@@ -1093,7 +1110,7 @@ void ResetRange(BYTE* vertices, WORD count) {
         for (WORD k = 0; k < count; ++k) {
             *reinterpret_cast<DWORD*>(vertices + k * 32 + 0x14) |= 0xFFFFFFu;
             DWORD* argb = reinterpret_cast<DWORD*>(vertices + k * 32 + 0x10);
-            if ((*argb >> 24) == kMarkAlpha) {
+            if (Marked(*argb)) {
                 *argb |= 0xFF000000u;
             }
         }
@@ -1663,6 +1680,8 @@ bool Lighting() { return g_lighting && g_shown; }
 
 float Relief() { return g_relief; }
 
+int DebugView() { return g_light_views && g_shown ? g_debug_view : 0; }
+
 
 int GetPointLights(PointLight* out) {
     const int n = g_points_frame == g_frame_id ? g_point_count : 0;
@@ -1692,20 +1711,25 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
     for (DWORD i = 0; i < count; ++i, v += stride) {
         DWORD& spec = *reinterpret_cast<DWORD*>(v + spec_at);
         DWORD& diffuse = *reinterpret_cast<DWORD*>(v + diffuse_at);
-        if ((diffuse >> 24) != kMarkAlpha) {
+        if (!Marked(diffuse)) {
             spec |= 0xFFFFFFu;
             continue;
         }
+        const float vis = static_cast<float>((diffuse >> 24) - kMarkBase) / (kMarkTop - kMarkBase);
         diffuse |= 0xFF000000u;
-        const float x = ((spec >> 16) & 255) / 127.5f - 1.0f;
-        const float y = ((spec >> 8) & 255) / 127.5f - 1.0f;
-        const float z = (spec & 255) / 127.5f - 1.0f;
-        const float len = sqrtf(x * x + y * y + z * z);
+        float x = ((spec >> 16) & 255) / 127.5f - 1.0f;
+        float y = ((spec >> 8) & 255) / 127.5f - 1.0f;
+        float z = (spec & 255) / 127.5f - 1.0f;
+        float len = sqrtf(x * x + y * y + z * z);
         ++g_checked;
-        if (!(len > 0.45f && len < 1.06f)) {
+        if (!(len > 0.05f)) {
+            // A normal blended away (a clipped vertex between opposite
+            // normals): no sun at this vertex, still ours.
             ++g_rejected;
-            spec |= 0xFFFFFFu;
-            continue;
+            x = y = 0.0f;
+            z = -1.0f;
+            len = 1.0f;
+            spec = (spec & 0xFF000000u) | 0x808000u;
         }
         const float c = max(0.0f, (x * f.to_sun[0] + y * f.to_sun[1] + z * f.to_sun[2]) / len);
         // The point lights' share as the game gave it (the shader draws them
@@ -1734,21 +1758,49 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
         // The game lit this vertex with one shadow look-up (in the sun or
         // not); the normal carries the softened value, so the game's own
         // choice is the one that explains its colour better.
-        float game[3], miss[2] = {};
+        // The normal is 8 bits an axis (about 0.012 in the cosine), and the
+        // game's sun is so strong that a face near the terminator goes from
+        // the ambient to white within that: the sun angle is taken as the
+        // one within the normal's precision that explains the game's colour
+        // best, so the rounding (which changes as the camera turns) cannot
+        // leak into the "other light" (owner, 2026-12-10: Styk's buildings
+        // changed with the view).
+        float game[3];
         for (int k = 0; k < 3; ++k) {
             game[k] = ((diffuse >> (16 - 8 * k)) & 255) / 255.0f;
-            for (int b = 0; b < 2; ++b) {
-                const float share = b ? 1.0f : f.shadow;
-                miss[b] += fabsf(game[k] - min(1.0f, f.ambient[k] + f.sun[k] * share * c + point[k]));
+        }
+        auto lum = [](const float* v) { return 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2]; };
+        const float raw = (x * f.to_sun[0] + y * f.to_sun[1] + z * f.to_sun[2]) / len;
+        auto own_of = [&](int k, float share_k, float cc) {
+            return min(1.0f, f.ambient[k] + f.sun[k] * share_k * max(0.0f, cc) + point[k]);
+        };
+        float best_share = 1.0f, best_c = raw, best_miss = 1e9f;
+        for (int b = 0; b < 2; ++b) {
+            const float share_b = b ? 1.0f : f.shadow;
+            const float sl = lum(f.sun) * share_b;
+            float cc = sl > 1e-6f ? (lum(game) - lum(f.ambient) - lum(point)) / sl : raw;
+            cc = max(raw - kCosSlack, min(raw + kCosSlack, cc));
+            float miss = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                miss += fabsf(game[k] - own_of(k, share_b, cc));
+            }
+            if (miss < best_miss) {
+                best_miss = miss;
+                best_share = share_b;
+                best_c = cc;
             }
         }
-        const float share = miss[1] <= miss[0] ? 1.0f : f.shadow;
+        (void)c;
         DWORD encoded = 0xFF000000u;
         bool other = false;
         for (int k = 0; k < 3; ++k) {
             const int shift = 16 - 8 * k;
-            const float own = min(1.0f, f.ambient[k] + f.sun[k] * share * c + point[k]);
-            const float d = game[k] - own;
+            const float own = own_of(k, best_share, best_c);
+            // Small differences are the game's 8-bit colour and rounding, not
+            // light: dropped (soft), so a flat-shaded quad cannot split
+            // along its diagonal.
+            const float raw_d = game[k] - own;
+            const float d = raw_d > 0.0f ? max(0.0f, raw_d - kResidualFloor) : min(0.0f, raw_d + kResidualFloor);
             other = other || fabsf(d) > 0.08f;
             const float e = (d * 0.5f + 0.5f) * 255.0f + 0.5f;
             encoded |= static_cast<DWORD>(e < 0 ? 0 : e > 255 ? 255 : e) << shift;
@@ -1756,10 +1808,36 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
         if (other) {
             ++g_other_light;
         }
-        diffuse = encoded;
+        (void)vis;
+        diffuse = (encoded & 0x00FFFFFFu) | (static_cast<DWORD>(vis * 255.0f + 0.5f) << 24);
         ++kept;
     }
     return kept;
+}
+
+// A draw that keeps the game's light (blended, alpha-tested): marked
+// vertices get the game's alpha back (0xFF). True if any did.
+bool UnmarkVertices(BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count) {
+    bool any = false;
+    BYTE* v = vertices;
+    for (DWORD i = 0; i < count; ++i, v += stride) {
+        DWORD& diffuse = *reinterpret_cast<DWORD*>(v + diffuse_at);
+        if (Marked(diffuse)) {
+            diffuse |= 0xFF000000u;
+            any = true;
+        }
+    }
+    return any;
+}
+
+bool AnyMarked(const BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count) {
+    const BYTE* v = vertices;
+    for (DWORD i = 0; i < count; ++i, v += stride) {
+        if (Marked(*reinterpret_cast<const DWORD*>(v + diffuse_at))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // The game's light re-balanced ("Shaded", owner's choice 2026-12-10): less
@@ -1834,6 +1912,18 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
             requested = true;
         }
     }
+    if (g_light_views) {
+        const bool f9 = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F9) & 0x8000) &&
+                        (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+        if (f9 && !g_f9_down) {
+            static const char* const kNames[] = {"lighting", "normals", "sun term", "other light",
+                                                 "terrain shadow"};
+            g_debug_view = (g_debug_view + 1) % 5;
+            g_badge_until = GetTickCount() + 2500;
+            Log("effects: debug view %d (%s)\n", g_debug_view, kNames[g_debug_view]);
+        }
+        g_f9_down = f9;
+    }
     if ((down && !g_key_down) || requested) {
         g_shown = !g_shown;
         g_badge_until = GetTickCount() + 2500;
@@ -1848,6 +1938,11 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
         RECT r = {x, area.top + s / 2, x + s, area.top + s / 2 + s};
         mw4d3d11::FillRects(frame, area, &r, 1, 2, 0x101010);
         mw4d3d11::FillRects(frame, area, &r, 1, 0, g_shown ? 0xFFB030 : 0x909090);
+        // The debug view's number: that many small squares under the badge.
+        for (int k = 0; k < DebugView(); ++k) {
+            RECT d = {x + k * (s / 4 + 2), r.bottom + 4, x + k * (s / 4 + 2) + s / 4, r.bottom + 4 + s / 4};
+            mw4d3d11::FillRects(frame, area, &d, 1, 0, 0x30B0FF);
+        }
     }
 }
 

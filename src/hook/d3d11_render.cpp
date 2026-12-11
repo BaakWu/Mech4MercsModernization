@@ -151,6 +151,10 @@ struct VSOut {
     float2 uv : TEXCOORD0;
     float fog : TEXCOORD1;
     float3 vpos : TEXCOORD2;  // view-space position (per-pixel lighting relief)
+    float4 rest : TEXCOORD3;  // the vertex colour, always blended over the triangle (the light the
+                              // per-pixel lighting does not model, also on flat-shaded draws; alpha:
+                              // the terrain shadow)
+    float ours : TEXCOORD4;   // 1: the vertex carries a normal (decided per vertex)
 };
 
 VSOut vs_main(VSIn i) {
@@ -161,6 +165,12 @@ VSOut vs_main(VSIn i) {
     float y = 1.0 - (i.pos.y + 0.5) * 2.0 / rt_size.y;
     o.pos = float4(x * w, y * w, i.pos.z * w, w);
     o.diff = i.diff.bgra;  // D3DCOLOR bytes are B, G, R, A
+    o.rest = o.diff;
+    {
+        float3 en = i.spec.bgr * 2.0 - 1.0;  // the specular colour as o.spec.rgb
+        float el = length(en);
+        o.ours = el > 0.02 && el < 1.3 ? 1.0 : 0.0;  // white (no normal) is 1.73 long
+    }
     o.spec = i.spec.bgra;
     o.uv = i.uv;
     o.fog = o.spec.a;
@@ -244,14 +254,27 @@ float4 ps_main(VSOut i) : SV_Target {
     if (tone.z != 1.0 || tone.w != 1.0) t1.rgb = saturate(tone.z * pow(t1.rgb, tone.w));
     float4 diff = i.diff;
     // Per-pixel lighting (issue #71): the vertex's normal (view space) rides
-    // in the specular colour, its length the game's terrain shadow (0.5 in
-    // shadow .. 1 lit). The vertex colour is replaced by the sun and ambient
-    // light at this pixel.
-    if (lsun.w > 0.5) {
+    // in the specular colour, the game's terrain shadow in the vertex
+    // colour's alpha (0 shadow .. 1 sun), and its colour is the light the
+    // shading does not model. Whether a vertex carries one is decided per
+    // vertex (ours), never from an interpolated length.
+    if (lsun.w > 0.5 && i.ours > 0.5) {
         float3 e = i.spec.rgb * 2.0 - 1.0;
         float len = length(e);
-        if (len > 0.4 && len < 1.08) {
-            float3 n = e / len;
+        {
+            float3 n = len > 1e-4 ? e / len : float3(0.0, 0.0, -1.0);
+#if FLAT
+            // Flat shading means faceted: the triangle's own normal (from
+            // the view position's derivatives, towards the camera), not one
+            // corner's, which on a box-shaped building leans with its
+            // averaged neighbours (owner, 2026-12-10: a sharp diagonal shade
+            // across a wall).
+            float3 fnrm = cross(ddx(i.vpos), ddy(i.vpos));
+            if (dot(fnrm, fnrm) > 1e-20) {
+                fnrm = normalize(fnrm);
+                n = dot(fnrm, i.vpos) > 0.0 ? -fnrm : fnrm;
+            }
+#endif
             if (lrelief.y > 0.5) {
                 // The skin's normal map (x along +u, y along +v) in a tangent
                 // frame from the screen-space derivatives of the view
@@ -267,7 +290,8 @@ float4 ps_main(VSOut i) : SV_Target {
                 float3 r = tt * (im * m.x) + bb * (im * m.y) + n * mz;
                 n = dot(r, r) > 1e-12 ? normalize(r) : n;
             }
-            float vis = saturate((len - 0.5) * 2.0);
+            float vis = saturate(i.rest.a);
+            diff.a = 1.0;
             float d = saturate(dot(n, lsun.xyz));
             // The frame's point lights at this pixel (the game's falloff).
             float3 pointl = 0.0;
@@ -285,8 +309,20 @@ float4 ps_main(VSOut i) : SV_Target {
             // The vertex colour holds the light the shading does not model
             // (the game's colour minus its sun and ambient), 0.5 + d / 2.
             diff.rgb = saturate(lamb.rgb + lcol.rgb * (d * lerp(lcol.w, 1.0, vis)) + pointl +
-                                (i.diff.rgb * 2.0 - 1.0));
+                                (i.rest.rgb * 2.0 - 1.0));
+            // [debug] light_views (Ctrl+F9): 1 the normal, 2 the sun term,
+            // 3 the other light (grey = none), 4 the terrain shadow.
+            if (lrelief.w > 0.5) {
+                int view = (int)lrelief.w;
+                float3 dbg = view == 1 ? n * 0.5 + 0.5
+                           : view == 2 ? d.xxx
+                           : view == 3 ? i.rest.rgb
+                                       : vis.xxx;
+                return float4(dbg, 1.0);
+            }
         }
+    } else if (lsun.w > 0.5 && lrelief.w > 0.5) {
+        return float4(0.6, 0.0, 0.6, 1.0);  // a lit draw's vertex without a normal: magenta
     }
     float4 cur = diff;
     if (s0c.x != 1) {
@@ -438,7 +474,8 @@ float4 ps_compost(QuadOut i) : SV_Target {
 )HLSL";
 
 ID3DBlob* Compile(pD3DCompile compile, const char* entry, const char* target, bool flat) {
-    D3D_SHADER_MACRO macros[] = {{"INTERP", flat ? "nointerpolation" : ""}, {nullptr, nullptr}};
+    D3D_SHADER_MACRO macros[] = {{"INTERP", flat ? "nointerpolation" : ""}, {"FLAT", flat ? "1" : "0"},
+                                 {nullptr, nullptr}};
     ID3DBlob* code = nullptr;
     ID3DBlob* errors = nullptr;
     HRESULT hr = compile(kShaders, sizeof(kShaders) - 1, "mw4d3d11", macros, nullptr, entry,
@@ -1719,6 +1756,7 @@ bool ApplyState(DrawState* s, bool* into_twin) {
             mw4fx::PointLight pts[mw4fx::kMaxPointLights];
             const int np = mw4fx::GetPointLights(pts);
             c.lrelief[2] = static_cast<float>(np);
+            c.lrelief[3] = static_cast<float>(mw4fx::DebugView());
             for (int q = 0; q < np; ++q) {
                 memcpy(c.lpt[2 * q], pts[q].pos, sizeof(float) * 3);
                 c.lpt[2 * q][3] = pts[q].outer;
@@ -2639,6 +2677,18 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
         g_draw_lit = mw4fx::CheckNormals(reinterpret_cast<BYTE*>(g_convert.data()), sizeof(Vertex),
                                          offsetof(Vertex, diffuse), offsetof(Vertex, specular),
                                          vertex_count) > 0;
+    }
+    if (!g_draw_lit && mw4fx::Lighting() && s->depth &&
+        mw4fx::AnyMarked(static_cast<const BYTE*>(data), sizeof(Vertex), offsetof(Vertex, diffuse), vertex_count)) {
+        // A draw keeping the game's light holds vertices given a normal
+        // (their alpha carries the terrain shadow): the game's alpha back.
+        if (data != g_convert.data()) {
+            g_convert.resize(vertex_count);
+            memcpy(g_convert.data(), data, vertex_count * sizeof(Vertex));
+            data = g_convert.data();
+        }
+        mw4fx::UnmarkVertices(reinterpret_cast<BYTE*>(g_convert.data()), sizeof(Vertex), offsetof(Vertex, diffuse),
+                              vertex_count);
     }
     const Vertex* tv = static_cast<const Vertex*>(data);
     if (mw4hdtex::LightFit() && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->depth &&

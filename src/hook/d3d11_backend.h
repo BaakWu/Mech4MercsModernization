@@ -263,6 +263,10 @@ bool GetFrameLight(FrameLight* out);
 // its colour is what the game's lighting gives for that normal; the others
 // get white (no normal). Returns the normals kept.
 DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+// Marked vertices (diffuse alpha 0x80..0xFE: given a normal) in a draw that
+// keeps the game's light get the game's alpha back.
+bool AnyMarked(const BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count);
+bool UnmarkVertices(BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count);
 // The point lights of the frame (explosions, weapon fire) in view space,
 // as the game lights a vertex with one (MLRPointLight::LightVertex):
 // colour * (1 inside |inner|, (outer - d) * k up to |outer|) * max(0, n . l).
@@ -279,6 +283,8 @@ int GetPointLights(PointLight* out);
 // [graphics] lighting_relief: strength of the skins' normal maps (0 off;
 // negative turns them over).
 float Relief();
+// [debug] light_views: the view Ctrl+F9 picked (0 the lighting itself).
+int DebugView();
 // Mission draws: the specular colours of |count| vertices |stride| apart.
 void NoteVertices(const DWORD* specular, UINT stride, DWORD count);
 // Once per presented frame: the switch hotkey and its badge.
