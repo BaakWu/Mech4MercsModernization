@@ -85,6 +85,10 @@ struct GpuTexture {
     // Normal map of a painted 'Mech skin's base (issue #173, per-pixel
     // lighting relief); shared, owned by the pack cache.
     ID3D11ShaderResourceView* hd_normal = nullptr;
+    // The pack file of a plain upscaled copy (its normal map is
+    // <normal_maps_dir>\<same name>), and whether that was looked for.
+    const wchar_t* hd_file = nullptr;
+    bool hd_normal_tried = false;
     // The game's tone for this texture when it uploaded it changed (found by
     // signature): the copy is drawn as gain * colour ^ gamma to match.
     float hd_gain = 1.0f;
@@ -208,6 +212,9 @@ ID3D11ShaderResourceView* Pick(const mw4d3d11::GpuTexture* t, bool* hd);
 // True while the upscaled mode is shown (a pack is loaded and the switch is
 // on): the draw path then also filters anisotropically.
 bool Enhanced();
+// A per-pixel-lit draw uses |t|: its normal map (a plain pack file's) is
+// looked for once; one missing is logged ("lit without a normal map").
+void WantNormal(mw4d3d11::GpuTexture* t);
 // [debug] tex_dump: |t| is the 'Mech shadow mask (its draws are logged).
 bool Traced(const mw4d3d11::GpuTexture* t);
 bool Tracing();  // [debug] tex_dump is on
@@ -256,6 +263,19 @@ bool GetFrameLight(FrameLight* out);
 // its colour is what the game's lighting gives for that normal; the others
 // get white (no normal). Returns the normals kept.
 DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+// The point lights of the frame (explosions, weapon fire) in view space,
+// as the game lights a vertex with one (MLRPointLight::LightVertex):
+// colour * (1 inside |inner|, (outer - d) * k up to |outer|) * max(0, n . l).
+struct PointLight {
+    float pos[3];
+    float outer;
+    float color[3];  // colour * intensity
+    float inner;
+    float k;
+    const void* id;
+};
+constexpr int kMaxPointLights = 8;
+int GetPointLights(PointLight* out);
 // [graphics] lighting_relief: strength of the skins' normal maps (0 off;
 // negative turns them over).
 float Relief();

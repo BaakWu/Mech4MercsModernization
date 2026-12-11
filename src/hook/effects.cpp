@@ -50,6 +50,7 @@ bool g_light_log = false;
 bool g_light_tint = false; // [debug] light_tint
 float g_strength = 0.6f;    // [graphics] lighting_strength
 float g_relief = 1.0f;      // [graphics] lighting_relief
+float g_view = 10.0f;       // [graphics] view_distance: far clip and fog x this with effects on
 // The game's viewport mapping (clip / w -> pixels), read from a transform's
 // code: x = cx * scale_x + offset_x, y likewise.
 const float* g_vp[4] = {};  // scale x, offset x, scale y, offset y
@@ -111,12 +112,15 @@ void Init() {
         GetPrivateProfileStringW(L"graphics", L"lighting_strength", L"0.6", text, 32, ini.c_str());
         const float v = static_cast<float>(_wtof(text));
         g_strength = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+        GetPrivateProfileStringW(L"graphics", L"view_distance", L"10", text, 32, ini.c_str());
+        const float vd = static_cast<float>(_wtof(text));
+        g_view = vd < 1.0f ? 1.0f : vd > 100.0f ? 100.0f : vd;
         GetPrivateProfileStringW(L"graphics", L"lighting_relief", L"1", text, 32, ini.c_str());
         const float r = static_cast<float>(_wtof(text));
         g_relief = r < -4.0f ? -4.0f : r > 4.0f ? 4.0f : r;
     }
     g_automation = GetPrivateProfileIntW(L"debug", L"automation", 0, ini.c_str()) != 0;
-    g_any = g_lighting;
+    g_any = g_lighting || GetPrivateProfileIntW(L"graphics", L"view_distance", 10, ini.c_str()) > 1;
     g_shown = GetPrivateProfileIntW(L"graphics", L"effects_shown", 1, ini.c_str()) != 0;
     wchar_t key[64] = {};
     GetPrivateProfileStringW(L"graphics", L"effects_key", L"ctrl+f10", key, 64, ini.c_str());
@@ -125,7 +129,7 @@ void Init() {
         Log("effects: lighting %d, shown %d, key %ls%s\n", g_lighting ? 1 : 0, g_shown ? 1 : 0, key,
             g_light_log ? ", logging the game's lighting" : "");
     }
-    if (g_light_log || g_light_tint || g_lighting) {
+    if (g_light_log || g_light_tint || g_lighting || g_view > 1.0f) {
         InstallLighting();
     }
 }
@@ -465,12 +469,27 @@ constexpr int kPoolBytes = 0x4C;    // GOSVertexPool fields the transforms use
 struct Pending {
     BYTE* mesh = nullptr;
     float dir[3] = {};  // the sun's direction in the mesh's space
+    float l2w[12] = {};  // the sun's light-to-world and light-to-mesh (3 rows of 4)
+    float l2s[12] = {};
     float sun[3] = {};  // colour * intensity
     float shadow = 1;   // intensity in the terrain shadow / in the sun
     float ambient[3] = {};
     std::vector<float> vis;  // per vertex: 1 in the sun, 0 in the terrain shadow
+    struct Point {
+        const BYTE* light;
+        float pos[3];  // in the world
+        float color[3];
+        float inner, outer, k;
+    };
+    std::vector<Point> points;
 };
 Pending g_pending;
+
+// The frame's point lights (view space), gathered as meshes are prepared.
+PointLight g_points[kMaxPointLights];
+int g_point_count = 0;
+unsigned g_points_frame = 0;
+bool g_point_logged = false;
 
 struct DwordArray {  // as the game's DynamicArray<DWORD>
     DWORD* data;
@@ -556,6 +575,8 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
     BYTE* sun = nullptr;
     int sun_type = 0;
     float ambient[3] = {};
+    std::vector<Pending::Point>& points = g_pending.points;
+    points.clear();
     for (int i = 0; i < count && i < 16; ++i) {
         BYTE* light = lights[i];
         if (!light) {
@@ -578,6 +599,22 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
         } else if ((type == 1 || type == 5) && !sun) {
             sun = light;
             sun_type = type;
+        } else if (type == 3 && points.size() < kMaxPointLights) {
+            // MLRPointLight: position = lightToShape's translation; falloff
+            // 1 inside +0x80, (+0x84 - d) * +0x88 up to +0x84.
+            Pending::Point pt{};
+            pt.light = light;
+            // Its position: lightToWorld's translation.
+            pt.pos[0] = *reinterpret_cast<float*>(light + 0x24);
+            pt.pos[1] = *reinterpret_cast<float*>(light + 0x34);
+            pt.pos[2] = *reinterpret_cast<float*>(light + 0x44);
+            for (int k = 0; k < 3; ++k) {
+                pt.color[k] = color[k] * intensity;
+            }
+            pt.inner = *reinterpret_cast<float*>(light + 0x80);
+            pt.outer = *reinterpret_cast<float*>(light + 0x84);
+            pt.k = *reinterpret_cast<float*>(light + 0x88);
+            points.push_back(pt);
         }
     }
     const long vertices = *reinterpret_cast<long*>(mesh + kCoords + 4);
@@ -598,6 +635,8 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
     p.dir[0] = *reinterpret_cast<float*>(sun + 0x50);
     p.dir[1] = *reinterpret_cast<float*>(sun + 0x60);
     p.dir[2] = *reinterpret_cast<float*>(sun + 0x70);
+    memcpy(p.l2w, sun + kLightToWorld, sizeof(p.l2w));
+    memcpy(p.l2s, sun + 0x48, sizeof(p.l2s));
     const float shadow_intensity = sun_type == 5 ? *reinterpret_cast<float*>(sun + 0xA8) : intensity;
     p.shadow = intensity > 1e-6f ? max(0.0f, min(1.0f, shadow_intensity / intensity)) : 1.0f;
     p.vis.assign(vertices, 1.0f);
@@ -690,10 +729,86 @@ BYTE ToByte(float v) {
 }
 
 // The pending mesh's normals in view space, encoded; and the frame's light.
-bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
-    float r[3][3];
-    if (!ViewRotation(matrix, r)) {
+// 3 x 4 affine matrices (rows; column vectors).
+bool InvertAffine(const float* m, float* out) {
+    const float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+    const float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+    const float det = a * A + b * B + c * C;
+    if (!(fabsf(det) > 1e-20f)) {
         return false;
+    }
+    const float r = 1.0f / det;
+    float inv[9] = {A * r, -(b * i - c * h) * r, (b * f - c * e) * r,
+                    B * r, (a * i - c * g) * r,  -(a * f - c * d) * r,
+                    C * r, -(a * h - b * g) * r, (a * e - b * d) * r};
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            out[row * 4 + col] = inv[row * 3 + col];
+        }
+        out[row * 4 + 3] = -(inv[row * 3] * m[3] + inv[row * 3 + 1] * m[7] + inv[row * 3 + 2] * m[11]);
+    }
+    return true;
+}
+
+void MulAffine(const float* x, const float* y, float* out) {  // out = x * y
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            float v = col == 3 ? x[row * 4 + 3] : 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                v += x[row * 4 + k] * y[k * 4 + col];
+            }
+            out[row * 4 + col] = v;
+        }
+    }
+}
+
+bool g_scale_logged = false;
+
+// The pending mesh's normals in view space, encoded; and the frame's light.
+// The camera is separated from the mesh: world-to-mesh is the sun's
+// light-to-mesh times its world-to-light (as the game's
+// SetLightToShapeMatrix builds it), so world-to-clip = mesh-to-clip *
+// world-to-mesh has no mesh scale in it and its rows give the camera's
+// axes exactly. Normals go mesh -> world by the world-to-mesh transpose
+// (right for a stretched mesh too), then through the camera.
+bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
+    float w2l[12], w2s[12];
+    if (!InvertAffine(g_pending.l2w, w2l)) {
+        return false;
+    }
+    MulAffine(g_pending.l2s, w2l, w2s);
+    float wc[16];  // world to clip = mesh to clip * world to mesh, 4 rows
+    for (int row = 0; row < 4; ++row) {
+        const float* m = matrix + row * 4;
+        for (int col = 0; col < 4; ++col) {
+            float v = col == 3 ? m[3] : 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                v += m[k] * w2s[k * 4 + col];
+            }
+            wc[row * 4 + col] = v;
+        }
+    }
+    float r[3][3];
+    if (!ViewRotation(wc, r)) {
+        return false;
+    }
+    if (!g_scale_logged) {
+        float len[3];
+        for (int k = 0; k < 3; ++k) {
+            len[k] = sqrtf(w2s[k] * w2s[k] + w2s[4 + k] * w2s[4 + k] + w2s[8 + k] * w2s[8 + k]);
+        }
+        if (fabsf(len[0] - len[1]) > 0.05f * len[0] || fabsf(len[0] - len[2]) > 0.05f * len[0]) {
+            g_scale_logged = true;
+            Log("light: a stretched mesh (world-to-mesh scale %.3f %.3f %.3f): normals through the camera\n",
+                len[0], len[1], len[2]);
+        }
+    }
+    // mesh normal -> world (world-to-mesh transposed) -> view
+    float nv[9];
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            nv[row * 3 + col] = r[row][0] * w2s[col] + r[row][1] * w2s[4 + col] + r[row][2] * w2s[8 + col];
+        }
     }
     const long vertices = static_cast<long>(g_pending.vis.size());
     const float* n = *reinterpret_cast<float**>(mesh + c.normals);
@@ -701,36 +816,74 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
     for (long i = 0; i < vertices; ++i, n += 3) {
         float v[3];
         for (int k = 0; k < 3; ++k) {
-            v[k] = r[k][0] * n[0] + r[k][1] * n[1] + r[k][2] * n[2];
+            v[k] = nv[k * 3] * n[0] + nv[k * 3 + 1] * n[1] + nv[k * 3 + 2] * n[2];
         }
         const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         const float s = l > 1e-6f ? (0.5f + 0.5f * g_pending.vis[i]) / l : 0.0f;
         g_encoded[i] = 0xFF000000u | static_cast<DWORD>(ToByte(v[0] * s)) << 16 |
                        static_cast<DWORD>(ToByte(v[1] * s)) << 8 | ToByte(v[2] * s);
     }
-    // The projection (for the relief's tangent frame): row 0 of the matrix
-    // is fx' * r0 + kx * r2 (r the view axes, w = r2 . p), so fx' = |row 0
-    // without its r2 part| / |row 3|; then the viewport's pixel mapping.
-    if (g_vp[0]) {
-        const float l3 = sqrtf(matrix[12] * matrix[12] + matrix[13] * matrix[13] + matrix[14] * matrix[14]);
-        if (l3 > 1e-12f) {
-            float px = 0, kx = 0, py = 0, ky = 0;
-            for (int k = 0; k < 3; ++k) {
-                px += matrix[k] * r[0][k];
-                kx += matrix[k] * r[2][k];
-                py += matrix[4 + k] * r[1][k];
-                ky += matrix[4 + k] * r[2][k];
-            }
+    // The projection: row 0 of world-to-clip is P00 * r0 + P02 * r2 (r the
+    // view axes, w = r2 . p), row 3 is r2; then the viewport's pixel mapping.
+    const float l3 = sqrtf(wc[12] * wc[12] + wc[13] * wc[13] + wc[14] * wc[14]);
+    if (l3 > 1e-12f) {
+        float px = 0, kx = 0, py = 0, ky = 0;
+        for (int k = 0; k < 3; ++k) {
+            px += wc[k] * r[0][k];
+            kx += wc[k] * r[2][k];
+            py += wc[4 + k] * r[1][k];
+            ky += wc[4 + k] * r[2][k];
+        }
+        if (g_vp[0]) {
             g_frame.fx = px / l3 * *g_vp[0];
             g_frame.cx = kx / l3 * *g_vp[0] + *g_vp[1];
             g_frame.fy = py / l3 * *g_vp[2];
             g_frame.cy = ky / l3 * *g_vp[2] + *g_vp[3];
         }
+        // Point lights (world positions) into view space: w = row 3 . p +
+        // m15 (the depth), x = (clip x - P02 w) / P00, y likewise (the space
+        // of the shader's per-pixel position).
+        if (g_points_frame != g_frame_id) {
+            g_points_frame = g_frame_id;
+            g_point_count = 0;
+        }
+        const float p00 = px / l3, p02 = kx / l3, p11 = py / l3, p12 = ky / l3;
+        for (const Pending::Point& pt : g_pending.points) {
+            bool known = false;
+            for (int i = 0; i < g_point_count; ++i) {
+                known = known || g_points[i].id == pt.light;
+            }
+            if (known || g_point_count >= kMaxPointLights || fabsf(p00) < 1e-9f || fabsf(p11) < 1e-9f) {
+                continue;
+            }
+            const float* p = pt.pos;
+            const float w = wc[12] * p[0] + wc[13] * p[1] + wc[14] * p[2] + wc[15];
+            const float cx = wc[0] * p[0] + wc[1] * p[1] + wc[2] * p[2] + wc[3];
+            const float cy = wc[4] * p[0] + wc[5] * p[1] + wc[6] * p[2] + wc[7];
+            PointLight& out = g_points[g_point_count++];
+            out.pos[0] = (cx - p02 * w) / p00;
+            out.pos[1] = (cy - p12 * w) / p11;
+            out.pos[2] = w;
+            memcpy(out.color, pt.color, sizeof(out.color));
+            out.inner = pt.inner;
+            out.outer = pt.outer;
+            out.k = pt.k;
+            out.id = pt.light;
+            if (!g_point_logged) {
+                g_point_logged = true;
+                Log("light: point light: view %.1f %.1f %.1f, colour %.2f %.2f %.2f, inner %.2f outer %.2f "
+                    "k %.4f (1 / (outer - inner) = %.4f)\n",
+                    out.pos[0], out.pos[1], out.pos[2], out.color[0], out.color[1], out.color[2], out.inner,
+                    out.outer, out.k, out.outer > out.inner ? 1.0f / (out.outer - out.inner) : 0.0f);
+            }
+        }
     }
-    // The direction to the sun in view space (the light shines along its z).
+    // The direction to the sun in view space: the light shines along its z
+    // axis (lightToWorld's column 2).
+    const float dir[3] = {g_pending.l2w[2], g_pending.l2w[6], g_pending.l2w[10]};
     float to[3];
     for (int k = 0; k < 3; ++k) {
-        to[k] = -(r[k][0] * g_pending.dir[0] + r[k][1] * g_pending.dir[1] + r[k][2] * g_pending.dir[2]);
+        to[k] = -(r[k][0] * dir[0] + r[k][1] * dir[1] + r[k][2] * dir[2]);
     }
     const float l = sqrtf(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
     if (l > 1e-6f) {
@@ -953,6 +1106,109 @@ void ResetWritten() {
         ResetRange(g_written[i].first, g_written[i].second);
     }
     g_written.clear();
+}
+
+// --- View distance ([graphics] view_distance, with Ctrl+F10) -----------------
+//
+// The game sets a mission camera's projection once, with far = the
+// mission's FarClip (x 1.4 with Use Extended Visibility):
+// SetPerspective(near, far, &fov, aspect, flag) (found by its code). It is
+// detoured: each camera's arguments are kept and far is multiplied while the
+// effects are on; a switch sets the kept cameras again. The per-vertex fog
+// is filled per shape (models and terrain alike) by one renderer method
+// (vtable slot 32, found by its code) from the game's fog table (start, end,
+// 1 / (end - start) per fog mode); it is detoured and, while the effects are
+// on, its start and end are pushed out by the same factor. Nothing global is
+// written. Cameras are forgotten whenever the menus are up.
+
+using FogSetup_t = bool(__thiscall*)(void*, const void*, const void*, float*);
+FogSetup_t g_fog_setup = nullptr;  // the trampoline
+bool g_fog_logged = false;
+
+using SetPerspective_t = void(__thiscall*)(void*, float, float, const float*, float, DWORD);
+SetPerspective_t g_set_perspective = nullptr;  // the trampoline
+
+struct KeptCamera {
+    BYTE* camera;
+    float near_clip, far_clip, fov, aspect;
+    DWORD flag;
+    bool scaled;  // set with the factor
+};
+KeptCamera g_cameras[8];
+int g_camera_count = 0;
+bool g_view_logged = false;
+
+float ViewFactor() { return g_shown && g_view > 1.0f ? g_view : 1.0f; }
+
+void __fastcall Hook_SetPerspective(BYTE* camera, void*, float near_clip, float far_clip, const float* fov,
+                                    float aspect, DWORD flag) {
+    const float factor = ViewFactor();
+    if (mw4ddraw::ShellMode() == 0 && fov) {
+        int slot = -1;
+        for (int i = 0; i < g_camera_count; ++i) {
+            if (g_cameras[i].camera == camera) {
+                slot = i;
+            }
+        }
+        if (slot < 0 && g_camera_count < 8) {
+            slot = g_camera_count++;
+        }
+        if (slot >= 0) {
+            g_cameras[slot] = {camera, near_clip, far_clip, *fov, aspect, flag, factor > 1.0f};
+        }
+        if (!g_view_logged) {
+            g_view_logged = true;
+            Log("effects: mission camera near %.1f far %.1f (x %.1f with the effects on)\n", near_clip, far_clip,
+                g_view);
+        }
+    }
+    g_set_perspective(camera, near_clip, far_clip * factor, fov, aspect, flag);
+}
+
+// The fog set-up of a shape: out[0] start, [1] end, [2] 1 / (end - start).
+bool __fastcall Hook_FogSetup(void* primitive, void*, const void* a1, const void* a2, float* out) {
+    const bool fog = g_fog_setup(primitive, a1, a2, out);
+    const float factor = ViewFactor();
+    if (fog && out && factor > 1.0f && mw4ddraw::ShellMode() == 0) {
+        if (!g_fog_logged) {
+            g_fog_logged = true;
+            Log("effects: the game's fog %.0f .. %.0f (drawn to %.0f .. %.0f with the effects on)\n", out[0],
+                out[1], out[0] * factor, out[1] * factor);
+        }
+        out[0] *= factor;
+        out[1] *= factor;
+        out[2] /= factor;
+    }
+    return fog;
+}
+
+// Each frame: cameras to the switch's state.
+void ApplyView() {
+    if (mw4ddraw::ShellMode() != 0) {
+        g_camera_count = 0;
+        return;
+    }
+    const float factor = ViewFactor();
+    for (int i = 0; i < g_camera_count && g_set_perspective; ++i) {
+        KeptCamera& k = g_cameras[i];
+        if (k.scaled == (factor > 1.0f)) {
+            continue;
+        }
+        __try {
+            // Still that camera: SetPerspective keeps the field of view at +0x224.
+            if (*reinterpret_cast<float*>(k.camera + 0x224) != k.fov) {
+                k.camera = nullptr;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            k.camera = nullptr;
+        }
+        if (!k.camera) {
+            g_cameras[i--] = g_cameras[--g_camera_count];
+            continue;
+        }
+        k.scaled = factor > 1.0f;
+        g_set_perspective(k.camera, k.near_clip, k.far_clip * factor, &k.fov, k.aspect, k.flag);
+    }
 }
 
 // The wrapper of slot 14, one instance per class.
@@ -1241,10 +1497,108 @@ bool PatchSlot(void** slot, void* value) {
     return true;
 }
 
+// The fog set-up (MLRPrimitiveBase, vtable slot 32): "sub esp, 18h; push
+// ebx; mov ebx, ecx; push edi; mov edi, [ebx+24h]; shr edi, 13h; and edi,
+// 3". The first three instructions (6 bytes) move to a trampoline.
+void InstallFogSetup(const Range* ranges, int range_count) {
+    static const BYTE code[] = {0x83, 0xEC, 0x18, 0x53, 0x8B, 0xD9, 0x57, 0x8B,
+                                0x7B, 0x24, 0xC1, 0xEF, 0x13, 0x83, 0xE7, 0x03};
+    BYTE* found = nullptr;
+    int count = 0;
+    for (int r = 0; r < range_count; ++r) {
+        __try {
+            BYTE* p = ranges[r].start;
+            const size_t n = ranges[r].size;
+            for (size_t i = 0; i + sizeof(code) < n; ++i) {
+                if (memcmp(p + i, code, sizeof(code)) == 0) {
+                    found = p + i;
+                    ++count;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (count != 1) {
+        Log("effects: fog set-up %s; fog unchanged\n", count ? "not unique" : "not found");
+        return;
+    }
+    BYTE* tramp = static_cast<BYTE*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!tramp) {
+        return;
+    }
+    memcpy(tramp, found, 6);
+    tramp[6] = 0xE9;
+    *reinterpret_cast<LONG*>(tramp + 7) = static_cast<LONG>((found + 6) - (tramp + 11));
+    g_fog_setup = reinterpret_cast<FogSetup_t>(tramp);
+    DWORD old = 0;
+    if (!VirtualProtect(found, 6, PAGE_EXECUTE_READWRITE, &old)) {
+        g_fog_setup = nullptr;
+        return;
+    }
+    BYTE patch[6] = {0xE9, 0, 0, 0, 0, 0x90};
+    *reinterpret_cast<LONG*>(patch + 1) = static_cast<LONG>(reinterpret_cast<BYTE*>(&Hook_FogSetup) - (found + 5));
+    memcpy(found, patch, 6);
+    VirtualProtect(found, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), found, 6);
+    Log("effects: fog set-up at %p detoured\n", found);
+}
+
+// SetPerspective: "mov eax, [esp+0Ch]; mov edx, [esp+14h]; push edx; push
+// ecx; fld [eax]; fmul [half]; mov eax, [eax]; mov [ecx+224h], eax; fptan".
+// The first two instructions (8 bytes, no relative addresses) move to a
+// trampoline.
+void InstallViewDistance(const Range* ranges, int range_count) {
+    static const BYTE head[] = {0x8B, 0x44, 0x24, 0x0C, 0x8B, 0x54, 0x24, 0x14, 0x52, 0x51, 0xD9, 0x00, 0xD8, 0x0D};
+    static const BYTE tail[] = {0x8B, 0x00, 0x89, 0x81, 0x24, 0x02, 0x00, 0x00, 0xD9, 0xF2};
+    BYTE* found = nullptr;
+    int count = 0;
+    for (int r = 0; r < range_count; ++r) {
+        __try {
+            BYTE* p = ranges[r].start;
+            const size_t n = ranges[r].size;
+            for (size_t i = 0; i + 32 < n; ++i) {
+                if (memcmp(p + i, head, sizeof(head)) == 0 && memcmp(p + i + 18, tail, sizeof(tail)) == 0) {
+                    found = p + i;
+                    ++count;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (count != 1) {
+        Log("effects: camera SetPerspective %s; view distance unchanged\n", count ? "not unique" : "not found");
+        return;
+    }
+    BYTE* tramp = static_cast<BYTE*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!tramp) {
+        return;
+    }
+    memcpy(tramp, found, 8);
+    tramp[8] = 0xE9;
+    *reinterpret_cast<LONG*>(tramp + 9) = static_cast<LONG>((found + 8) - (tramp + 13));
+    g_set_perspective = reinterpret_cast<SetPerspective_t>(tramp);
+    DWORD old = 0;
+    if (!VirtualProtect(found, 8, PAGE_EXECUTE_READWRITE, &old)) {
+        g_set_perspective = nullptr;
+        return;
+    }
+    BYTE patch[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
+    *reinterpret_cast<LONG*>(patch + 1) =
+        static_cast<LONG>(reinterpret_cast<BYTE*>(&Hook_SetPerspective) - (found + 5));
+    memcpy(found, patch, 8);
+    VirtualProtect(found, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), found, 8);
+    Log("effects: camera SetPerspective at %p detoured (view distance x %.1f with the effects on)\n", found, g_view);
+    InstallFogSetup(ranges, range_count);
+}
+
 void InstallLighting() {
     const DWORD start = GetTickCount();
     static Range ranges[64];
     const int range_count = ImageRanges(ranges, 64);
+    if (g_view > 1.0f) {
+        InstallViewDistance(ranges, range_count);
+    }
     FindVtables(ranges, range_count);
     int hooked = 0;
     for (int i = 0; i < kClassCount; ++i) {
@@ -1309,6 +1663,13 @@ bool Lighting() { return g_lighting && g_shown; }
 
 float Relief() { return g_relief; }
 
+
+int GetPointLights(PointLight* out) {
+    const int n = g_points_frame == g_frame_id ? g_point_count : 0;
+    memcpy(out, g_points, sizeof(PointLight) * n);
+    return n;
+}
+
 // Draw time. GameOS copies the vertices into its own batches and reuses
 // them, so a specular colour can hold a normal it was never given (a
 // sprite, the letterbox bars): only vertices carrying the mark (diffuse
@@ -1325,6 +1686,7 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
         return 0;
     }
     const FrameLight& f = g_frame;
+    const int points = g_points_frame == g_frame_id ? g_point_count : 0;
     DWORD kept = 0;
     BYTE* v = vertices;
     for (DWORD i = 0; i < count; ++i, v += stride) {
@@ -1346,6 +1708,29 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
             continue;
         }
         const float c = max(0.0f, (x * f.to_sun[0] + y * f.to_sun[1] + z * f.to_sun[2]) / len);
+        // The point lights' share as the game gave it (the shader draws them
+        // per pixel): the vertex's view position from its screen position.
+        float point[3] = {};
+        if (points && f.fx != 0.0f && f.fy != 0.0f) {
+            const float* xyzw = reinterpret_cast<const float*>(v);
+            const float w = xyzw[3] > 1e-8f ? 1.0f / xyzw[3] : 0.0f;
+            const float vp[3] = {(xyzw[0] - f.cx) * w / f.fx, (xyzw[1] - f.cy) * w / f.fy, w};
+            for (int q = 0; q < points; ++q) {
+                const PointLight& pl = g_points[q];
+                const float d[3] = {pl.pos[0] - vp[0], pl.pos[1] - vp[1], pl.pos[2] - vp[2]};
+                const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if (!(dist > 1e-6f) || dist >= pl.outer) {
+                    continue;
+                }
+                const float fall = dist <= pl.inner ? 1.0f : (pl.outer - dist) * pl.k;
+                const float cl = (x * d[0] + y * d[1] + z * d[2]) / (len * dist);
+                if (cl > 1e-4f) {
+                    for (int k = 0; k < 3; ++k) {
+                        point[k] += pl.color[k] * fall * cl;
+                    }
+                }
+            }
+        }
         // The game lit this vertex with one shadow look-up (in the sun or
         // not); the normal carries the softened value, so the game's own
         // choice is the one that explains its colour better.
@@ -1354,7 +1739,7 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
             game[k] = ((diffuse >> (16 - 8 * k)) & 255) / 255.0f;
             for (int b = 0; b < 2; ++b) {
                 const float share = b ? 1.0f : f.shadow;
-                miss[b] += fabsf(game[k] - min(1.0f, f.ambient[k] + f.sun[k] * share * c));
+                miss[b] += fabsf(game[k] - min(1.0f, f.ambient[k] + f.sun[k] * share * c + point[k]));
             }
         }
         const float share = miss[1] <= miss[0] ? 1.0f : f.shadow;
@@ -1362,7 +1747,7 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
         bool other = false;
         for (int k = 0; k < 3; ++k) {
             const int shift = 16 - 8 * k;
-            const float own = min(1.0f, f.ambient[k] + f.sun[k] * share * c);
+            const float own = min(1.0f, f.ambient[k] + f.sun[k] * share * c + point[k]);
             const float d = game[k] - own;
             other = other || fabsf(d) > 0.08f;
             const float e = (d * 0.5f + 0.5f) * 255.0f + 0.5f;
@@ -1433,6 +1818,7 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
     Init();
     ResetWritten();
     ++g_frame_id;
+    ApplyView();
     if (!g_any) {
         return;
     }

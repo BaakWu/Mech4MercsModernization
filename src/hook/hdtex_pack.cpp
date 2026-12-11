@@ -717,6 +717,8 @@ void Unuse(GpuTexture* t) {
     }
     t->hd = nullptr;
     t->hd_normal = nullptr;
+    t->hd_file = nullptr;
+    t->hd_normal_tried = false;
     t->hd_key = 0;
     t->hd_alpha = false;
     t->hd_terrain = false;
@@ -1559,6 +1561,7 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
                     found->file.c_str(), found->cutout)) {
             return;
         }
+        t->hd_file = found->file.c_str();  // the index keeps the string
         ++g_hits;
         if (g_dump && !g_dumped.count(key)) {
             g_dumped[key] = true;
@@ -1746,6 +1749,29 @@ void OnRelease(GpuTexture* t) {
 }
 
 bool Enhanced() { return g_pack && g_shown; }
+
+void WantNormal(GpuTexture* t) {
+    t->hd_normal_tried = true;
+    if (!t->hd_file || g_normal_dir.empty()) {
+        return;
+    }
+    std::wstring stem = t->hd_file;
+    const size_t dot = stem.rfind(L'.');
+    if (dot != std::wstring::npos) {
+        stem.resize(dot);
+    }
+    const std::string key = "file:" + std::string(stem.begin(), stem.end());
+    auto it = g_normals.find(key);
+    if (it == g_normals.end()) {
+        uint64_t bytes = 0;
+        ID3D11ShaderResourceView* srv = LoadDds(g_normal_dir + stem + L".dds", &bytes);
+        it = g_normals.emplace(key, srv).first;
+        if (!srv) {
+            Log("hdtex: lit without a normal map: %ls (%ux%u)\n", t->hd_file, t->width, t->height);
+        }
+    }
+    t->hd_normal = it->second;
+}
 
 bool Tracing() { return g_dump; }
 

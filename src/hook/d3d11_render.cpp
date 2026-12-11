@@ -115,7 +115,7 @@ struct Bound {
     bool main_pipeline;
     float frame[8];
     ID3D11ShaderResourceView* normal;  // t2 (per-pixel lighting relief)
-    unsigned char stages[208];  // the Stages constants last sent (size checked where they are built)
+    unsigned char stages[464];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -185,7 +185,8 @@ cbuffer Stages : register(b0) {
     float4 lsun;
     float4 lcol;
     float4 lamb;
-    float4 lrelief;  // x: normal-map strength, y: a map is bound (t2)
+    float4 lrelief;  // x: normal-map strength, y: a map is bound (t2), z: point lights
+    float4 lpt[16];  // point lights: [2i] view position, outer; [2i+1] colour, inner
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -268,9 +269,22 @@ float4 ps_main(VSOut i) : SV_Target {
             }
             float vis = saturate((len - 0.5) * 2.0);
             float d = saturate(dot(n, lsun.xyz));
+            // The frame's point lights at this pixel (the game's falloff).
+            float3 pointl = 0.0;
+            int np = (int)lrelief.z;
+            for (int q = 0; q < 8; ++q) {
+                if (q >= np) break;
+                float3 dl = lpt[2 * q].xyz - i.vpos;
+                float dist = length(dl);
+                float outer = lpt[2 * q].w, inner = lpt[2 * q + 1].w;
+                if (dist < outer && dist > 1e-6) {
+                    float fall = dist <= inner ? 1.0 : saturate((outer - dist) / max(outer - inner, 1e-6));
+                    pointl += lpt[2 * q + 1].rgb * (fall * saturate(dot(n, dl / dist)));
+                }
+            }
             // The vertex colour holds the light the shading does not model
             // (the game's colour minus its sun and ambient), 0.5 + d / 2.
-            diff.rgb = saturate(lamb.rgb + lcol.rgb * (d * lerp(lcol.w, 1.0, vis)) +
+            diff.rgb = saturate(lamb.rgb + lcol.rgb * (d * lerp(lcol.w, 1.0, vis)) + pointl +
                                 (i.diff.rgb * 2.0 - 1.0));
         }
     }
@@ -1627,8 +1641,9 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         float lcol[4];
         float lamb[4];
         float lrelief[4];
+        float lpt[16][4];
     } c{};
-    static_assert(sizeof(c) == 208, "stage constants");
+    static_assert(sizeof(c) == 464, "stage constants");
     static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
     const DWORD* t1 = s->tss[1];
@@ -1701,8 +1716,20 @@ bool ApplyState(DrawState* s, bool* into_twin) {
             memcpy(c.lcol, light.sun, sizeof(float) * 3);
             c.lcol[3] = light.shadow;
             memcpy(c.lamb, light.ambient, sizeof(float) * 3);
-            const GpuTexture* t0n = s->texture[0];
+            mw4fx::PointLight pts[mw4fx::kMaxPointLights];
+            const int np = mw4fx::GetPointLights(pts);
+            c.lrelief[2] = static_cast<float>(np);
+            for (int q = 0; q < np; ++q) {
+                memcpy(c.lpt[2 * q], pts[q].pos, sizeof(float) * 3);
+                c.lpt[2 * q][3] = pts[q].outer;
+                memcpy(c.lpt[2 * q + 1], pts[q].color, sizeof(float) * 3);
+                c.lpt[2 * q + 1][3] = pts[q].inner;
+            }
+            GpuTexture* t0n = s->texture[0];
             const float relief = mw4fx::Relief();
+            if (t0n && t0n->hd && !t0n->hd_normal && !t0n->hd_normal_tried && relief != 0.0f) {
+                mw4hdtex::WantNormal(t0n);
+            }
             if (t0n && t0n->hd_normal && relief != 0.0f) {
                 c.lrelief[0] = relief;
                 c.lrelief[1] = 1.0f;
@@ -1830,7 +1857,7 @@ bool RenderInit() {
         return false;
     }
     g_cb_frame = MakeConstantBuffer(32);
-    g_cb_stages = MakeConstantBuffer(208);
+    g_cb_stages = MakeConstantBuffer(464);
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
     if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||
