@@ -488,7 +488,6 @@ struct Pending {
     float shadow = 1;   // intensity in the terrain shadow / in the sun
     float ambient[3] = {};
     std::vector<float> vis;  // per vertex: 1 in the sun, 0 in the terrain shadow
-    std::vector<float> raw_vis;  // the same before easing over time (the world check)
     struct Point {
         const BYTE* light;
         float pos[3];  // in the world
@@ -598,7 +597,6 @@ struct ShadowMap {
     UINT width = 0, height = 0;
     ID3D11ShaderResourceView* srv = nullptr;
     bool failed = false;
-    std::vector<BYTE> cells;  // kept for the world check
 };
 ShadowMap g_shm;
 
@@ -671,9 +669,6 @@ void NoteShadowMap(const BYTE* sun) {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_IMMUTABLE;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (g_light_log) {
-        g_shm.cells = cells;  // the world check's lookup
-    }
     D3D11_SUBRESOURCE_DATA init{cells.data(), g_shm.width, 0};
     ID3D11Texture2D* tex = nullptr;
     if (!device || FAILED(device->CreateTexture2D(&desc, &init, &tex))) {
@@ -770,7 +765,6 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
     const float shadow_intensity = sun_type == 5 ? *reinterpret_cast<float*>(sun + 0xA8) : intensity;
     p.shadow = intensity > 1e-6f ? max(0.0f, min(1.0f, shadow_intensity / intensity)) : 1.0f;
     p.vis.assign(vertices, 1.0f);
-    p.raw_vis.clear();
     if (sun_type == 5) {
         __try {
             NoteShadowMap(sun);
@@ -821,7 +815,6 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
         // Over time: each vertex's shadow eases toward the new value (a
         // quarter second), so walking into shade darkens smoothly. Kept per
         // mesh and placement (a mesh can be drawn for several objects).
-        p.raw_vis = p.vis;
         Smooth(mesh, m[3], m[7], m[11], &p.vis);
     }
     p.mesh = mesh;
@@ -913,15 +906,12 @@ bool g_scale_logged = false;
 // (the last frame's widest, as a mesh can come before the main view's).
 unsigned g_cam_frame = ~0u;
 float g_cam_cur = 0.0f, g_cam_prev = 0.0f;
-float g_viewports_seen[4][4] = {};
-int g_viewport_count = 0;
 
 bool MainCamera() {
     if (!g_vp[0]) {
         return true;
     }
-    const float vp[4] = {*g_vp[0], *g_vp[1], *g_vp[2], *g_vp[3]};
-    const float scale = fabsf(vp[0]);
+    const float scale = fabsf(*g_vp[0]);
     if (g_cam_frame != g_frame_id) {
         if (g_cam_cur > 0.0f) {
             g_cam_prev = g_cam_cur;
@@ -930,16 +920,6 @@ bool MainCamera() {
         g_cam_frame = g_frame_id;
     }
     g_cam_cur = max(g_cam_cur, scale);
-    bool known = false;
-    for (int i = 0; i < g_viewport_count && !known; ++i) {
-        known = fabsf(g_viewports_seen[i][0] - vp[0]) < 0.5f && fabsf(g_viewports_seen[i][1] - vp[1]) < 0.5f &&
-                fabsf(g_viewports_seen[i][2] - vp[2]) < 0.5f && fabsf(g_viewports_seen[i][3] - vp[3]) < 0.5f;
-    }
-    if (!known && g_viewport_count < 4) {
-        memcpy(g_viewports_seen[g_viewport_count++], vp, sizeof(vp));
-        Log("light: a lit viewport: x %.1f * + %.1f, y %.1f * + %.1f (viewports seen: %d)\n", vp[0], vp[1], vp[2],
-            vp[3], g_viewport_count);
-    }
     return scale >= 0.9f * max(g_cam_prev, g_cam_cur);
 }
 
@@ -1153,149 +1133,6 @@ void RestoreFlags(const FlagCopy& in) {
     }
 }
 
-// Check of the per-pixel world position (issue #173; owner's video
-// 2026-12-10: the terrain shadow stayed put on screen as the camera turned).
-// The game's transformed vertices are matched to the mesh's own by their
-// screen position; for each match it logs the game's 1 / rhw against the
-// clip w of |matrix|, and the shader's world point (from x, y, 1 / rhw)
-// against the mesh point taken to the world. A few times a mission.
-int g_recon_logs = 0;
-DWORD g_recon_tick = 0;
-
-// The shader's terrain shadow lookup on the CPU, nearest cell, four taps
-// half a cell around the world point (as the game's per-vertex lookup); -1
-// when no map is kept.
-float LookUpShadow(float wx, float wz) {
-    if (g_shm.cells.empty() || !g_frame.shm_on) {
-        return -1.0f;
-    }
-    const float half = 0.5f * g_frame.cell;
-    const int signs[4][2] = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
-    float sum = 0.0f;
-    for (const auto& sg : signs) {
-        const float u = (g_frame.shm[0] - (wx + half * sg[0])) * g_frame.shm[2];
-        const float v = (g_frame.shm[1] - (wz + half * sg[1])) * g_frame.shm[3];
-        const int cx = static_cast<int>(floorf(u * g_shm.width));
-        const int cz = static_cast<int>(floorf(v * g_shm.height));
-        const bool inside =
-            cx >= 0 && cz >= 0 && cx < static_cast<int>(g_shm.width) && cz < static_cast<int>(g_shm.height);
-        sum += inside ? g_shm.cells[static_cast<size_t>(cz) * g_shm.width + cx] / 255.0f : 1.0f;
-    }
-    return 0.25f * sum;
-}
-
-void CheckReconstruction(BYTE* mesh, const float* m, const BYTE* vb, WORD nb) {
-    if (!g_frame.shm_on || !g_vp[0] || g_recon_logs >= 10) {
-        return;
-    }
-    const DWORD now = GetTickCount();
-    if (g_recon_logs > 0 && now - g_recon_tick < 1500) {
-        return;
-    }
-    const long count = *reinterpret_cast<long*>(mesh + kCoords + 4);
-    const float* p = *reinterpret_cast<float**>(mesh + kCoords);
-    float s2l[12], s2w[12];
-    if (!p || count < 3 || count > 4096 || nb < 3 || !InvertAffine(g_pending.l2s, s2l)) {
-        return;
-    }
-    MulAffine(g_pending.l2w, s2l, s2w);
-    const int outs = nb < 256 ? nb : 256;
-    int matched = 0;
-    double ratio = 0, err_x = 0, err_z = 0, dist = 0;
-    char example[400] = {};
-    int compared = 0, agree = 0, mixed = 0;
-    char disagree[300] = {};
-    for (int k = 0; k < outs; ++k) {
-        const float* v = reinterpret_cast<const float*>(vb + k * 32);
-        if (!(v[3] > 0.0f)) {
-            continue;
-        }
-        int best = -1;
-        float best_d = 0.75f;
-        float best_w = 0;
-        for (long j = 0; j < count; ++j) {
-            const float* q = p + j * 3;
-            const float cw = m[12] * q[0] + m[13] * q[1] + m[14] * q[2] + m[15];
-            if (!(fabsf(cw) > 1e-6f)) {
-                continue;
-            }
-            const float cx = m[0] * q[0] + m[1] * q[1] + m[2] * q[2] + m[3];
-            const float cy = m[4] * q[0] + m[5] * q[1] + m[6] * q[2] + m[7];
-            const float sx = cx / cw * *g_vp[0] + *g_vp[1];
-            const float sy = cy / cw * *g_vp[2] + *g_vp[3];
-            const float d = fabsf(sx - v[0]) + fabsf(sy - v[1]);
-            if (d < best_d) {
-                best_d = d, best = static_cast<int>(j), best_w = cw;
-            }
-        }
-        if (best < 0) {
-            continue;
-        }
-        const float* q = p + best * 3;
-        float world[3];
-        for (int r = 0; r < 3; ++r) {
-            world[r] = s2w[r * 4] * q[0] + s2w[r * 4 + 1] * q[1] + s2w[r * 4 + 2] * q[2] + s2w[r * 4 + 3];
-        }
-        const float w = 1.0f / v[3];
-        const float vp[3] = {(v[0] - g_frame.cx) * w / g_frame.fx, (v[1] - g_frame.cy) * w / g_frame.fy, w};
-        const float* a = g_frame.v2w[0];
-        const float* b = g_frame.v2w[1];
-        const float wx = a[0] * vp[0] + a[1] * vp[1] + a[2] * vp[2] + a[3];
-        const float wz = b[0] * vp[0] + b[1] * vp[1] + b[2] * vp[2] + b[3];
-        // The game's own shadow at this vertex against the lookup.
-        if (static_cast<long>(g_pending.raw_vis.size()) == count) {
-            const float game = g_pending.raw_vis[best];
-            const float ours = LookUpShadow(world[0], world[2]);
-            if (ours >= 0.0f) {
-                ++compared;
-                mixed += game > 0.01f && game < 0.99f ? 1 : 0;
-                if (fabsf(game - ours) < 0.01f) {
-                    ++agree;
-                } else if (!disagree[0]) {
-                    // The same point mirrored about the map's centre, in x,
-                    // in z and in both: which (if any) the game reads.
-                    const float mx = 2.0f * (g_frame.shm[0] - 0.5f / g_frame.shm[2]) - world[0];
-                    const float mz = 2.0f * (g_frame.shm[1] - 0.5f / g_frame.shm[3]) - world[2];
-                    _snprintf_s(disagree, sizeof(disagree), _TRUNCATE,
-                                "world x z %.2f %.2f: the game %.2f, the map %.2f (mirrored x %.2f, z %.2f, both "
-                                "%.2f; x and z swapped %.2f)",
-                                world[0], world[2], game, ours, LookUpShadow(mx, world[2]),
-                                LookUpShadow(world[0], mz), LookUpShadow(mx, mz), LookUpShadow(world[2], world[0]));
-                }
-            }
-        }
-        ++matched;
-        ratio += w / best_w;
-        err_x += fabsf(wx - world[0]);
-        err_z += fabsf(wz - world[2]);
-        dist += w;
-        if (!example[0]) {
-            _snprintf_s(example, sizeof(example), _TRUNCATE,
-                        "screen %.1f %.1f rhw %.6g (1/rhw %.3f, clip w %.3f); view %.2f %.2f %.2f; world x z "
-                        "%.2f %.2f, from the pixel %.2f %.2f",
-                        v[0], v[1], v[3], w, best_w, vp[0], vp[1], vp[2], world[0], world[2], wx, wz);
-        }
-    }
-    if (matched < 3) {
-        return;
-    }
-    ++g_recon_logs;
-    g_recon_tick = now;
-    Log("light: world check: %d of %d vertices matched, 1/rhw over clip w %.4f, mean depth %.1f, error x %.2f "
-        "z %.2f (world units); focal %.1f %.1f centre %.1f %.1f\n",
-        matched, outs, ratio / matched, dist / matched, err_x / matched, err_z / matched, g_frame.fx, g_frame.fy,
-        g_frame.cx, g_frame.cy);
-    Log("light:   e.g. %s\n", example);
-    if (compared) {
-        Log("light:   terrain shadow: the map agrees with the game at %d of %d vertices (%d of them part-shadowed)%s%s\n",
-            agree, compared, mixed, disagree[0] ? "; first difference: " : "", disagree);
-    } else {
-        Log("light:   terrain shadow: nothing to compare (%s)\n",
-            g_pending.raw_vis.empty() ? "the game looked up no shadow for this mesh" : "no map kept");
-    }
-}
-
-
 // --- The "other light" at the mesh's own vertices (issue #173) -----------
 //
 // The light the per-pixel shading does not model (the 'Mechs' projected
@@ -1504,13 +1341,6 @@ int Twice(BYTE* mesh, LitClass& c, const float* matrix, BYTE* pool, Call call) {
     SaveFlags(&g_post_flags, vertices);
     g_saved_vertices.assign(vb, vb + nb * 32);
     g_saved_indices.assign(ib, ib + ni);
-    if (g_light_log) {
-        __try {
-            CheckReconstruction(mesh, matrix, g_saved_vertices.data(), nb);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            g_recon_logs = 10;
-        }
-    }
 
     memcpy(mesh + 4, pre_mesh, span);
     memcpy(pool, pool_saved, kPoolBytes);
@@ -2372,8 +2202,8 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
                         (GetAsyncKeyState(VK_CONTROL) & 0x8000);
         if (f9 && !g_f9_down) {
             static const char* const kNames[] = {"lighting", "normals", "sun term", "other light",
-                                                 "terrain shadow", "world grid", "shadow without the push"};
-            g_debug_view = (g_debug_view + 1) % 7;
+                                                 "terrain shadow"};
+            g_debug_view = (g_debug_view + 1) % 5;
             g_badge_until = GetTickCount() + 2500;
             Log("effects: debug view %d (%s)\n", g_debug_view, kNames[g_debug_view]);
         }

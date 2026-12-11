@@ -298,7 +298,6 @@ float4 ps_main(VSOut i) : SV_Target {
                 n = dot(r, r) > 1e-12 ? normalize(r) : n;
             }
             float vis = saturate(i.rest.a);
-            float2 wpos = 0.0;  // the pixel's world x, z (debug view 5)
             if (lsm3.x > 0.5) {
                 // The game's terrain shadow at this pixel: its world point,
                 // pushed 1.5 cells out along the surface (a wall samples
@@ -308,7 +307,6 @@ float4 ps_main(VSOut i) : SV_Target {
                 float3 vp = i.vpos;
                 float wx = dot(lsm1.xyz, vp) + lsm1.w + dot(lsm1.xyz, np);
                 float wz = dot(lsm2.xyz, vp) + lsm2.w + dot(lsm2.xyz, np);
-                wpos = float2(dot(lsm1.xyz, vp) + lsm1.w, dot(lsm2.xyz, vp) + lsm2.w);
                 float2 uv = float2((lsm0.x - wx) * lsm0.z, (lsm0.y - wz) * lsm0.w);
                 float2 o = lsm3.zw * 0.75;
                 vis = 0.25 * (tex3.Sample(smp2, uv + float2(o.x, o.y)).r + tex3.Sample(smp2, uv + float2(-o.x, o.y)).r +
@@ -334,30 +332,7 @@ float4 ps_main(VSOut i) : SV_Target {
             diff.rgb = saturate(lamb.rgb + lcol.rgb * (d * lerp(lcol.w, 1.0, vis)) + pointl +
                                 (i.rest.rgb * 2.0 - 1.0));
             // [debug] light_views (Ctrl+F9): 1 the normal, 2 the sun term,
-            // 3 the other light (grey = none), 4 the terrain shadow, 5 the
-            // world grid: a line on every shadow cell (red along x, green
-            // along z, brighter every 8th) over the shadow; lines that slide
-            // on a surface as the view moves mean a wrong world position.
-            // 6: the terrain shadow at the pixel itself, without the push
-            // out along the normal (to tell which of the two moves).
-            if (lrelief.w > 5.5 && lsm3.x > 0.5) {
-                float2 uv0 = float2((lsm0.x - wpos.x) * lsm0.z, (lsm0.y - wpos.y) * lsm0.w);
-                float2 o0 = lsm3.zw * 0.75;
-                float v0 = 0.25 * (tex3.Sample(smp2, uv0 + float2(o0.x, o0.y)).r + tex3.Sample(smp2, uv0 + float2(-o0.x, o0.y)).r +
-                                   tex3.Sample(smp2, uv0 + float2(o0.x, -o0.y)).r + tex3.Sample(smp2, uv0 - o0).r);
-                return float4(v0.xxx, 1.0);
-            }
-            if (lrelief.w > 4.5 && lsm3.x > 0.5) {
-                float2 c = wpos / lsm3.y;
-                float2 f = abs(frac(c) - 0.5);
-                float2 px = max(fwidth(c), 1e-4);
-                float2 ln = saturate(1.0 - (0.5 - f) / (1.5 * px));
-                float2 major = abs(frac(c / 8.0) - 0.5) > 0.5 - 1.5 * px / 8.0 ? 1.0 : 0.6;
-                float3 g = vis.xxx * 0.5 + 0.15;
-                g = lerp(g, float3(major.x, 0.0, 0.0), ln.x);
-                g = lerp(g, float3(0.0, major.y, 0.0), ln.y * (1.0 - ln.x));
-                return float4(g, 1.0);
-            }
+            // 3 the other light (grey = none), 4 the terrain shadow.
             if (lrelief.w > 0.5) {
                 int view = (int)lrelief.w;
                 float3 dbg = view == 1 ? n * 0.5 + 0.5
