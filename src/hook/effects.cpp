@@ -50,7 +50,7 @@ bool g_light_log = false;
 bool g_light_tint = false; // [debug] light_tint
 float g_strength = 0.6f;    // [graphics] lighting_strength
 float g_relief = 1.0f;      // [graphics] lighting_relief
-float g_view = 10.0f;       // [graphics] view_distance: far clip and fog x this with effects on
+float g_view = 1.0f;        // [graphics] view_distance: far clip and fog x this with effects on (shelved, #174: off)
 // The game's viewport mapping (clip / w -> pixels), read from a transform's
 // code: x = cx * scale_x + offset_x, y likewise.
 const float* g_vp[4] = {};  // scale x, offset x, scale y, offset y
@@ -112,7 +112,7 @@ void Init() {
         GetPrivateProfileStringW(L"graphics", L"lighting_strength", L"0.6", text, 32, ini.c_str());
         const float v = static_cast<float>(_wtof(text));
         g_strength = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
-        GetPrivateProfileStringW(L"graphics", L"view_distance", L"10", text, 32, ini.c_str());
+        GetPrivateProfileStringW(L"graphics", L"view_distance", L"1", text, 32, ini.c_str());
         const float vd = static_cast<float>(_wtof(text));
         g_view = vd < 1.0f ? 1.0f : vd > 100.0f ? 100.0f : vd;
         GetPrivateProfileStringW(L"graphics", L"lighting_relief", L"1", text, 32, ini.c_str());
@@ -120,7 +120,7 @@ void Init() {
         g_relief = r < -4.0f ? -4.0f : r > 4.0f ? 4.0f : r;
     }
     g_automation = GetPrivateProfileIntW(L"debug", L"automation", 0, ini.c_str()) != 0;
-    g_any = g_lighting || GetPrivateProfileIntW(L"graphics", L"view_distance", 10, ini.c_str()) > 1;
+    g_any = g_lighting || GetPrivateProfileIntW(L"graphics", L"view_distance", 1, ini.c_str()) > 1;
     g_shown = GetPrivateProfileIntW(L"graphics", L"effects_shown", 1, ini.c_str()) != 0;
     wchar_t key[64] = {};
     GetPrivateProfileStringW(L"graphics", L"effects_key", L"ctrl+f10", key, 64, ini.c_str());
