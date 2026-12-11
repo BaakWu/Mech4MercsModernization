@@ -49,6 +49,10 @@ bool g_lighting = false; // [graphics] lighting: per-pixel lighting (in progress
 bool g_light_log = false;
 bool g_light_tint = false; // [debug] light_tint
 float g_strength = 0.6f;    // [graphics] lighting_strength
+float g_relief = 1.0f;      // [graphics] lighting_relief
+// The game's viewport mapping (clip / w -> pixels), read from a transform's
+// code: x = cx * scale_x + offset_x, y likewise.
+const float* g_vp[4] = {};  // scale x, offset x, scale y, offset y
 FrameLight g_frame{};       // the light of the frame being drawn
 bool g_frame_valid = false;
 long g_lit_meshes = 0, g_lit_vertices = 0, g_lit_mismatch = 0, g_lit_mismatch_total = 0;
@@ -107,6 +111,9 @@ void Init() {
         GetPrivateProfileStringW(L"graphics", L"lighting_strength", L"0.6", text, 32, ini.c_str());
         const float v = static_cast<float>(_wtof(text));
         g_strength = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+        GetPrivateProfileStringW(L"graphics", L"lighting_relief", L"1", text, 32, ini.c_str());
+        const float r = static_cast<float>(_wtof(text));
+        g_relief = r < -4.0f ? -4.0f : r > 4.0f ? 4.0f : r;
     }
     g_automation = GetPrivateProfileIntW(L"debug", L"automation", 0, ini.c_str()) != 0;
     g_any = g_lighting;
@@ -701,6 +708,25 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
         g_encoded[i] = 0xFF000000u | static_cast<DWORD>(ToByte(v[0] * s)) << 16 |
                        static_cast<DWORD>(ToByte(v[1] * s)) << 8 | ToByte(v[2] * s);
     }
+    // The projection (for the relief's tangent frame): row 0 of the matrix
+    // is fx' * r0 + kx * r2 (r the view axes, w = r2 . p), so fx' = |row 0
+    // without its r2 part| / |row 3|; then the viewport's pixel mapping.
+    if (g_vp[0]) {
+        const float l3 = sqrtf(matrix[12] * matrix[12] + matrix[13] * matrix[13] + matrix[14] * matrix[14]);
+        if (l3 > 1e-12f) {
+            float px = 0, kx = 0, py = 0, ky = 0;
+            for (int k = 0; k < 3; ++k) {
+                px += matrix[k] * r[0][k];
+                kx += matrix[k] * r[2][k];
+                py += matrix[4 + k] * r[1][k];
+                ky += matrix[4 + k] * r[2][k];
+            }
+            g_frame.fx = px / l3 * *g_vp[0];
+            g_frame.cx = kx / l3 * *g_vp[0] + *g_vp[1];
+            g_frame.fy = py / l3 * *g_vp[2];
+            g_frame.cy = ky / l3 * *g_vp[2] + *g_vp[3];
+        }
+    }
     // The direction to the sun in view space (the light shines along its z).
     float to[3];
     for (int k = 0; k < 3; ++k) {
@@ -1134,6 +1160,34 @@ void FindFlagArrays(const BYTE* code, size_t size, const Range* ranges, int rang
     }
 }
 
+// The viewport mapping in a transform: "fmul [sx]; fadd [ox]; fstp [ecx]"
+// (x) and "fmul [sy]; fadd [oy]; fstp [ecx+4]" (y).
+void FindViewport(const BYTE* code, size_t size, const Range* ranges, int range_count) {
+    if (g_vp[0]) {
+        return;
+    }
+    const float* found[4] = {};
+    for (size_t i = 0; i + 15 < size; ++i) {
+        if (code[i] != 0xD8 || code[i + 1] != 0x0D || code[i + 6] != 0xD8 || code[i + 7] != 0x05) {
+            continue;
+        }
+        const auto* scale = *reinterpret_cast<const float* const*>(code + i + 2);
+        const auto* offset = *reinterpret_cast<const float* const*>(code + i + 8);
+        if (!InImage(scale, ranges, range_count) || !InImage(offset, ranges, range_count)) {
+            continue;
+        }
+        if (code[i + 12] == 0xD9 && code[i + 13] == 0x19 && !found[0]) {
+            found[0] = scale, found[1] = offset;
+        } else if (code[i + 12] == 0xD9 && code[i + 13] == 0x59 && code[i + 14] == 0x04 && !found[2]) {
+            found[2] = scale, found[3] = offset;
+        }
+    }
+    if (found[0] && found[2]) {
+        memcpy(g_vp, found, sizeof(found));
+        Log("light: viewport mapping at %p %p %p %p\n", found[0], found[1], found[2], found[3]);
+    }
+}
+
 // The Lighting method of every lit class starts "push ebp; mov ebp, esp;
 // sub esp, 64h" and reads the colours with "lea edi, [esi+colors]" in its
 // first instructions; its per-vertex loop sets up the vertex data with
@@ -1225,6 +1279,7 @@ void InstallLighting() {
             c.clip = clip;
             c.noclip = noclip;
             __try {
+                FindViewport(static_cast<const BYTE*>(noclip), 0x600, ranges, range_count);
                 FindFlagArrays(static_cast<const BYTE*>(clip), 0x2400, ranges, range_count);
                 FindFlagArrays(static_cast<const BYTE*>(noclip), 0x400, ranges, range_count);
             } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1251,6 +1306,8 @@ bool Shown() { return g_any && g_shown; }
 bool LightLog() { return g_light_log; }
 
 bool Lighting() { return g_lighting && g_shown; }
+
+float Relief() { return g_relief; }
 
 // Draw time. GameOS copies the vertices into its own batches and reuses
 // them, so a specular colour can hold a normal it was never given (a

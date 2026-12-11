@@ -52,3 +52,4 @@
 
 # Python bytecode
 __pycache__/
+/hd-normals*/

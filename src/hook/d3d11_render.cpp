@@ -113,8 +113,9 @@ struct Bound {
     D3D11_RECT scissor;
     D3D11_PRIMITIVE_TOPOLOGY topology;
     bool main_pipeline;
-    float frame[4];
-    unsigned char stages[192];  // the Stages constants last sent (size checked where they are built)
+    float frame[8];
+    ID3D11ShaderResourceView* normal;  // t2 (per-pixel lighting relief)
+    unsigned char stages[208];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -126,7 +127,7 @@ void Invalidate() {
 // ---------------------------------------------------------------------------
 
 const char kShaders[] = R"HLSL(
-cbuffer Frame : register(b0) { float4 rt_size; };
+cbuffer Frame : register(b0) { float4 rt_size; float4 focal; };
 cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color; float4 quad_depth;
                               float4 quad_extra; };
 
@@ -149,6 +150,7 @@ struct VSOut {
     INTERP float4 spec : COLOR1;
     float2 uv : TEXCOORD0;
     float fog : TEXCOORD1;
+    float3 vpos : TEXCOORD2;  // view-space position (per-pixel lighting relief)
 };
 
 VSOut vs_main(VSIn i) {
@@ -162,6 +164,8 @@ VSOut vs_main(VSIn i) {
     o.spec = i.spec.bgra;
     o.uv = i.uv;
     o.fog = o.spec.a;
+    o.vpos = focal.x != 0.0 ? float3((i.pos.x - focal.z) * w / focal.x, (i.pos.y - focal.w) * w / focal.y, w)
+                            : float3(0.0, 0.0, w);
     return o;
 }
 
@@ -181,6 +185,7 @@ cbuffer Stages : register(b0) {
     float4 lsun;
     float4 lcol;
     float4 lamb;
+    float4 lrelief;  // x: normal-map strength, y: a map is bound (t2)
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -246,6 +251,21 @@ float4 ps_main(VSOut i) : SV_Target {
         float len = length(e);
         if (len > 0.4 && len < 1.08) {
             float3 n = e / len;
+            if (lrelief.y > 0.5) {
+                // The skin's normal map (x along +u, y along +v) in a tangent
+                // frame from the screen-space derivatives of the view
+                // position and the texture coordinates (cotangent frame).
+                float2 m = (tex2.Sample(smp0, i.uv).rg * 2.0 - 1.0) * lrelief.x;
+                float mz = sqrt(saturate(1.0 - dot(m, m)));
+                float3 dp1 = ddx(i.vpos), dp2 = ddy(i.vpos);
+                float2 du1 = ddx(i.uv), du2 = ddy(i.uv);
+                float3 dp2p = cross(dp2, n), dp1p = cross(n, dp1);
+                float3 tt = dp2p * du1.x + dp1p * du2.x;
+                float3 bb = dp2p * du1.y + dp1p * du2.y;
+                float im = rsqrt(max(max(dot(tt, tt), dot(bb, bb)), 1e-30));
+                float3 r = tt * (im * m.x) + bb * (im * m.y) + n * mz;
+                n = dot(r, r) > 1e-12 ? normalize(r) : n;
+            }
             float vis = saturate((len - 0.5) * 2.0);
             float d = saturate(dot(n, lsun.xyz));
             // The vertex colour holds the light the shading does not model
@@ -1551,7 +1571,16 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         g_bound.depth = nullptr;
         g_bound.raster = nullptr;
     }
-    const float frame[4] = {static_cast<float>(rt->width), static_cast<float>(rt->height), 0, 0};
+    float frame[8] = {static_cast<float>(rt->width), static_cast<float>(rt->height), 0, 0, 0, 0, 0, 0};
+    {
+        mw4fx::FrameLight fl;
+        if (g_draw_lit && mw4fx::GetFrameLight(&fl) && fl.fx != 0.0f && fl.fy != 0.0f) {
+            frame[4] = fl.fx;
+            frame[5] = fl.fy;
+            frame[6] = fl.cx;
+            frame[7] = fl.cy;
+        }
+    }
     if (memcmp(frame, g_bound.frame, sizeof(frame)) != 0) {
         g_ctx->UpdateSubresource(g_cb_frame, 0, nullptr, frame, 0, 0);
         memcpy(g_bound.frame, frame, sizeof(frame));
@@ -1597,8 +1626,9 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         float lsun[4];
         float lcol[4];
         float lamb[4];
+        float lrelief[4];
     } c{};
-    static_assert(sizeof(c) == 192, "stage constants");
+    static_assert(sizeof(c) == 208, "stage constants");
     static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
     const DWORD* t1 = s->tss[1];
@@ -1671,6 +1701,17 @@ bool ApplyState(DrawState* s, bool* into_twin) {
             memcpy(c.lcol, light.sun, sizeof(float) * 3);
             c.lcol[3] = light.shadow;
             memcpy(c.lamb, light.ambient, sizeof(float) * 3);
+            const GpuTexture* t0n = s->texture[0];
+            const float relief = mw4fx::Relief();
+            if (t0n && t0n->hd_normal && relief != 0.0f) {
+                c.lrelief[0] = relief;
+                c.lrelief[1] = 1.0f;
+                if (g_bound.normal != t0n->hd_normal) {
+                    ID3D11ShaderResourceView* nv = t0n->hd_normal;
+                    g_ctx->PSSetShaderResources(2, 1, &nv);
+                    g_bound.normal = nv;
+                }
+            }
         }
     }
     ID3D11BlendState* blend = c.misc2[0] ? g_blend_a2c : BlendFor(*s);
@@ -1788,8 +1829,8 @@ bool RenderInit() {
     if (!CreateShaders()) {
         return false;
     }
-    g_cb_frame = MakeConstantBuffer(16);
-    g_cb_stages = MakeConstantBuffer(192);
+    g_cb_frame = MakeConstantBuffer(32);
+    g_cb_stages = MakeConstantBuffer(208);
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
     if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||

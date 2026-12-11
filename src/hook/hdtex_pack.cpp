@@ -162,6 +162,8 @@ bool g_dump = false;
 bool g_light_fit = false;  // [debug] light_fit (issue #71 experiment)
 bool g_automation = false;
 std::wstring g_dir;
+std::wstring g_normal_dir;  // [graphics] normal_maps_dir (issue #173)
+std::unordered_map<std::string, ID3D11ShaderResourceView*> g_normals;
 std::unordered_map<uint64_t, std::vector<IndexEntry>> g_index;
 std::unordered_map<uint64_t, Loaded> g_loaded;
 std::unordered_map<uint64_t, bool> g_dumped;
@@ -556,6 +558,15 @@ void Init() {
             Log("hdtex: anti-aliasing %ux in missions (with the enhanced look)\n", g_antialias);
         }
     }
+    {
+        wchar_t nd[MAX_PATH] = {};
+        GetPrivateProfileStringW(L"graphics", L"normal_maps_dir", L"mw4patch-hd-normals", nd, MAX_PATH,
+                                 ini.c_str());
+        g_normal_dir = wcschr(nd, L':') ? std::wstring(nd) : dir + nd;
+        if (!g_normal_dir.empty() && g_normal_dir.back() != L'\\') {
+            g_normal_dir += L'\\';
+        }
+    }
     if (GetPrivateProfileIntW(L"graphics", L"hd_textures", 0, ini.c_str()) != 0) {
         LoadIndex();
         if (g_pack) {
@@ -582,6 +593,7 @@ UINT BlockBytes(DXGI_FORMAT f) {
             return 8;
         case DXGI_FORMAT_BC2_UNORM:
         case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC5_UNORM:
         case DXGI_FORMAT_BC3_UNORM_SRGB:
         case DXGI_FORMAT_BC7_UNORM:
         case DXGI_FORMAT_BC7_UNORM_SRGB:
@@ -600,16 +612,19 @@ ID3D11ShaderResourceView* LoadDds(const std::wstring& path, uint64_t* bytes) {
     const UINT height = u32(12), width = u32(16);
     UINT levels = u32(28);
     levels = levels ? levels : 1;
-    if (memcmp(&data[84], "DX10", 4) != 0 || width == 0 || height == 0 || levels > 16) {
+    // DX10 header, or texconv's own BC5 ("BC5U" / "ATI2": the normal maps).
+    const bool bc5 = memcmp(&data[84], "BC5U", 4) == 0 || memcmp(&data[84], "ATI2", 4) == 0;
+    if ((!bc5 && memcmp(&data[84], "DX10", 4) != 0) || width == 0 || height == 0 || levels > 16) {
         return nullptr;
     }
-    const DXGI_FORMAT format = static_cast<DXGI_FORMAT>(u32(128));
+    const DXGI_FORMAT format = bc5 ? DXGI_FORMAT_BC5_UNORM : static_cast<DXGI_FORMAT>(u32(128));
+    const size_t header = bc5 ? 128 : 148;
     const UINT block = BlockBytes(format);
     if (!block && format != DXGI_FORMAT_B8G8R8A8_UNORM) {
         return nullptr;
     }
     std::vector<D3D11_SUBRESOURCE_DATA> init(levels);
-    size_t off = 148;
+    size_t off = header;
     UINT w = width, h = height;
     for (UINT i = 0; i < levels; ++i) {
         UINT pitch, rows;
@@ -652,7 +667,7 @@ ID3D11ShaderResourceView* LoadDds(const std::wstring& path, uint64_t* bytes) {
     if (FAILED(hr)) {
         return nullptr;
     }
-    *bytes = off - 148;
+    *bytes = off - header;
     return srv;
 }
 
@@ -701,6 +716,7 @@ void Unuse(GpuTexture* t) {
         g_loaded.erase(it);
     }
     t->hd = nullptr;
+    t->hd_normal = nullptr;
     t->hd_key = 0;
     t->hd_alpha = false;
     t->hd_terrain = false;
@@ -818,6 +834,42 @@ bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* w
     t->hd_alpha = it->second.alpha;
     t->hd_cutout = it->second.cutout;
     return true;
+}
+
+// Normal maps of the 'Mech skins' bases (issue #173): <normal_maps_dir>\
+// <family>.dds (tools/hdtextures/skin_normals.py), family = the base's file
+// name without its level digit (textures\@amad3.tga -> @amad). Loaded on
+// first use and kept for the session.
+
+ID3D11ShaderResourceView* NormalFor(const std::string& base_name) {
+    if (g_normal_dir.empty()) {
+        return nullptr;
+    }
+    std::string family = base_name;
+    const size_t slash = family.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        family = family.substr(slash + 1);
+    }
+    const size_t dot = family.rfind('.');
+    if (dot != std::string::npos) {
+        family.resize(dot);
+    }
+    if (!family.empty() && family.back() >= '0' && family.back() <= '9') {
+        family.pop_back();
+    }
+    for (char& ch : family) {
+        ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+    }
+    auto it = g_normals.find(family);
+    if (it != g_normals.end()) {
+        return it->second;
+    }
+    uint64_t bytes = 0;
+    ID3D11ShaderResourceView* srv =
+        LoadDds(g_normal_dir + std::wstring(family.begin(), family.end()) + L".dds", &bytes);
+    g_normals[family] = srv;
+    Log("hdtex: normal map %s %s\n", family.c_str(), srv ? "loaded" : "not found");
+    return srv;
 }
 
 struct PaintedSkin {
@@ -1521,6 +1573,9 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
         const std::wstring both = skin.base->dds + L"+" + skin.camo->dds + up;
         const uint64_t file_key = NameKey(both);
         if (t->hd && t->hd_key == file_key) {
+            if (!t->hd_normal) {
+                t->hd_normal = NormalFor(skin.base->name);
+            }
             return;
         }
         Unuse(t);
@@ -1528,6 +1583,7 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
                     both.c_str())) {
             return;
         }
+        t->hd_normal = NormalFor(skin.base->name);
         ++g_hits;
         if (!g_dumped.count(file_key)) {
             g_dumped[file_key] = true;

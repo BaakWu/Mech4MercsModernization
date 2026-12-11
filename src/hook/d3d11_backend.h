@@ -82,6 +82,9 @@ struct GpuTexture {
     // A cut-out sprite whose copy keeps a smooth alpha on every level: drawn
     // with linear mips and the alpha test at one half (index flag 'c').
     bool hd_cutout = false;
+    // Normal map of a painted 'Mech skin's base (issue #173, per-pixel
+    // lighting relief); shared, owned by the pack cache.
+    ID3D11ShaderResourceView* hd_normal = nullptr;
     // The game's tone for this texture when it uploaded it changed (found by
     // signature): the copy is drawn as gain * colour ^ gamma to match.
     float hd_gain = 1.0f;
@@ -244,12 +247,18 @@ struct FrameLight {
     float sun[3];
     float shadow;
     float ambient[3];
+    // The game's projection in pixels: view x = (px - cx) * w / fx, y =
+    // (py - cy) * w / fy (w the view depth), the space the normals are in.
+    float fx, fy, cx, cy;
 };
 bool GetFrameLight(FrameLight* out);
 // Draw time: keeps a vertex's normal (in its specular colour) only where
 // its colour is what the game's lighting gives for that normal; the others
 // get white (no normal). Returns the normals kept.
 DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+// [graphics] lighting_relief: strength of the skins' normal maps (0 off;
+// negative turns them over).
+float Relief();
 // Mission draws: the specular colours of |count| vertices |stride| apart.
 void NoteVertices(const DWORD* specular, UINT stride, DWORD count);
 // Once per presented frame: the switch hotkey and its badge.
