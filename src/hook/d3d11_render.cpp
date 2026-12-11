@@ -115,7 +115,8 @@ struct Bound {
     bool main_pipeline;
     float frame[8];
     ID3D11ShaderResourceView* normal;  // t2 (per-pixel lighting relief)
-    unsigned char stages[464];  // the Stages constants last sent (size checked where they are built)
+    ID3D11ShaderResourceView* shadow_map;  // t3 (the terrain shadow map)
+    unsigned char stages[528];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -136,6 +137,8 @@ Texture2D tex1 : register(t1);
 Texture2D tex2 : register(t2);
 SamplerState smp0 : register(s0);
 SamplerState smp1 : register(s1);
+Texture2D tex3 : register(t3);      // the game's terrain shadow map (issue #173)
+SamplerState smp2 : register(s2);   // linear, clamped
 
 struct VSIn {
     float4 pos : POSITION;
@@ -197,6 +200,10 @@ cbuffer Stages : register(b0) {
     float4 lamb;
     float4 lrelief;  // x: normal-map strength, y: a map is bound (t2), z: point lights
     float4 lpt[16];  // point lights: [2i] view position, outer; [2i+1] colour, inner
+    float4 lsm0;     // terrain shadow map: u = (x0 - world x) * kx, v = (z0 - world z) * kz
+    float4 lsm1;     // view to world x
+    float4 lsm2;     // view to world z
+    float4 lsm3;     // x on, y one cell (world units), z / w one texel in u / v
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -291,6 +298,22 @@ float4 ps_main(VSOut i) : SV_Target {
                 n = dot(r, r) > 1e-12 ? normalize(r) : n;
             }
             float vis = saturate(i.rest.a);
+            float2 wpos = 0.0;  // the pixel's world x, z (debug view 5)
+            if (lsm3.x > 0.5) {
+                // The game's terrain shadow at this pixel: its world point,
+                // pushed 1.5 cells out along the surface (a wall samples
+                // the ground just outside it, not its own footprint's edge),
+                // looked up in the map with four soft taps.
+                float3 np = n * (1.5 * lsm3.y);
+                float3 vp = i.vpos;
+                float wx = dot(lsm1.xyz, vp) + lsm1.w + dot(lsm1.xyz, np);
+                float wz = dot(lsm2.xyz, vp) + lsm2.w + dot(lsm2.xyz, np);
+                wpos = float2(dot(lsm1.xyz, vp) + lsm1.w, dot(lsm2.xyz, vp) + lsm2.w);
+                float2 uv = float2((lsm0.x - wx) * lsm0.z, (lsm0.y - wz) * lsm0.w);
+                float2 o = lsm3.zw * 0.75;
+                vis = 0.25 * (tex3.Sample(smp2, uv + float2(o.x, o.y)).r + tex3.Sample(smp2, uv + float2(-o.x, o.y)).r +
+                              tex3.Sample(smp2, uv + float2(o.x, -o.y)).r + tex3.Sample(smp2, uv - o).r);
+            }
             diff.a = 1.0;
             float d = saturate(dot(n, lsun.xyz));
             // The frame's point lights at this pixel (the game's falloff).
@@ -311,7 +334,30 @@ float4 ps_main(VSOut i) : SV_Target {
             diff.rgb = saturate(lamb.rgb + lcol.rgb * (d * lerp(lcol.w, 1.0, vis)) + pointl +
                                 (i.rest.rgb * 2.0 - 1.0));
             // [debug] light_views (Ctrl+F9): 1 the normal, 2 the sun term,
-            // 3 the other light (grey = none), 4 the terrain shadow.
+            // 3 the other light (grey = none), 4 the terrain shadow, 5 the
+            // world grid: a line on every shadow cell (red along x, green
+            // along z, brighter every 8th) over the shadow; lines that slide
+            // on a surface as the view moves mean a wrong world position.
+            // 6: the terrain shadow at the pixel itself, without the push
+            // out along the normal (to tell which of the two moves).
+            if (lrelief.w > 5.5 && lsm3.x > 0.5) {
+                float2 uv0 = float2((lsm0.x - wpos.x) * lsm0.z, (lsm0.y - wpos.y) * lsm0.w);
+                float2 o0 = lsm3.zw * 0.75;
+                float v0 = 0.25 * (tex3.Sample(smp2, uv0 + float2(o0.x, o0.y)).r + tex3.Sample(smp2, uv0 + float2(-o0.x, o0.y)).r +
+                                   tex3.Sample(smp2, uv0 + float2(o0.x, -o0.y)).r + tex3.Sample(smp2, uv0 - o0).r);
+                return float4(v0.xxx, 1.0);
+            }
+            if (lrelief.w > 4.5 && lsm3.x > 0.5) {
+                float2 c = wpos / lsm3.y;
+                float2 f = abs(frac(c) - 0.5);
+                float2 px = max(fwidth(c), 1e-4);
+                float2 ln = saturate(1.0 - (0.5 - f) / (1.5 * px));
+                float2 major = abs(frac(c / 8.0) - 0.5) > 0.5 - 1.5 * px / 8.0 ? 1.0 : 0.6;
+                float3 g = vis.xxx * 0.5 + 0.15;
+                g = lerp(g, float3(major.x, 0.0, 0.0), ln.x);
+                g = lerp(g, float3(0.0, major.y, 0.0), ln.y * (1.0 - ln.x));
+                return float4(g, 1.0);
+            }
             if (lrelief.w > 0.5) {
                 int view = (int)lrelief.w;
                 float3 dbg = view == 1 ? n * 0.5 + 0.5
@@ -362,6 +408,7 @@ float4 ps_main(VSOut i) : SV_Target {
     return cur;
 }
 
+)HLSL" R"HLSL(
 struct QuadOut {
     float4 pos : SV_Position;
     float2 uv : TEXCOORD0;
@@ -1679,8 +1726,9 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         float lamb[4];
         float lrelief[4];
         float lpt[16][4];
+        float lsm[4][4];
     } c{};
-    static_assert(sizeof(c) == 464, "stage constants");
+    static_assert(sizeof(c) == 528, "stage constants");
     static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
     const DWORD* t1 = s->tss[1];
@@ -1756,6 +1804,25 @@ bool ApplyState(DrawState* s, bool* into_twin) {
             mw4fx::PointLight pts[mw4fx::kMaxPointLights];
             const int np = mw4fx::GetPointLights(pts);
             c.lrelief[2] = static_cast<float>(np);
+            if (light.shm_on) {
+                ID3D11ShaderResourceView* sv = mw4fx::ShadowMapView();
+                UINT sw = 0, sh = 0;
+                mw4fx::ShadowMapSize(&sw, &sh);
+                if (sv && sw && sh) {
+                    memcpy(c.lsm[0], light.shm, sizeof(float) * 4);
+                    memcpy(c.lsm[1], light.v2w[0], sizeof(float) * 4);
+                    memcpy(c.lsm[2], light.v2w[1], sizeof(float) * 4);
+                    c.lsm[3][0] = 1.0f;
+                    c.lsm[3][1] = light.cell;
+                    c.lsm[3][2] = 1.0f / sw;
+                    c.lsm[3][3] = 1.0f / sh;
+                    if (g_bound.shadow_map != sv) {
+                        g_ctx->PSSetShaderResources(3, 1, &sv);
+                        g_ctx->PSSetSamplers(2, 1, &g_smp_linear);
+                        g_bound.shadow_map = sv;
+                    }
+                }
+            }
             c.lrelief[3] = static_cast<float>(mw4fx::DebugView());
             for (int q = 0; q < np; ++q) {
                 memcpy(c.lpt[2 * q], pts[q].pos, sizeof(float) * 3);
@@ -1895,7 +1962,7 @@ bool RenderInit() {
         return false;
     }
     g_cb_frame = MakeConstantBuffer(32);
-    g_cb_stages = MakeConstantBuffer(464);
+    g_cb_stages = MakeConstantBuffer(528);
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
     if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||

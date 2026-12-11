@@ -257,6 +257,14 @@ struct FrameLight {
     // The game's projection in pixels: view x = (px - cx) * w / fx, y =
     // (py - cy) * w / fy (w the view depth), the space the normals are in.
     float fx, fy, cx, cy;
+    // The game's terrain shadow map per pixel (the sun's MLRLookUpLight):
+    // u = (shm[0] - world x) * shm[2], v = (shm[1] - world z) * shm[3];
+    // world x / z from view space by v2w (rows 0 and 2 of view-to-world);
+    // cell = one shadow cell in world units. shm_on: a map is uploaded.
+    float shm[4];
+    float v2w[2][4];
+    float cell;
+    bool shm_on;
 };
 bool GetFrameLight(FrameLight* out);
 // Draw time: keeps a vertex's normal (in its specular colour) only where
@@ -283,6 +291,9 @@ int GetPointLights(PointLight* out);
 // [graphics] lighting_relief: strength of the skins' normal maps (0 off;
 // negative turns them over).
 float Relief();
+// The terrain shadow map texture (R8, 1 = in the sun), or null.
+ID3D11ShaderResourceView* ShadowMapView();
+void ShadowMapSize(UINT* width, UINT* height);
 // [debug] light_views: the view Ctrl+F9 picked (0 the lighting itself).
 int DebugView();
 // Mission draws: the specular colours of |count| vertices |stride| apart.

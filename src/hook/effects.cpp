@@ -50,6 +50,7 @@ bool g_light_log = false;
 bool g_light_tint = false; // [debug] light_tint
 bool g_light_views = false; // [debug] light_views: Ctrl+F9 cycles diagnostic views
 int g_debug_view = 0;
+long g_resid_meshes = 0, g_resid_failed = 0;  // the other light's runs (ComputeResiduals)
 bool g_f9_down = false;
 float g_strength = 0.6f;    // [graphics] lighting_strength
 float g_relief = 1.0f;      // [graphics] lighting_relief
@@ -314,8 +315,10 @@ void FlushStats() {
             g_classes[4].trust == kTrialCalls ? " DeT_PMesh" : "",
             g_classes[5].calls ? " (DeT_TMesh lit, not handled)" : "");
         Log("light:   at draw time: %ld marked vertices, %ld with a bad normal, %ld also lit by "
-            "other lights\n", g_checked, g_rejected, g_other_light);
+            "other lights (worked out at the vertices of %ld meshes, %ld failed)\n", g_checked, g_rejected,
+            g_other_light, g_resid_meshes, g_resid_failed);
         g_lit_meshes = g_lit_vertices = g_lit_mismatch = g_checked = g_rejected = g_other_light = 0;
+        g_resid_meshes = g_resid_failed = 0;
         if (g_frame_valid) {
             FrameLight f;
             GetFrameLight(&f);
@@ -485,6 +488,7 @@ struct Pending {
     float shadow = 1;   // intensity in the terrain shadow / in the sun
     float ambient[3] = {};
     std::vector<float> vis;  // per vertex: 1 in the sun, 0 in the terrain shadow
+    std::vector<float> raw_vis;  // the same before easing over time (the world check)
     struct Point {
         const BYTE* light;
         float pos[3];  // in the world
@@ -492,6 +496,7 @@ struct Pending {
         float inner, outer, k;
     };
     std::vector<Point> points;
+    bool other = false;  // lit by a light besides the sun and the ambient (its residual is kept)
 };
 Pending g_pending;
 
@@ -508,6 +513,7 @@ struct DwordArray {  // as the game's DynamicArray<DWORD>
 DwordArray g_encoded_array;
 std::vector<DWORD> g_encoded;
 std::vector<DWORD> g_carried;
+std::vector<DWORD> g_resid_carried;  // the other light's run (ResidKey below)
 std::vector<std::pair<BYTE*, WORD>> g_written;  // vertices given a normal this frame
 
 
@@ -573,6 +579,115 @@ void Smooth(BYTE* mesh, float x, float y, float z, std::vector<float>* vis) {
     best->frame = g_frame_id;
 }
 
+// --- The terrain shadow map, per pixel (issue #173) ------------------------
+//
+// MLRLookUpLight (the sun) keeps a 1-bit shadow map: nx x nz tiles (+0x9C,
+// +0xA0) of 256 x 256 cells, 32 bytes a row (+0xAC: the tiles' pointers,
+// index nx * tile_z + tile_x), tile size +0x8C / +0x90, 1 / size +0x94 /
+// +0x98, origin +0x80 / +0x88. LightVertex looks a world point up at vx =
+// nx * size_x - x - origin_x (and z likewise): tile = floor(vx / size),
+// cell = floor(the rest / size * 256), bit 0x80 >> (cell_x & 7); set = in
+// the sun. The whole map goes to the GPU once (one byte a cell), so the
+// shadow is looked up per pixel instead of per vertex.
+
+struct ShadowMap {
+    const BYTE* light = nullptr;
+    const void* tiles = nullptr;
+    int nx = 0, nz = 0;
+    float size_x = 0, size_z = 0, scale_x = 0, scale_z = 0, org_x = 0, org_z = 0;
+    UINT width = 0, height = 0;
+    ID3D11ShaderResourceView* srv = nullptr;
+    bool failed = false;
+    std::vector<BYTE> cells;  // kept for the world check
+};
+ShadowMap g_shm;
+
+// Reads the tiles into |out| (width x height, one byte a cell); false if
+// any memory was not readable.
+bool CopyShadowTiles(BYTE* out, UINT width, const BYTE* const* tiles, int nx, int nz, long* lit) {
+    __try {
+        for (int tz = 0; tz < nz; ++tz) {
+            for (int tx = 0; tx < nx; ++tx) {
+                const BYTE* tile = tiles[nx * tz + tx];
+                for (int bz = 0; bz < 256; ++bz) {
+                    BYTE* row = out + static_cast<size_t>(tz * 256 + bz) * width + tx * 256;
+                    for (int bx = 0; bx < 256; ++bx) {
+                        const bool sun = !tile || (tile[bz * 32 + (bx >> 3)] & (0x80 >> (bx & 7)));
+                        row[bx] = sun ? 255 : 0;
+                        *lit += sun ? 1 : 0;
+                    }
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void NoteShadowMap(const BYTE* sun) {
+    const void* tiles = *reinterpret_cast<void* const*>(sun + 0xAC);
+    const int nx = *reinterpret_cast<const int*>(sun + 0x9C);
+    const int nz = *reinterpret_cast<const int*>(sun + 0xA0);
+    if (g_shm.light == sun && g_shm.tiles == tiles && g_shm.nx == nx && g_shm.nz == nz) {
+        return;
+    }
+    if (g_shm.srv) {
+        g_shm.srv->Release();  // a bound view keeps its own reference
+    }
+    g_shm = ShadowMap{};
+    g_shm.light = sun;
+    g_shm.tiles = tiles;
+    g_shm.nx = nx;
+    g_shm.nz = nz;
+    g_shm.size_x = *reinterpret_cast<const float*>(sun + 0x8C);
+    g_shm.size_z = *reinterpret_cast<const float*>(sun + 0x90);
+    g_shm.scale_x = *reinterpret_cast<const float*>(sun + 0x94);
+    g_shm.scale_z = *reinterpret_cast<const float*>(sun + 0x98);
+    g_shm.org_x = *reinterpret_cast<const float*>(sun + 0x80);
+    g_shm.org_z = *reinterpret_cast<const float*>(sun + 0x88);
+    if (!tiles || nx <= 0 || nz <= 0 || nx * 256 > 16384 || nz * 256 > 16384 || !(g_shm.size_x > 0.0f) ||
+        !(g_shm.size_z > 0.0f)) {
+        g_shm.failed = true;
+        Log("light: terrain shadow map %d x %d tiles not usable; the per-vertex shadow stays\n", nx, nz);
+        return;
+    }
+    g_shm.width = static_cast<UINT>(nx) * 256;
+    g_shm.height = static_cast<UINT>(nz) * 256;
+    std::vector<BYTE> cells(static_cast<size_t>(g_shm.width) * g_shm.height);
+    long lit = 0;
+    if (!CopyShadowTiles(cells.data(), g_shm.width, static_cast<const BYTE* const*>(tiles), nx, nz, &lit)) {
+        g_shm.failed = true;
+        Log("light: terrain shadow map not readable; the per-vertex shadow stays\n");
+        return;
+    }
+    ID3D11Device* device = mw4d3d11::RenderDevice();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = g_shm.width;
+    desc.Height = g_shm.height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (g_light_log) {
+        g_shm.cells = cells;  // the world check's lookup
+    }
+    D3D11_SUBRESOURCE_DATA init{cells.data(), g_shm.width, 0};
+    ID3D11Texture2D* tex = nullptr;
+    if (!device || FAILED(device->CreateTexture2D(&desc, &init, &tex))) {
+        g_shm.failed = true;
+        return;
+    }
+    device->CreateShaderResourceView(tex, nullptr, &g_shm.srv);
+    tex->Release();
+    Log("light: terrain shadow map %d x %d tiles (%u x %u cells, %.2f a cell, origin %.1f %.1f), %.0f%% in "
+        "the sun: drawn per pixel\n",
+        nx, nz, g_shm.width, g_shm.height, g_shm.size_x / 256.0f, g_shm.org_x, g_shm.org_z,
+        100.0 * lit / (static_cast<double>(g_shm.width) * g_shm.height));
+}
+
 // After the game lit |mesh|: its sun, ambient and every vertex's terrain
 // shadow, for the transform that follows.
 void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
@@ -587,6 +702,7 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
     float ambient[3] = {};
     std::vector<Pending::Point>& points = g_pending.points;
     points.clear();
+    int others = 0;  // lights besides the ambient and the sun
     for (int i = 0; i < count && i < 16; ++i) {
         BYTE* light = lights[i];
         if (!light) {
@@ -609,7 +725,10 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
         } else if ((type == 1 || type == 5) && !sun) {
             sun = light;
             sun_type = type;
-        } else if (type == 3 && points.size() < kMaxPointLights) {
+        } else {
+            ++others;
+        }
+        if (type == 3 && points.size() < kMaxPointLights) {
             // MLRPointLight: position = lightToShape's translation; falloff
             // 1 inside +0x80, (+0x84 - d) * +0x88 up to +0x84.
             Pending::Point pt{};
@@ -635,6 +754,7 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
         return;
     }
     Pending& p = g_pending;
+    p.other = others > 0;
     const float intensity = *reinterpret_cast<float*>(sun + kIntensity);
     const float* color = reinterpret_cast<float*>(sun + kColor);
     for (int k = 0; k < 3; ++k) {
@@ -650,6 +770,14 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
     const float shadow_intensity = sun_type == 5 ? *reinterpret_cast<float*>(sun + 0xA8) : intensity;
     p.shadow = intensity > 1e-6f ? max(0.0f, min(1.0f, shadow_intensity / intensity)) : 1.0f;
     p.vis.assign(vertices, 1.0f);
+    p.raw_vis.clear();
+    if (sun_type == 5) {
+        __try {
+            NoteShadowMap(sun);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_shm.failed = true;
+        }
+    }
     if (sun_type == 5 && fabsf(intensity - shadow_intensity) > 1e-6f) {
         // The game's own lookup: LightVertex with the normal facing the
         // light adds colour * (the intensity it picked for this point).
@@ -693,6 +821,7 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
         // Over time: each vertex's shadow eases toward the new value (a
         // quarter second), so walking into shade darkens smoothly. Kept per
         // mesh and placement (a mesh can be drawn for several objects).
+        p.raw_vis = p.vis;
         Smooth(mesh, m[3], m[7], m[11], &p.vis);
     }
     p.mesh = mesh;
@@ -774,6 +903,46 @@ void MulAffine(const float* x, const float* y, float* out) {  // out = x * y
 
 bool g_scale_logged = false;
 
+// The frame's camera is the main view's. Other cameras light meshes too
+// (the HUD's target display draws its 'Mech through a small viewport of
+// its own), and the game draws after it has lit the whole frame, so a
+// camera kept from the last mesh lit made the main view's per-pixel
+// position follow that other camera (owner's video 2026-12-10: the
+// terrain shadow stayed put on screen while the view turned). A mesh
+// sets the frame's camera only when its viewport is the frame's widest
+// (the last frame's widest, as a mesh can come before the main view's).
+unsigned g_cam_frame = ~0u;
+float g_cam_cur = 0.0f, g_cam_prev = 0.0f;
+float g_viewports_seen[4][4] = {};
+int g_viewport_count = 0;
+
+bool MainCamera() {
+    if (!g_vp[0]) {
+        return true;
+    }
+    const float vp[4] = {*g_vp[0], *g_vp[1], *g_vp[2], *g_vp[3]};
+    const float scale = fabsf(vp[0]);
+    if (g_cam_frame != g_frame_id) {
+        if (g_cam_cur > 0.0f) {
+            g_cam_prev = g_cam_cur;
+        }
+        g_cam_cur = 0.0f;
+        g_cam_frame = g_frame_id;
+    }
+    g_cam_cur = max(g_cam_cur, scale);
+    bool known = false;
+    for (int i = 0; i < g_viewport_count && !known; ++i) {
+        known = fabsf(g_viewports_seen[i][0] - vp[0]) < 0.5f && fabsf(g_viewports_seen[i][1] - vp[1]) < 0.5f &&
+                fabsf(g_viewports_seen[i][2] - vp[2]) < 0.5f && fabsf(g_viewports_seen[i][3] - vp[3]) < 0.5f;
+    }
+    if (!known && g_viewport_count < 4) {
+        memcpy(g_viewports_seen[g_viewport_count++], vp, sizeof(vp));
+        Log("light: a lit viewport: x %.1f * + %.1f, y %.1f * + %.1f (viewports seen: %d)\n", vp[0], vp[1], vp[2],
+            vp[3], g_viewport_count);
+    }
+    return scale >= 0.9f * max(g_cam_prev, g_cam_cur);
+}
+
 // The pending mesh's normals in view space, encoded; and the frame's light.
 // The camera is separated from the mesh: world-to-mesh is the sun's
 // light-to-mesh times its world-to-light (as the game's
@@ -841,6 +1010,10 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
     }
     // The projection: row 0 of world-to-clip is P00 * r0 + P02 * r2 (r the
     // view axes, w = r2 . p), row 3 is r2; then the viewport's pixel mapping.
+    const bool main_camera = MainCamera();
+    if (!main_camera) {
+        return true;  // the normals above are this mesh's own; the frame's camera stays
+    }
     const float l3 = sqrtf(wc[12] * wc[12] + wc[13] * wc[13] + wc[14] * wc[14]);
     if (l3 > 1e-12f) {
         float px = 0, kx = 0, py = 0, ky = 0;
@@ -855,6 +1028,30 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
             g_frame.cx = kx / l3 * *g_vp[0] + *g_vp[1];
             g_frame.fy = py / l3 * *g_vp[2];
             g_frame.cy = ky / l3 * *g_vp[2] + *g_vp[3];
+        }
+        // View to world (for the terrain shadow per pixel): the world
+        // origin's view position v0 (deprojected as the point lights are
+        // below), world = r^T (view - v0).
+        if (fabsf(px) > 1e-9f && fabsf(py) > 1e-9f) {
+            const float p00 = px / l3, p02 = kx / l3, p11 = py / l3, p12 = ky / l3;
+            const float w0 = wc[15];
+            const float v0[3] = {(wc[3] - p02 * w0) / p00, (wc[7] - p12 * w0) / p11, w0};
+            const int rows[2] = {0, 2};
+            for (int q = 0; q < 2; ++q) {
+                const int a = rows[q];
+                for (int k = 0; k < 3; ++k) {
+                    g_frame.v2w[q][k] = r[k][a];
+                }
+                g_frame.v2w[q][3] = -(r[0][a] * v0[0] + r[1][a] * v0[1] + r[2][a] * v0[2]);
+            }
+            g_frame.shm_on = g_shm.srv != nullptr;
+            if (g_frame.shm_on) {
+                g_frame.shm[0] = g_shm.nx * g_shm.size_x - g_shm.org_x;
+                g_frame.shm[1] = g_shm.nz * g_shm.size_z - g_shm.org_z;
+                g_frame.shm[2] = g_shm.scale_x / g_shm.nx;
+                g_frame.shm[3] = g_shm.scale_z / g_shm.nz;
+                g_frame.cell = g_shm.size_x / 256.0f;
+            }
         }
         // Point lights (world positions) into view space: w = row 3 . p +
         // m15 (the depth), x = (clip x - P02 w) / P00, y likewise (the space
@@ -956,6 +1153,274 @@ void RestoreFlags(const FlagCopy& in) {
     }
 }
 
+// Check of the per-pixel world position (issue #173; owner's video
+// 2026-12-10: the terrain shadow stayed put on screen as the camera turned).
+// The game's transformed vertices are matched to the mesh's own by their
+// screen position; for each match it logs the game's 1 / rhw against the
+// clip w of |matrix|, and the shader's world point (from x, y, 1 / rhw)
+// against the mesh point taken to the world. A few times a mission.
+int g_recon_logs = 0;
+DWORD g_recon_tick = 0;
+
+// The shader's terrain shadow lookup on the CPU, nearest cell, four taps
+// half a cell around the world point (as the game's per-vertex lookup); -1
+// when no map is kept.
+float LookUpShadow(float wx, float wz) {
+    if (g_shm.cells.empty() || !g_frame.shm_on) {
+        return -1.0f;
+    }
+    const float half = 0.5f * g_frame.cell;
+    const int signs[4][2] = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+    float sum = 0.0f;
+    for (const auto& sg : signs) {
+        const float u = (g_frame.shm[0] - (wx + half * sg[0])) * g_frame.shm[2];
+        const float v = (g_frame.shm[1] - (wz + half * sg[1])) * g_frame.shm[3];
+        const int cx = static_cast<int>(floorf(u * g_shm.width));
+        const int cz = static_cast<int>(floorf(v * g_shm.height));
+        const bool inside =
+            cx >= 0 && cz >= 0 && cx < static_cast<int>(g_shm.width) && cz < static_cast<int>(g_shm.height);
+        sum += inside ? g_shm.cells[static_cast<size_t>(cz) * g_shm.width + cx] / 255.0f : 1.0f;
+    }
+    return 0.25f * sum;
+}
+
+void CheckReconstruction(BYTE* mesh, const float* m, const BYTE* vb, WORD nb) {
+    if (!g_frame.shm_on || !g_vp[0] || g_recon_logs >= 10) {
+        return;
+    }
+    const DWORD now = GetTickCount();
+    if (g_recon_logs > 0 && now - g_recon_tick < 1500) {
+        return;
+    }
+    const long count = *reinterpret_cast<long*>(mesh + kCoords + 4);
+    const float* p = *reinterpret_cast<float**>(mesh + kCoords);
+    float s2l[12], s2w[12];
+    if (!p || count < 3 || count > 4096 || nb < 3 || !InvertAffine(g_pending.l2s, s2l)) {
+        return;
+    }
+    MulAffine(g_pending.l2w, s2l, s2w);
+    const int outs = nb < 256 ? nb : 256;
+    int matched = 0;
+    double ratio = 0, err_x = 0, err_z = 0, dist = 0;
+    char example[400] = {};
+    int compared = 0, agree = 0, mixed = 0;
+    char disagree[300] = {};
+    for (int k = 0; k < outs; ++k) {
+        const float* v = reinterpret_cast<const float*>(vb + k * 32);
+        if (!(v[3] > 0.0f)) {
+            continue;
+        }
+        int best = -1;
+        float best_d = 0.75f;
+        float best_w = 0;
+        for (long j = 0; j < count; ++j) {
+            const float* q = p + j * 3;
+            const float cw = m[12] * q[0] + m[13] * q[1] + m[14] * q[2] + m[15];
+            if (!(fabsf(cw) > 1e-6f)) {
+                continue;
+            }
+            const float cx = m[0] * q[0] + m[1] * q[1] + m[2] * q[2] + m[3];
+            const float cy = m[4] * q[0] + m[5] * q[1] + m[6] * q[2] + m[7];
+            const float sx = cx / cw * *g_vp[0] + *g_vp[1];
+            const float sy = cy / cw * *g_vp[2] + *g_vp[3];
+            const float d = fabsf(sx - v[0]) + fabsf(sy - v[1]);
+            if (d < best_d) {
+                best_d = d, best = static_cast<int>(j), best_w = cw;
+            }
+        }
+        if (best < 0) {
+            continue;
+        }
+        const float* q = p + best * 3;
+        float world[3];
+        for (int r = 0; r < 3; ++r) {
+            world[r] = s2w[r * 4] * q[0] + s2w[r * 4 + 1] * q[1] + s2w[r * 4 + 2] * q[2] + s2w[r * 4 + 3];
+        }
+        const float w = 1.0f / v[3];
+        const float vp[3] = {(v[0] - g_frame.cx) * w / g_frame.fx, (v[1] - g_frame.cy) * w / g_frame.fy, w};
+        const float* a = g_frame.v2w[0];
+        const float* b = g_frame.v2w[1];
+        const float wx = a[0] * vp[0] + a[1] * vp[1] + a[2] * vp[2] + a[3];
+        const float wz = b[0] * vp[0] + b[1] * vp[1] + b[2] * vp[2] + b[3];
+        // The game's own shadow at this vertex against the lookup.
+        if (static_cast<long>(g_pending.raw_vis.size()) == count) {
+            const float game = g_pending.raw_vis[best];
+            const float ours = LookUpShadow(world[0], world[2]);
+            if (ours >= 0.0f) {
+                ++compared;
+                mixed += game > 0.01f && game < 0.99f ? 1 : 0;
+                if (fabsf(game - ours) < 0.01f) {
+                    ++agree;
+                } else if (!disagree[0]) {
+                    // The same point mirrored about the map's centre, in x,
+                    // in z and in both: which (if any) the game reads.
+                    const float mx = 2.0f * (g_frame.shm[0] - 0.5f / g_frame.shm[2]) - world[0];
+                    const float mz = 2.0f * (g_frame.shm[1] - 0.5f / g_frame.shm[3]) - world[2];
+                    _snprintf_s(disagree, sizeof(disagree), _TRUNCATE,
+                                "world x z %.2f %.2f: the game %.2f, the map %.2f (mirrored x %.2f, z %.2f, both "
+                                "%.2f; x and z swapped %.2f)",
+                                world[0], world[2], game, ours, LookUpShadow(mx, world[2]),
+                                LookUpShadow(world[0], mz), LookUpShadow(mx, mz), LookUpShadow(world[2], world[0]));
+                }
+            }
+        }
+        ++matched;
+        ratio += w / best_w;
+        err_x += fabsf(wx - world[0]);
+        err_z += fabsf(wz - world[2]);
+        dist += w;
+        if (!example[0]) {
+            _snprintf_s(example, sizeof(example), _TRUNCATE,
+                        "screen %.1f %.1f rhw %.6g (1/rhw %.3f, clip w %.3f); view %.2f %.2f %.2f; world x z "
+                        "%.2f %.2f, from the pixel %.2f %.2f",
+                        v[0], v[1], v[3], w, best_w, vp[0], vp[1], vp[2], world[0], world[2], wx, wz);
+        }
+    }
+    if (matched < 3) {
+        return;
+    }
+    ++g_recon_logs;
+    g_recon_tick = now;
+    Log("light: world check: %d of %d vertices matched, 1/rhw over clip w %.4f, mean depth %.1f, error x %.2f "
+        "z %.2f (world units); focal %.1f %.1f centre %.1f %.1f\n",
+        matched, outs, ratio / matched, dist / matched, err_x / matched, err_z / matched, g_frame.fx, g_frame.fy,
+        g_frame.cx, g_frame.cy);
+    Log("light:   e.g. %s\n", example);
+    if (compared) {
+        Log("light:   terrain shadow: the map agrees with the game at %d of %d vertices (%d of them part-shadowed)%s%s\n",
+            agree, compared, mixed, disagree[0] ? "; first difference: " : "", disagree);
+    } else {
+        Log("light:   terrain shadow: nothing to compare (%s)\n",
+            g_pending.raw_vis.empty() ? "the game looked up no shadow for this mesh" : "no map kept");
+    }
+}
+
+
+// --- The "other light" at the mesh's own vertices (issue #173) -----------
+//
+// The light the per-pixel shading does not model (the 'Mechs' projected
+// shadows, point lights the game lit per vertex, a second sun) is the
+// game's colour minus what its sun and ambient alone give. Worked out at
+// draw time it was exact only at a mesh's own vertices: where the game
+// clipped a triangle (the screen edges, the near plane) the new vertices
+// carry a colour blended between the corners, which the sun-and-ambient
+// model cannot reproduce, and the difference showed as light and dark
+// streaks that swung with the view (owner's video 2026-12-10, debug view
+// 3 at the Theater). Now it is worked out at the mesh's vertices, before
+// clipping, and a third transform run carries it through the game's own
+// clipping, blended as the colours are. A mesh lit by the sun and the
+// ambient alone has none. Drawn vertices find theirs by position and
+// normal (GameOS copies them into its batches).
+
+struct ResidKey {
+    DWORD x, y, w, n;
+    bool operator==(const ResidKey& o) const { return x == o.x && y == o.y && w == o.w && n == o.n; }
+};
+struct ResidHash {
+    size_t operator()(const ResidKey& k) const {
+        return (k.x * 73856093u) ^ (k.y * 19349663u) ^ (k.w * 83492791u) ^ (k.n * 2654435761u);
+    }
+};
+std::unordered_map<ResidKey, DWORD, ResidHash> g_resid_map;   // this frame's
+std::unordered_map<ResidKey, DWORD, ResidHash> g_resid_prev;  // the frame before (a late batch)
+unsigned g_resid_frame = ~0u;
+std::vector<DWORD> g_resid;
+DwordArray g_resid_array;
+
+ResidKey KeyOf(const BYTE* vertex, DWORD normal) {
+    const DWORD* d = reinterpret_cast<const DWORD*>(vertex);
+    return ResidKey{d[0], d[1], d[3], normal & 0xFFFFFFu};
+}
+
+// The residual of each of the mesh's vertices from the game's lit colours
+// (|lit|, ARGB), encoded 0.5 + d / 2 a channel as CheckNormals did.
+bool ComputeResiduals(BYTE* mesh, const LitClass& c, const DWORD* lit, long lit_count) {
+    const Pending& p = g_pending;
+    const long count = *reinterpret_cast<long*>(mesh + kCoords + 4);
+    const float* coords = *reinterpret_cast<float**>(mesh + kCoords);
+    const float* normals = *reinterpret_cast<float**>(mesh + c.normals);
+    float w2l[12], w2s[12], s2l[12], s2w[12];
+    if (!lit || lit_count < count || !coords || !normals || count <= 0 || !InvertAffine(p.l2w, w2l) ||
+        !InvertAffine(p.l2s, s2l)) {
+        return false;
+    }
+    MulAffine(p.l2s, w2l, w2s);
+    MulAffine(p.l2w, s2l, s2w);
+    const float to[3] = {-p.l2w[2], -p.l2w[6], -p.l2w[10]};
+    const float tl = sqrtf(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+    auto lum = [](const float* v) { return 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2]; };
+    g_resid.resize(count);
+    for (long i = 0; i < count; ++i) {
+        const float* n = normals + i * 3;
+        const float* q = coords + i * 3;
+        float nw[3], pw[3];
+        for (int j = 0; j < 3; ++j) {
+            nw[j] = w2s[j] * n[0] + w2s[4 + j] * n[1] + w2s[8 + j] * n[2];
+            pw[j] = s2w[j * 4] * q[0] + s2w[j * 4 + 1] * q[1] + s2w[j * 4 + 2] * q[2] + s2w[j * 4 + 3];
+        }
+        const float len = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
+        const float raw =
+            len > 1e-6f && tl > 1e-6f ? (nw[0] * to[0] + nw[1] * to[1] + nw[2] * to[2]) / (len * tl) : 0.0f;
+        float point[3] = {};
+        for (const Pending::Point& pt : p.points) {
+            const float d[3] = {pt.pos[0] - pw[0], pt.pos[1] - pw[1], pt.pos[2] - pw[2]};
+            const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (!(dist > 1e-6f) || dist >= pt.outer || !(len > 1e-6f)) {
+                continue;
+            }
+            const float fall = dist <= pt.inner ? 1.0f : (pt.outer - dist) * pt.k;
+            const float cl = (nw[0] * d[0] + nw[1] * d[1] + nw[2] * d[2]) / (len * dist);
+            if (cl > 1e-4f) {
+                for (int k = 0; k < 3; ++k) {
+                    point[k] += pt.color[k] * fall * cl;
+                }
+            }
+        }
+        float game[3];
+        for (int k = 0; k < 3; ++k) {
+            game[k] = ((lit[i] >> (16 - 8 * k)) & 255) / 255.0f;
+        }
+        auto own_of = [&](int k, float share_k, float cc) {
+            return min(1.0f, p.ambient[k] + p.sun[k] * share_k * max(0.0f, cc) + point[k]);
+        };
+        float best_share = 1.0f, best_c = raw, best_miss = 1e9f;
+        for (int b = 0; b < 2; ++b) {
+            const float share_b = b ? 1.0f : p.shadow;
+            const float sl = lum(p.sun) * share_b;
+            float cc = sl > 1e-6f ? (lum(game) - lum(p.ambient) - lum(point)) / sl : raw;
+            cc = max(raw - kCosSlack, min(raw + kCosSlack, cc));
+            float miss = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                miss += fabsf(game[k] - own_of(k, share_b, cc));
+            }
+            if (miss < best_miss) {
+                best_miss = miss, best_share = share_b, best_c = cc;
+            }
+        }
+        DWORD encoded = 0xFF000000u;
+        for (int k = 0; k < 3; ++k) {
+            const float raw_d = game[k] - own_of(k, best_share, best_c);
+            const float d = raw_d > 0.0f ? max(0.0f, raw_d - kResidualFloor) : min(0.0f, raw_d + kResidualFloor);
+            const float e = (d * 0.5f + 0.5f) * 255.0f + 0.5f;
+            encoded |= static_cast<DWORD>(e < 0 ? 0 : e > 255 ? 255 : e) << (16 - 8 * k);
+        }
+        g_resid[i] = encoded;
+    }
+    return true;
+}
+
+bool ComputeResidualsSafe(BYTE* mesh, const LitClass& c, const BYTE* lit_array) {
+    __try {
+        if (!lit_array) {
+            return false;
+        }
+        const DWORD* lit = *reinterpret_cast<const DWORD* const*>(lit_array);
+        const long lit_count = *reinterpret_cast<const long*>(lit_array + 4);
+        return ComputeResiduals(mesh, c, lit, lit_count);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 // Read-only watch: does |pool| hold the vertices the transform wrote?
 bool PoolMatches(BYTE* mesh, const DWORD* before) {
@@ -1021,6 +1486,7 @@ int Twice(BYTE* mesh, LitClass& c, const float* matrix, BYTE* pool, Call call) {
     const long vertices = *reinterpret_cast<long*>(mesh + kCoords + 4);
     BYTE pre_mesh[0x100], post_mesh[0x100];
     memcpy(pre_mesh, mesh + 4, span);
+    const BYTE* game_lit = *actual;  // the game's lit colours (DynamicArray<DWORD>)
     if (!SaveFlags(&g_pre_flags, vertices)) {
         return call();
     }
@@ -1038,6 +1504,13 @@ int Twice(BYTE* mesh, LitClass& c, const float* matrix, BYTE* pool, Call call) {
     SaveFlags(&g_post_flags, vertices);
     g_saved_vertices.assign(vb, vb + nb * 32);
     g_saved_indices.assign(ib, ib + ni);
+    if (g_light_log) {
+        __try {
+            CheckReconstruction(mesh, matrix, g_saved_vertices.data(), nb);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_recon_logs = 10;
+        }
+    }
 
     memcpy(mesh + 4, pre_mesh, span);
     memcpy(pool, pool_saved, kPoolBytes);
@@ -1055,6 +1528,34 @@ int Twice(BYTE* mesh, LitClass& c, const float* matrix, BYTE* pool, Call call) {
             g_carried[k] = *reinterpret_cast<DWORD*>(va + k * 32 + 0x10);
         }
     }
+    // The other light's run (only a mesh lit by more than the sun and the
+    // ambient): the residuals at its vertices, blended by the game's
+    // clipping as its colours are.
+    bool resid_ok = false;
+    if (same && g_pending.other) {
+        ++g_resid_meshes;
+        if (ComputeResidualsSafe(mesh, c, game_lit)) {
+            memcpy(mesh + 4, pre_mesh, span);
+            memcpy(pool, pool_saved, kPoolBytes);
+            RestoreFlags(g_pre_flags);
+            g_resid_array.data = g_resid.data();
+            g_resid_array.length = static_cast<long>(g_resid.size());
+            *actual = reinterpret_cast<BYTE*>(&g_resid_array);
+            call();
+            const WORD nr = *reinterpret_cast<WORD*>(mesh + kGosCount);
+            BYTE* vr = *reinterpret_cast<BYTE**>(mesh + kGosVertices);
+            resid_ok = nr == nb && vr == vb;
+            if (resid_ok) {
+                g_resid_carried.resize(nr);
+                for (WORD k = 0; k < nr; ++k) {
+                    g_resid_carried[k] = *reinterpret_cast<DWORD*>(vr + k * 32 + 0x10);
+                }
+            }
+        }
+        if (!resid_ok) {
+            ++g_resid_failed;
+        }
+    }
 
     memcpy(mesh + 4, post_mesh, span);
     memcpy(pool, post_pool, kPoolBytes);
@@ -1062,9 +1563,17 @@ int Twice(BYTE* mesh, LitClass& c, const float* matrix, BYTE* pool, Call call) {
     memcpy(vb, g_saved_vertices.data(), g_saved_vertices.size());
     memcpy(ib, g_saved_indices.data(), g_saved_indices.size() * sizeof(WORD));
     if (same) {
+        if (g_resid_frame != g_frame_id) {
+            g_resid_frame = g_frame_id;
+            g_resid_prev.swap(g_resid_map);
+            g_resid_map.clear();
+        }
         for (WORD k = 0; k < nb; ++k) {
             DWORD* frgb = reinterpret_cast<DWORD*>(vb + k * 32 + 0x14);
             *frgb = (*frgb & 0xFF000000u) | (g_carried[k] & 0xFFFFFFu);
+            if (resid_ok && (g_resid_carried[k] & 0xFFFFFFu) != 0x808080u) {
+                g_resid_map[KeyOf(vb + k * 32, *frgb)] = g_resid_carried[k];
+            }
             // The mark: these vertices are ours (CheckNormals). Only where
             // the game's alpha is 0xFF (an opaque colour).
             DWORD* argb = reinterpret_cast<DWORD*>(vb + k * 32 + 0x10);
@@ -1680,6 +2189,13 @@ bool Lighting() { return g_lighting && g_shown; }
 
 float Relief() { return g_relief; }
 
+ID3D11ShaderResourceView* ShadowMapView() { return g_shm.srv; }
+
+void ShadowMapSize(UINT* width, UINT* height) {
+    *width = g_shm.width;
+    *height = g_shm.height;
+}
+
 int DebugView() { return g_light_views && g_shown ? g_debug_view : 0; }
 
 
@@ -1694,18 +2210,16 @@ int GetPointLights(PointLight* out) {
 // sprite, the letterbox bars): only vertices carrying the mark (diffuse
 // alpha 0xFE, set by the transform hook where the game had 0xFF) are ours,
 // and their alpha goes back to 0xFF. For those, the light the per-pixel
-// shading does not model (the 'Mech's projected light and shadow,
-// searchlights, other local lights) is kept: the game's colour minus what
-// its sun and ambient alone give for this normal (each channel capped at 1,
-// as the game's) replaces the vertex colour, encoded 0.5 + d / 2, and the
-// shader adds it to the per-pixel sun and ambient. Everything else gets a
-// white specular colour (no normal) and keeps the game's colour.
+// shading does not model (the 'Mech's projected light and shadow, other
+// local lights), worked out at the mesh's own vertices when it was
+// transformed (ComputeResiduals), replaces the vertex colour, encoded
+// 0.5 + d / 2, and the shader adds it to the per-pixel sun and ambient.
+// Everything else gets a white specular colour (no normal) and keeps the
+// game's colour.
 DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count) {
     if (!g_frame_valid) {
         return 0;
     }
-    const FrameLight& f = g_frame;
-    const int points = g_points_frame == g_frame_id ? g_point_count : 0;
     DWORD kept = 0;
     BYTE* v = vertices;
     for (DWORD i = 0; i < count; ++i, v += stride) {
@@ -1731,82 +2245,23 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
             len = 1.0f;
             spec = (spec & 0xFF000000u) | 0x808000u;
         }
-        const float c = max(0.0f, (x * f.to_sun[0] + y * f.to_sun[1] + z * f.to_sun[2]) / len);
-        // The point lights' share as the game gave it (the shader draws them
-        // per pixel): the vertex's view position from its screen position.
-        float point[3] = {};
-        if (points && f.fx != 0.0f && f.fy != 0.0f) {
-            const float* xyzw = reinterpret_cast<const float*>(v);
-            const float w = xyzw[3] > 1e-8f ? 1.0f / xyzw[3] : 0.0f;
-            const float vp[3] = {(xyzw[0] - f.cx) * w / f.fx, (xyzw[1] - f.cy) * w / f.fy, w};
-            for (int q = 0; q < points; ++q) {
-                const PointLight& pl = g_points[q];
-                const float d[3] = {pl.pos[0] - vp[0], pl.pos[1] - vp[1], pl.pos[2] - vp[2]};
-                const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                if (!(dist > 1e-6f) || dist >= pl.outer) {
-                    continue;
-                }
-                const float fall = dist <= pl.inner ? 1.0f : (pl.outer - dist) * pl.k;
-                const float cl = (x * d[0] + y * d[1] + z * d[2]) / (len * dist);
-                if (cl > 1e-4f) {
-                    for (int k = 0; k < 3; ++k) {
-                        point[k] += pl.color[k] * fall * cl;
-                    }
+        // The other light, worked out at the mesh's own vertices and
+        // carried through the game's clipping (ComputeResiduals); none for
+        // a mesh lit by the sun and the ambient alone.
+        DWORD encoded = 0xFF808080u;
+        if (!g_resid_map.empty() || !g_resid_prev.empty()) {
+            const ResidKey key = KeyOf(v, spec);
+            auto it = g_resid_map.find(key);
+            if (it == g_resid_map.end()) {
+                it = g_resid_prev.find(key);
+                if (it == g_resid_prev.end()) {
+                    it = g_resid_map.end();
                 }
             }
-        }
-        // The game lit this vertex with one shadow look-up (in the sun or
-        // not); the normal carries the softened value, so the game's own
-        // choice is the one that explains its colour better.
-        // The normal is 8 bits an axis (about 0.012 in the cosine), and the
-        // game's sun is so strong that a face near the terminator goes from
-        // the ambient to white within that: the sun angle is taken as the
-        // one within the normal's precision that explains the game's colour
-        // best, so the rounding (which changes as the camera turns) cannot
-        // leak into the "other light" (owner, 2026-12-10: Styk's buildings
-        // changed with the view).
-        float game[3];
-        for (int k = 0; k < 3; ++k) {
-            game[k] = ((diffuse >> (16 - 8 * k)) & 255) / 255.0f;
-        }
-        auto lum = [](const float* v) { return 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2]; };
-        const float raw = (x * f.to_sun[0] + y * f.to_sun[1] + z * f.to_sun[2]) / len;
-        auto own_of = [&](int k, float share_k, float cc) {
-            return min(1.0f, f.ambient[k] + f.sun[k] * share_k * max(0.0f, cc) + point[k]);
-        };
-        float best_share = 1.0f, best_c = raw, best_miss = 1e9f;
-        for (int b = 0; b < 2; ++b) {
-            const float share_b = b ? 1.0f : f.shadow;
-            const float sl = lum(f.sun) * share_b;
-            float cc = sl > 1e-6f ? (lum(game) - lum(f.ambient) - lum(point)) / sl : raw;
-            cc = max(raw - kCosSlack, min(raw + kCosSlack, cc));
-            float miss = 0.0f;
-            for (int k = 0; k < 3; ++k) {
-                miss += fabsf(game[k] - own_of(k, share_b, cc));
+            if (it != g_resid_map.end()) {
+                encoded = it->second;
+                ++g_other_light;
             }
-            if (miss < best_miss) {
-                best_miss = miss;
-                best_share = share_b;
-                best_c = cc;
-            }
-        }
-        (void)c;
-        DWORD encoded = 0xFF000000u;
-        bool other = false;
-        for (int k = 0; k < 3; ++k) {
-            const int shift = 16 - 8 * k;
-            const float own = own_of(k, best_share, best_c);
-            // Small differences are the game's 8-bit colour and rounding, not
-            // light: dropped (soft), so a flat-shaded quad cannot split
-            // along its diagonal.
-            const float raw_d = game[k] - own;
-            const float d = raw_d > 0.0f ? max(0.0f, raw_d - kResidualFloor) : min(0.0f, raw_d + kResidualFloor);
-            other = other || fabsf(d) > 0.08f;
-            const float e = (d * 0.5f + 0.5f) * 255.0f + 0.5f;
-            encoded |= static_cast<DWORD>(e < 0 ? 0 : e > 255 ? 255 : e) << shift;
-        }
-        if (other) {
-            ++g_other_light;
         }
         (void)vis;
         diffuse = (encoded & 0x00FFFFFFu) | (static_cast<DWORD>(vis * 255.0f + 0.5f) << 24);
@@ -1917,8 +2372,8 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
                         (GetAsyncKeyState(VK_CONTROL) & 0x8000);
         if (f9 && !g_f9_down) {
             static const char* const kNames[] = {"lighting", "normals", "sun term", "other light",
-                                                 "terrain shadow"};
-            g_debug_view = (g_debug_view + 1) % 5;
+                                                 "terrain shadow", "world grid", "shadow without the push"};
+            g_debug_view = (g_debug_view + 1) % 7;
             g_badge_until = GetTickCount() + 2500;
             Log("effects: debug view %d (%s)\n", g_debug_view, kNames[g_debug_view]);
         }
