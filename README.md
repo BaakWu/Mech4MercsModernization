@@ -112,17 +112,17 @@ come from your company as usual. Missions are not rebalanced for it.
 ### Direct3D 11, per-pixel lighting and upscaled textures (3.0)
 
 Since 3.0 the game always draws through **Direct3D 11** instead of its 2002
-Direct3D 7 path (issue #70), and two visual upgrades are on by default, each
-with a key to switch back to the original look in a mission:
+Direct3D 7 path (issue #70), and two visual upgrades are on by default.
+**Ctrl+F10** in a mission switches both off together, back to the original
+look, and on again:
 
 - **per-pixel lighting** (issues #71, #173): 'Mechs and buildings lit per
   pixel from their own normals and the game's sun, with relief from the
-  'Mech skins' normal maps and the terrain's shadow. **Ctrl+F10** switches
-  it off and on.
+  'Mech skins' normal maps and the terrain's shadow.
 - **upscaled textures** (issue #69): 'Mechs, camouflages, terrain,
   buildings and skies upscaled from the game's own art (no new or
-  replacement art), with anti-aliasing. **Ctrl+F11** switches between them
-  and the original textures. They come as separate download files (see
+  replacement art), with anti-aliasing. They come as separate download
+  files (see
   step 2 above); without them the patch installs everything else.
 
 The patch does **not** reimplement the engine or change the single-player
@@ -131,8 +131,8 @@ campaign.
 ### What stays original
 
 - original models, water, skies, effects, HUD layout and 4:3 picture
-- Ctrl+F10 and Ctrl+F11 turn the new lighting and textures off, giving
-  the game's own picture
+- Ctrl+F10 turns the new lighting and textures off, giving the game's own
+  picture
 - no HDR, TAA, baked GI, new water, replacement art, grass/clutter, model
   replacement, widescreen/FOV changes, or HUD restyling
 - no 64-channel audio change

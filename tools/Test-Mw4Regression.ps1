@@ -245,6 +245,7 @@ $scenarios = [ordered]@{
     'LAB-1'   = 'Instant Action MechLab: each class lists only its band; All restores the full list (#28)'
     'LAB-2'   = 'A chassis picked from a filtered list loads exactly as from the full list (#28)'
     'IA-1'    = 'Instant Action: Mission Play, Eaton - Merc Alley, Regular, Day; player in a Vulture, 7 Expert lancemates in Archers'
+    'LOOK-1'  = 'New look in a mission (#69, #173): textures and lighting loaded; the one switch (Ctrl+F10) turns both off together and on again'
     'THR-1'   = 'Throttle Decay off: a W/S throttle holds its value'
     'AIM-1'   = 'Mouse aim point: the torso follows the pointer (#15)'
     'AIM-2'   = 'Green line from the reticle to the aim-point marker while turning (#23)'
@@ -1034,6 +1035,38 @@ function Invoke-MissionA {
     $m = Start-Mission
     $missionMark = $m.Mark
     $script:company = $m.Company
+
+    # The new look's one switch (owner 2026-12-11): Ctrl+F10 turns the
+    # lighting and the upscaled textures off and on together. The automation
+    # never presses real keys; the hook takes the switch from a request file.
+    Test-Scenario 'LOOK-1' {
+        $ddraw = Join-Path $install "mw4hook-logs\mw4hook-ddraw-$script:gamePid.log"
+        $lines = {
+            if (-not (Test-Path -LiteralPath $ddraw)) { return @() }
+            $s = [IO.File]::Open($ddraw, 'Open', 'Read', 'ReadWrite')
+            try { @([IO.StreamReader]::new($s).ReadToEnd() -split "`r?`n") } finally { $s.Dispose() }
+        }
+        $all = & $lines
+        Assert ($all -match '^hdtex: pack loaded') 'the upscaled textures did not load (no "hdtex: pack loaded")'
+        Assert ($all -match 'new look''s switch') 'the textures are not on the new look''s switch (hd_textures_key set?)'
+        Assert ($all -match '^effects: lighting 1') 'the per-pixel lighting is not on'
+        $req = Join-Path $install 'mw4hook-effects.req'
+        foreach ($step in @(@('off', '^effects: off', '^hdtex: original textures'), @('on', '^effects: on', '^hdtex: upscaled textures'))) {
+            $from = (& $lines).Count
+            New-Item -ItemType File -Force -Path $req | Out-Null
+            $deadline = (Get-Date).AddSeconds(15)
+            do {
+                Assert-GameHealthy
+                Start-Sleep -Milliseconds 250
+                $new = @(& $lines | Select-Object -Skip $from)
+                $fx = $new -match $step[1]
+                $tex = $new -match $step[2]
+            } while (-not ($fx -and $tex) -and (Get-Date) -lt $deadline)
+            Assert $fx "switch $($step[0]): no /$($step[1])/ line"
+            Assert $tex "switch $($step[0]): the textures did not follow (no /$($step[2])/ line)"
+        }
+        'textures and lighting loaded; one switch turned both off together, then on again'
+    } | Out-Null
 
     Test-Scenario 'THR-1' {
         $mark = Get-LogMark

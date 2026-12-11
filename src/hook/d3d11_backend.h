@@ -222,15 +222,21 @@ bool Tracing();  // [debug] tex_dump is on
 // upscaled mode (their fine detail fades out with distance).
 float TerrainLodBias();
 // [graphics] antialias (issue #71): samples per pixel for missions while the
-// enhanced look is shown (Ctrl+F11); 0 or 1 = off (the original picture).
+// enhanced look is shown (Ctrl+F10); 0 or 1 = off (the original picture).
 unsigned Antialias();
 // [debug] light_fit (issue #71 experiment): fit the game's sun from the
 // vertex lighting of mission draws and log it (no change to the picture).
 bool LightFit();
 // [debug] tex_dump: writes |t|'s level 0 among the dumps (5ba9<tag>.bmp).
 void Snapshot(mw4d3d11::GpuTexture* t, unsigned tag);
-// Once per presented frame: the switch hotkey and its badge.
+// Once per presented frame: the switch hotkey and its badge (only with a
+// key of their own, [graphics] hd_textures_key).
 void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area);
+// Without [graphics] hd_textures_key (the release): the textures follow the
+// new look's one switch, Ctrl+F10 (mw4fx), which calls FollowLook every frame.
+bool Linked();
+bool PackLoaded();
+void FollowLook(bool shown);
 }  // namespace mw4hdtex
 
 // effects.cpp: new shader effects (issue #71), switched with Ctrl+F10, and

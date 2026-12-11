@@ -2046,12 +2046,13 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         Print(L"MechWarrior 5-style controls: %ls\n", use_mw5 ? L"on" : L"off");
         Print(L"Mouse aim point and Gyro Aim: %ls\n", use_track ? L"on" : L"off");
         Print(L"Full company in campaign missions: %ls\n", use_company ? L"on" : L"off");
-        Print(L"Direct3D 11 renderer and per-pixel lighting: on (Ctrl+F10 in game)\n");
+        Print(L"Direct3D 11 renderer and per-pixel lighting: on (Ctrl+F10 in a mission "
+              L"switches the new look)\n");
         if (texAction == kTexInstall) {
-            Print(L"Upscaled textures: on, from %zu bundle file(s) (Ctrl+F11 in game)\n",
+            Print(L"Upscaled textures: on, from %zu bundle file(s) (Ctrl+F10 in game)\n",
                   texBundle.found.size());
         } else if (texAction == kTexKeep) {
-            Print(L"Upscaled textures: on, already installed (Ctrl+F11 in game)\n");
+            Print(L"Upscaled textures: on, already installed (Ctrl+F10 in game)\n");
         } else if (texAction == kTexRemove) {
             Print(L"Upscaled textures: off\n");
         } else if (!wantTextures) {
@@ -3215,8 +3216,8 @@ void Finished(int result, int action) {
     std::wstring text =
         L"The patch is installed.\n\n"
         L"\x2022 Windowed / borderless: Options > Video > Windowed (Alt+Enter switches)\n"
-        L"\x2022 Direct3D 11 with per-pixel lighting: Ctrl+F10 in a mission switches the "
-        L"lighting off and back on\n"
+        L"\x2022 Direct3D 11 with per-pixel lighting and the upscaled textures: Ctrl+F10 in "
+        L"a mission switches the new look off and back on\n"
         L"\x2022 Throttle Decay: Options > Game (off until you turn it on)";
     if (SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 MechWarrior 5-style controls: new pilots get them automatically; "
@@ -3229,10 +3230,6 @@ void Finished(int result, int action) {
     if (g_has_movies && SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
                 L"in high resolution";
-    }
-    if (InstalledHdTextures(FolderText()) == 1) {
-        text += L"\n\x2022 Upscaled textures: Ctrl+F11 in a mission switches between them and "
-                L"the original textures";
     }
     text += L"\n\nPress Play to start the game.";
     MessageBoxW(g_wnd, text.c_str(), L"Installed", MB_OK | MB_ICONINFORMATION);
@@ -3276,7 +3273,7 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
           L"Windowed checkbox in Options > Video (framed window or borderless fullscreen, "
           L"Alt+Enter switches); frame rate, audio, terrain and second-monitor fixes. The game "
           L"draws through Direct3D 11 with per-pixel lighting (Ctrl+F10 in a mission switches "
-          L"the lighting off).",
+          L"the new look off).",
           0, 50, 197, 530, 48, 0);
     HWND decay = Child(L"BUTTON", L"Throttle Decay setting (included)", BS_AUTOCHECKBOX, 30,
                        252, 550, 20, kIdDecay);
@@ -3326,7 +3323,7 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                          L" bundle files found, " + std::to_wstring(g_bundle.bytes >> 20) +
                          L" MB installed)";
         textures_text = L"Sharper 'Mech, terrain and building textures, upscaled from the game's "
-                        L"own art. Ctrl+F11 in a mission switches back to the original textures.";
+                        L"own art. Ctrl+F10 in a mission switches back to the original look.";
     } else {
         textures_label = L"Upscaled textures (bundle files not found)";
         textures_text = g_bundle.found.empty()

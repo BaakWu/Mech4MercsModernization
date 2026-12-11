@@ -50,14 +50,14 @@ or asks for the game folder, verifies 3.1c, and installs:
 - optionally (ticked by default) the upscaled movies (issue #52).
 - the Direct3D 11 renderer with per-pixel lighting, always (owner decision
   2026-12-11, release 3.0.0: `[graphics] backend=d3d11`, `lighting=1`, no
-  installer option; Ctrl+F10 in a mission switches the lighting off;
+  installer option; Ctrl+F10 in a mission switches the new look off;
   `docs/D3D11.md`). Until 3.0.0 it was an unticked experimental option.
 - the upscaled textures (issue #69, ticked when found): installed from the
   release's separate texture bundles,
   `MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, which
   the player puts next to the Setup exe (owner decision 2026-12-11: the
-  textures ship with the release, on by default; Ctrl+F11 switches back to
-  the original textures). They are too large for the exe and for one
+  textures ship with the release, on by default; Ctrl+F10 switches back to
+  the original look). They are too large for the exe and for one
   GitHub release file (`docs/PATCHER.md`, "Texture bundles").
 
 Its **Play** button starts the game through the patch's windowed shortcut.
@@ -193,8 +193,10 @@ that check passes, and the rules above still apply to what it draws. New
 visuals on top of it (#71) and upscaled textures (#69) are separate,
 switchable layers. Owner decision (2026-12-11, release 3.0.0): Direct3D 11
 is always on, with no option to change it, and the upscaled textures and the
-per-pixel lighting (#173, the "Shaded" look) are on by default; Ctrl+F11 and
-Ctrl+F10 still switch each back to the original picture in game.
+per-pixel lighting (#173, the "Shaded" look) are on by default. One key,
+Ctrl+F10, switches the whole new look (lighting, textures, anti-aliasing)
+back to the original picture and on again; the release has no Ctrl+F11 or
+Ctrl+F9 (owner decision 2026-12-11).
 Reforged (MW4Engine, #64) is tabled: its look clashed with
 the original art.
 
