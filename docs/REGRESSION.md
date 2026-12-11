@@ -75,6 +75,7 @@ The hook writes the test traces only with `[debug] automation=1`
 | LAB-1 | Instant Action MechLab filter (#28) | each class lists only rows of that class; All lists them all |
 | LAB-2 | filtered pick (#28) | Avatar picked from the Heavy list and from the full list: same variant count; the left panel and stats match (at most 2% of pixels differ) |
 | IA-1 | lance | Mission Play, Eaton - Merc Alley, Regular, Day; player in a Vulture, 7 Expert lancemates in Archers (shell traces 71, 73/74, 70/7, 5, 55, 56) |
+| LOOK-1 | the new look (#69, #173) | in mission A: the ddraw log has `hdtex: pack loaded` on the new look's switch and `effects: lighting 1`; the one switch (Ctrl+F10, sent as `mw4hook-effects.req`) logs `effects: off` with `hdtex: original textures`, then `effects: on` with `hdtex: upscaled textures` (owner 2026-12-11: one key for the whole look) |
 | THR-1 | decay off | W to full, S to reverse: each holds after release; X stops |
 | AIM-1..3 | aim point (#15, #23, #31) | 1500 counts left: the torso reaches the aim point; the green line (exactly `40 FF 40`) is drawn while turning (>= 50 px) and gone when settled; the legs' heading does not change |
 | AIM-7 | Vulture (#37) | twist limit 2 pi (`full_turn`); 30000 counts left twist the torso more than 90 degrees |

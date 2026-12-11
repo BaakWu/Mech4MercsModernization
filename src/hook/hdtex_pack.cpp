@@ -169,6 +169,10 @@ std::unordered_map<uint64_t, Loaded> g_loaded;
 std::unordered_map<uint64_t, bool> g_dumped;
 UINT g_vk = VK_F11;
 bool g_need_ctrl = true;
+// No [graphics] hd_textures_key (the release, owner 2026-12-11): the textures
+// follow the one switch of the new look, Ctrl+F10 (effects.cpp), instead of
+// a key of their own.
+bool g_linked = true;
 bool g_key_down = false;
 DWORD g_badge_until = 0;
 unsigned g_uploads = 0, g_hits = 0, g_misses = 0, g_failed = 0;
@@ -535,8 +539,12 @@ void Init() {
         g_dir += L'\\';
     }
     wchar_t key[64] = {};
-    GetPrivateProfileStringW(L"graphics", L"hd_textures_key", L"ctrl+f11", key, 64, ini.c_str());
+    GetPrivateProfileStringW(L"graphics", L"hd_textures_key", L"", key, 64, ini.c_str());
     _wcslwr_s(key);
+    g_linked = key[0] == L'\0' || wcscmp(key, L"none") == 0;
+    if (g_linked) {
+        wcscpy_s(key, L"the new look's switch (ctrl+f10)");
+    }
     g_need_ctrl = wcsstr(key, L"ctrl+") != nullptr;
     const wchar_t* f = wcsrchr(key, L'f');
     if (f && f[1] >= L'1' && f[1] <= L'9') {
@@ -1750,6 +1758,26 @@ void OnRelease(GpuTexture* t) {
 
 bool Enhanced() { return g_pack && g_shown; }
 
+bool Linked() {
+    Init();
+    return g_linked;
+}
+
+bool PackLoaded() {
+    Init();
+    return g_pack;
+}
+
+void FollowLook(bool shown) {
+    Init();
+    if (!g_linked || !g_pack || g_shown == shown) {
+        return;
+    }
+    g_shown = shown;
+    Log("hdtex: %s textures\n", g_shown ? "upscaled" : "original");
+    Stats();
+}
+
 void WantNormal(GpuTexture* t) {
     t->hd_normal_tried = true;
     if (!t->hd_file || g_normal_dir.empty()) {
@@ -1800,8 +1828,8 @@ ID3D11ShaderResourceView* Pick(const GpuTexture* t, bool* hd) {
 
 void OnPresent(GpuTexture* frame, const RECT& area) {
     Init();
-    if (!g_pack) {
-        return;
+    if (!g_pack || g_linked) {
+        return;  // linked: the new look's switch (mw4fx::OnPresent) flips them
     }
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);

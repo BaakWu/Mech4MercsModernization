@@ -43,8 +43,8 @@ One window:
   - Since 3.0.0 the **Direct3D 11 renderer** and its per-pixel lighting are
     part of the required component, with no checkbox (owner decision
     2026-12-11): every install writes `[graphics] backend=d3d11` and the
-    shipped `[graphics] lighting=1` (Ctrl+F10 in a mission switches the
-    lighting off, Ctrl+F11 the textures; `docs/D3D11.md`).
+    shipped `[graphics] lighting=1`. Ctrl+F10 in a mission switches the
+    whole new look (lighting and textures) off and on (`docs/D3D11.md`).
 - **Play** (enabled when the patch is installed) starts the game through the
   patch's windowed shortcut, or `MW4Mercs.exe -window` when the shortcut is
   missing, and closes the installer.

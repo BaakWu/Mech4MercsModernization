@@ -3,9 +3,13 @@
 //
 // The switch: every effect that makes the game look different from the
 // original is drawn only while it is switched on with [graphics]
-// effects_key (default Ctrl+F10), independent of the upscaled textures'
-// Ctrl+F11. Switched off, the picture is the game's own. An amber / grey
-// square next to the textures' one shows the state for a moment.
+// effects_key (default Ctrl+F10). Switched off, the picture is the game's
+// own. Since 3.0.0 (owner 2026-12-11) it is the one switch of the whole new
+// look: the upscaled textures follow it too, unless [graphics]
+// hd_textures_key gives them a key of their own. A square in the top-left
+// corner shows the state for a moment: green = the new look, grey = the
+// original (amber, next to the textures' square, when they have their own
+// key).
 //
 // The game's lighting: the MidLevelRenderer lights the vertices of its lit
 // meshes itself (MLR_I_L_*: the same renderer as MechCommander 2) and hands
@@ -2197,7 +2201,9 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
     ResetWritten();
     ++g_frame_id;
     ApplyView();
-    if (!g_any) {
+    // The upscaled textures on the same switch (no hd_textures_key).
+    const bool textures = mw4hdtex::Linked() && mw4hdtex::PackLoaded();
+    if (!g_any && !textures) {
         return;
     }
     DWORD pid = 0;
@@ -2206,10 +2212,16 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
                       (!g_need_ctrl || (GetAsyncKeyState(VK_CONTROL) & 0x8000));
     bool requested = false;
     if (g_automation) {
-        const std::wstring req = GameDir() + L"mw4hook-effects.req";
-        if (GetFileAttributesW(req.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileW(req.c_str());
-            requested = true;
+        // With the textures linked, their request file switches the look too.
+        for (const wchar_t* name : {L"mw4hook-effects.req", L"mw4hook-hdtex.req"}) {
+            if (!textures && wcscmp(name, L"mw4hook-hdtex.req") == 0) {
+                continue;  // the textures' own switch: hdtex_pack.cpp
+            }
+            const std::wstring req = GameDir() + name;
+            if (GetFileAttributesW(req.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                DeleteFileW(req.c_str());
+                requested = true;
+            }
         }
     }
     if (g_light_views) {
@@ -2230,14 +2242,19 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
         Log("effects: %s\n", g_shown ? "on" : "off (the original look)");
     }
     g_key_down = down;
-    // A small square for a moment after a switch, right of the textures'
-    // one: amber = effects on, grey = off.
+    if (textures) {
+        mw4hdtex::FollowLook(g_shown);
+    }
+    // A small square for a moment after a switch. One switch for the whole
+    // look: top-left, green = on, grey = off. Effects alone: right of the
+    // textures' square, amber = on.
     if (static_cast<LONG>(g_badge_until - GetTickCount()) > 0) {
         const int s = (area.bottom - area.top) / 30 + 8;
-        const int x = area.left + s / 2 + s + s / 2;
+        const int x = textures ? area.left + s / 2 : area.left + s / 2 + s + s / 2;
         RECT r = {x, area.top + s / 2, x + s, area.top + s / 2 + s};
         mw4d3d11::FillRects(frame, area, &r, 1, 2, 0x101010);
-        mw4d3d11::FillRects(frame, area, &r, 1, 0, g_shown ? 0xFFB030 : 0x909090);
+        mw4d3d11::FillRects(frame, area, &r, 1, 0,
+                            !g_shown ? 0x909090 : textures ? 0x40FF40 : 0xFFB030);
         // The debug view's number: that many small squares under the badge.
         for (int k = 0; k < DebugView(); ++k) {
             RECT d = {x + k * (s / 4 + 2), r.bottom + 4, x + k * (s / 4 + 2) + s / 4, r.bottom + 4 + s / 4};
