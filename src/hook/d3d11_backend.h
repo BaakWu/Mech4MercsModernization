@@ -273,8 +273,8 @@ bool GetFrameLight(FrameLight* out);
 DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
 // Marked vertices (diffuse alpha 0x80..0xFE: given a normal) in a draw that
 // keeps the game's light get the game's alpha back.
-bool AnyMarked(const BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count);
-bool UnmarkVertices(BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count);
+bool AnyMarked(const BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+bool UnmarkVertices(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
 // The point lights of the frame (explosions, weapon fire) in view space,
 // as the game lights a vertex with one (MLRPointLight::LightVertex):
 // colour * (1 inside |inner|, (outer - d) * k up to |outer|) * max(0, n . l).

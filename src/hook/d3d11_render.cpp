@@ -2721,7 +2721,8 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
                                          vertex_count) > 0;
     }
     if (!g_draw_lit && mw4fx::Lighting() && s->depth &&
-        mw4fx::AnyMarked(static_cast<const BYTE*>(data), sizeof(Vertex), offsetof(Vertex, diffuse), vertex_count)) {
+        mw4fx::AnyMarked(static_cast<const BYTE*>(data), sizeof(Vertex), offsetof(Vertex, diffuse),
+                         offsetof(Vertex, specular), vertex_count)) {
         // A draw keeping the game's light holds vertices given a normal
         // (their alpha carries the terrain shadow): the game's alpha back.
         if (data != g_convert.data()) {
@@ -2730,7 +2731,7 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
             data = g_convert.data();
         }
         mw4fx::UnmarkVertices(reinterpret_cast<BYTE*>(g_convert.data()), sizeof(Vertex), offsetof(Vertex, diffuse),
-                              vertex_count);
+                              offsetof(Vertex, specular), vertex_count);
     }
     const Vertex* tv = static_cast<const Vertex*>(data);
     if (mw4hdtex::LightFit() && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->depth &&

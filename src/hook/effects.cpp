@@ -68,6 +68,20 @@ long g_other_light = 0;  // of those, lit noticeably by lights the shading does 
 constexpr DWORD kMarkBase = 0x80;
 constexpr DWORD kMarkTop = 0xFE;
 bool Marked(DWORD argb) { return (argb >> 24) >= kMarkBase && (argb >> 24) <= kMarkTop; }
+// A marked vertex of ours also carries a normal in its specular RGB (at
+// most unit length, shorter where clipping blended two); the game's own
+// translucent colours share the mark's alpha range (the pause menu's blue
+// veil, alpha 0x80..0xFE, went opaque: owner 2026-12-11), and their
+// specular is black or white (1.73 long) instead.
+bool Ours(DWORD argb, DWORD spec) {
+    if (!Marked(argb)) {
+        return false;
+    }
+    const float x = ((spec >> 16) & 255) / 127.5f - 1.0f;
+    const float y = ((spec >> 8) & 255) / 127.5f - 1.0f;
+    const float z = (spec & 255) / 127.5f - 1.0f;
+    return x * x + y * y + z * z < 1.3f * 1.3f;
+}
 constexpr float kCosSlack = 0.02f;
 constexpr float kResidualFloor = 0.04f;  // "other light" below this is dropped  // the cosine's error from an 8-bit normal (and interpolation)
 constexpr int kTrialCalls = 4;  // transforms watched before a lit class is trusted
@@ -1447,11 +1461,12 @@ int __fastcall Hook_Clip(BYTE* mesh, void*, DWORD a1, DWORD a2, DWORD a3, DWORD 
 void ResetRange(BYTE* vertices, WORD count) {
     __try {
         for (WORD k = 0; k < count; ++k) {
-            *reinterpret_cast<DWORD*>(vertices + k * 32 + 0x14) |= 0xFFFFFFu;
+            DWORD* spec = reinterpret_cast<DWORD*>(vertices + k * 32 + 0x14);
             DWORD* argb = reinterpret_cast<DWORD*>(vertices + k * 32 + 0x10);
-            if (Marked(*argb)) {
+            if (Ours(*argb, *spec)) {
                 *argb |= 0xFF000000u;
             }
+            *spec |= 0xFFFFFFu;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -2055,7 +2070,7 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
     for (DWORD i = 0; i < count; ++i, v += stride) {
         DWORD& spec = *reinterpret_cast<DWORD*>(v + spec_at);
         DWORD& diffuse = *reinterpret_cast<DWORD*>(v + diffuse_at);
-        if (!Marked(diffuse)) {
+        if (!Ours(diffuse, spec)) {
             spec |= 0xFFFFFFu;
             continue;
         }
@@ -2102,12 +2117,12 @@ DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, D
 
 // A draw that keeps the game's light (blended, alpha-tested): marked
 // vertices get the game's alpha back (0xFF). True if any did.
-bool UnmarkVertices(BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count) {
+bool UnmarkVertices(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count) {
     bool any = false;
     BYTE* v = vertices;
     for (DWORD i = 0; i < count; ++i, v += stride) {
         DWORD& diffuse = *reinterpret_cast<DWORD*>(v + diffuse_at);
-        if (Marked(diffuse)) {
+        if (Ours(diffuse, *reinterpret_cast<const DWORD*>(v + spec_at))) {
             diffuse |= 0xFF000000u;
             any = true;
         }
@@ -2115,10 +2130,10 @@ bool UnmarkVertices(BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count) {
     return any;
 }
 
-bool AnyMarked(const BYTE* vertices, UINT stride, UINT diffuse_at, DWORD count) {
+bool AnyMarked(const BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count) {
     const BYTE* v = vertices;
     for (DWORD i = 0; i < count; ++i, v += stride) {
-        if (Marked(*reinterpret_cast<const DWORD*>(v + diffuse_at))) {
+        if (Ours(*reinterpret_cast<const DWORD*>(v + diffuse_at), *reinterpret_cast<const DWORD*>(v + spec_at))) {
             return true;
         }
     }
