@@ -73,6 +73,39 @@ struct GpuTexture {
     UINT height = 0;
     UINT levels = 0;
     GpuKind kind = GpuKind::Texture;
+    // Upscaled copy of this texture's picture (issue #69, hdtex_pack.cpp);
+    // shared, owned by the pack cache.
+    ID3D11ShaderResourceView* hd = nullptr;
+    unsigned long long hd_key = 0;
+    bool hd_alpha = false;
+    bool hd_terrain = false;  // a composited terrain tile blended again (hd_terrain_lod_bias)
+    // A cut-out sprite whose copy keeps a smooth alpha on every level: drawn
+    // with linear mips and the alpha test at one half (index flag 'c').
+    bool hd_cutout = false;
+    // Normal map of a painted 'Mech skin's base (issue #173, per-pixel
+    // lighting relief); shared, owned by the pack cache.
+    ID3D11ShaderResourceView* hd_normal = nullptr;
+    // The pack file of a plain upscaled copy (its normal map is
+    // <normal_maps_dir>\<same name>), and whether that was looked for.
+    const wchar_t* hd_file = nullptr;
+    bool hd_normal_tried = false;
+    // The game's tone for this texture when it uploaded it changed (found by
+    // signature): the copy is drawn as gain * colour ^ gamma to match.
+    float hd_gain = 1.0f;
+    float hd_gamma = 1.0f;
+    int sig_tries = 0;  // signature lookups that found nothing (a changing texture)
+    unsigned long sig_last = 0;  // GetTickCount of the last one
+    // Anti-aliasing ([graphics] antialias, issue #71): a multisampled twin
+    // of a render target or depth buffer the mission draws into. Draws go to
+    // the twin; anything else that reads the target resolves it first
+    // (ms_newer), and anything that writes the target itself marks it newer
+    // (single_newer) so the next draw copies it into the twin.
+    ID3D11Texture2D* ms_tex = nullptr;
+    ID3D11RenderTargetView* ms_rtv = nullptr;
+    ID3D11DepthStencilView* ms_dsv = nullptr;
+    UINT ms_samples = 0;
+    bool ms_newer = false;
+    bool single_newer = false;
 };
 
 // Device state as Direct3D 7 holds it (only what the shaders and state
@@ -87,6 +120,9 @@ struct DrawState {
 };
 
 bool RenderInit();
+ID3D11Device* RenderDevice();
+// Drops |srv| from the bound-state cache (it is about to be released).
+void ForgetBound(ID3D11ShaderResourceView* srv);
 void InitDrawState(DrawState* state, bool has_depth);
 
 bool CreateGpuTexture(GpuKind kind, UINT width, UINT height, UINT levels, GpuTexture* out);
@@ -101,6 +137,42 @@ bool ReadBgra(GpuTexture* texture, void* pixels, UINT pitch);
 void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT& src_rect,
              bool linear);
 void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb);
+// A new size x size texture (with mips): lerp(camo, base, base alpha), the
+// game's painted 'Mech skin (issue #69). nullptr if it cannot be made.
+// One step of the game's terrain compositing (issue #69,
+// tools/hdtextures/compost.py recipe): kind 0 the background colour, 1 a
+// colour layer through its mask, 2 the lightmap (colour) times tint, 3 an
+// unmasked piece (overwrites its rect), 4 a picture (stretched over its
+// rect, cut by its alpha with flag 16), 5 an unmasked piece multiplied in,
+// 6 a constant (tint: the bake's ambient offset) added. x0..y1: the map-unit rect drawn;
+// mx0..my1: the mask's (picture's) rect; cox, coy, cpx, cpy: the colour's
+// origin and repeat in map units; flags: 1 / 2 colour mirrored x / y, 4 / 8
+// mask mirrored x / y, 16 alpha. offset: the mask's half-texel offset in uv.
+struct CompostDraw {
+    ID3D11ShaderResourceView* colour;
+    ID3D11ShaderResourceView* mask;
+    int kind;
+    float x0, y0, x1, y1;
+    float offset;
+    float tint[4];
+    float mx0, my0, mx1, my1;
+    float cox, coy, cpx, cpy;
+    int flags;
+};
+// The composited terrain tile at map units tile_x, tile_y (tile_units
+// across) drawn again from the steps at size x size, with mips. With game
+// (the game's own tile, 32-bit BGRA, game_w across) its broad colour is the
+// game's and only the fine detail the steps' (ps_tmatch).
+ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
+                                         float tile_y, float tile_units, UINT size,
+                                         unsigned long long* bytes, const BYTE* game = nullptr,
+                                         int game_w = 0, int match_px = 64);
+// game: the skin the game painted (game_size across): where it differs
+// from base + camouflage (the pilot's insignia, decals) it is kept.
+ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
+                                      ID3D11ShaderResourceView* base, UINT size,
+                                      ID3D11ShaderResourceView* game, UINT game_size,
+                                      const float* offset, unsigned long long* bytes);
 void ClearDepth(GpuTexture* depth, const RECT* rect, float z);
 
 HRESULT Draw(DrawState* state, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertices,
@@ -126,3 +198,106 @@ void FromBgra(const DDPIXELFORMAT& format, const BYTE* src, int src_pitch, int w
               BYTE* dst, int dst_pitch);
 
 }  // namespace mw4d3d11
+
+// hdtex_pack.cpp: upscaled textures (issue #69).
+namespace mw4hdtex {
+unsigned long long HdKey(const BYTE* bgra, int width, int height, int pitch);
+// The game wrote |rect| of mip |level| of |t| (BGRA, rect-sized, tightly packed).
+void OnUpload(mw4d3d11::GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int bpp);
+// The game changed |level| of |t| some other way (fill, Lock).
+void OnChanged(mw4d3d11::GpuTexture* t, UINT level);
+void OnRelease(mw4d3d11::GpuTexture* t);
+// The view to sample for |t|; *hd tells whether it is the upscaled copy.
+ID3D11ShaderResourceView* Pick(const mw4d3d11::GpuTexture* t, bool* hd);
+// True while the upscaled mode is shown (a pack is loaded and the switch is
+// on): the draw path then also filters anisotropically.
+bool Enhanced();
+// A per-pixel-lit draw uses |t|: its normal map (a plain pack file's) is
+// looked for once; one missing is logged ("lit without a normal map").
+void WantNormal(mw4d3d11::GpuTexture* t);
+// [debug] tex_dump: |t| is the 'Mech shadow mask (its draws are logged).
+bool Traced(const mw4d3d11::GpuTexture* t);
+bool Tracing();  // [debug] tex_dump is on
+// [graphics] hd_terrain_lod_bias: mip bias for composited terrain tiles in the
+// upscaled mode (their fine detail fades out with distance).
+float TerrainLodBias();
+// [graphics] antialias (issue #71): samples per pixel for missions while the
+// enhanced look is shown (Ctrl+F11); 0 or 1 = off (the original picture).
+unsigned Antialias();
+// [debug] light_fit (issue #71 experiment): fit the game's sun from the
+// vertex lighting of mission draws and log it (no change to the picture).
+bool LightFit();
+// [debug] tex_dump: writes |t|'s level 0 among the dumps (5ba9<tag>.bmp).
+void Snapshot(mw4d3d11::GpuTexture* t, unsigned tag);
+// Once per presented frame: the switch hotkey and its badge.
+void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area);
+}  // namespace mw4hdtex
+
+// effects.cpp: new shader effects (issue #71), switched with Ctrl+F10, and
+// the game's own lighting (per-pixel lighting groundwork).
+namespace mw4fx {
+void Start();
+// True while the new effects are drawn: one is configured ([graphics]
+// lighting, ...) and the switch ([graphics] effects_key) is on. False draws
+// the game's own picture.
+bool Shown();
+// [debug] light_log: the game's lighting is logged (read only).
+bool LightLog();
+// Per-pixel lighting is drawn now ([graphics] lighting, effects on).
+bool Lighting();
+// The light of the frame being drawn, as the per-pixel lighting uses it:
+// the direction to the sun in view space, the sun's colour, its fraction in
+// the game's terrain shadow and the ambient colour (already re-balanced by
+// [graphics] lighting_strength). False when none was captured.
+struct FrameLight {
+    float to_sun[3];
+    float sun[3];
+    float shadow;
+    float ambient[3];
+    // The game's projection in pixels: view x = (px - cx) * w / fx, y =
+    // (py - cy) * w / fy (w the view depth), the space the normals are in.
+    float fx, fy, cx, cy;
+    // The game's terrain shadow map per pixel (the sun's MLRLookUpLight):
+    // u = (shm[0] - world x) * shm[2], v = (shm[1] - world z) * shm[3];
+    // world x / z from view space by v2w (rows 0 and 2 of view-to-world);
+    // cell = one shadow cell in world units. shm_on: a map is uploaded.
+    float shm[4];
+    float v2w[2][4];
+    float cell;
+    bool shm_on;
+};
+bool GetFrameLight(FrameLight* out);
+// Draw time: keeps a vertex's normal (in its specular colour) only where
+// its colour is what the game's lighting gives for that normal; the others
+// get white (no normal). Returns the normals kept.
+DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+// Marked vertices (diffuse alpha 0x80..0xFE: given a normal) in a draw that
+// keeps the game's light get the game's alpha back.
+bool AnyMarked(const BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+bool UnmarkVertices(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+// The point lights of the frame (explosions, weapon fire) in view space,
+// as the game lights a vertex with one (MLRPointLight::LightVertex):
+// colour * (1 inside |inner|, (outer - d) * k up to |outer|) * max(0, n . l).
+struct PointLight {
+    float pos[3];
+    float outer;
+    float color[3];  // colour * intensity
+    float inner;
+    float k;
+    const void* id;
+};
+constexpr int kMaxPointLights = 8;
+int GetPointLights(PointLight* out);
+// [graphics] lighting_relief: strength of the skins' normal maps (0 off;
+// negative turns them over).
+float Relief();
+// The terrain shadow map texture (R8, 1 = in the sun), or null.
+ID3D11ShaderResourceView* ShadowMapView();
+void ShadowMapSize(UINT* width, UINT* height);
+// [debug] light_views: the view Ctrl+F9 picked (0 the lighting itself).
+int DebugView();
+// Mission draws: the specular colours of |count| vertices |stride| apart.
+void NoteVertices(const DWORD* specular, UINT stride, DWORD count);
+// Once per presented frame: the switch hotkey and its badge.
+void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area);
+}  // namespace mw4fx

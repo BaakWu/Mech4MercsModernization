@@ -45,6 +45,28 @@ ID3D11PixelShader* g_ps_gouraud = nullptr;
 ID3D11PixelShader* g_ps_flat = nullptr;
 ID3D11PixelShader* g_ps_blt = nullptr;
 ID3D11PixelShader* g_ps_fill = nullptr;
+ID3D11PixelShader* g_ps_camo = nullptr;
+ID3D11PixelShader* g_ps_shadow = nullptr;  // 'Mech shadows at 4x (issue #69)
+unsigned g_frame = 0;                      // presented frames
+ID3D11ShaderResourceView* g_shadow_srv = nullptr;  // this draw's stage-0 view
+// This draw is a small picture flat on the screen (a cursor or HUD icon):
+// drawn from the game's own texture, never an upscaled copy (owner,
+// 2026-12-09: the mission menu's cursor came up in a black box).
+bool g_flat_icon = false;
+// The last present: where the frame was shown in the window (the in-mission
+// cursor's size, below).
+HWND g_present_hwnd = nullptr;
+RECT g_present_view{};
+int g_present_w = 0, g_present_h = 0;
+// The menus' cursor, taken out of the 800x600 frame and drawn after the
+// frame is scaled, at its own size (owner, 2026-12-09: the menus' cursor was
+// twice the size of the mission menu's; keep the mission menu's).
+struct MenuCursor {
+    bool valid;
+    ID3D11ShaderResourceView* srv;
+    float x, y, w, h;  // render pixels of the 800x600 frame
+    float uv[4];
+} g_menu_cursor{};
 ID3D11InputLayout* g_layout = nullptr;
 
 ID3D11Buffer* g_cb_frame = nullptr;   // VS b0: render target size
@@ -63,7 +85,15 @@ ID3D11SamplerState* g_smp_point = nullptr;
 ID3D11SamplerState* g_smp_linear = nullptr;
 ID3D11BlendState* g_blend_copy_rgb = nullptr;   // no blending, RGB only
 ID3D11BlendState* g_blend_copy_all = nullptr;   // no blending, RGBA
+ID3D11BlendState* g_blend_over_rgb = nullptr;   // src.a over, RGB only (terrain layers, #69)
+ID3D11BlendState* g_blend_mul_rgb = nullptr;    // dest * src, RGB only (terrain light, #69)
+ID3D11BlendState* g_blend_add_rgb = nullptr;    // dest + src, RGB only (terrain ambient offset, #69)
+ID3D11SamplerState* g_smp_wrap = nullptr;       // linear, repeating (terrain colour layers)
+ID3D11PixelShader* g_ps_compost = nullptr;      // terrain compositing (#69)
+ID3D11PixelShader* g_ps_tmatch = nullptr;       // terrain tile on the game's colours (#69)
+ID3D11SamplerState* g_smp_clamp_mip = nullptr;  // linear, clamped, every mip level
 ID3D11BlendState* g_blend_none = nullptr;       // writes nothing
+ID3D11BlendState* g_blend_a2c = nullptr;        // no blending, RGB, alpha to coverage (issue #71)
 ID3D11DepthStencilState* g_depth_off = nullptr;
 ID3D11DepthStencilState* g_depth_always = nullptr;
 ID3D11RasterizerState* g_raster_quad = nullptr;
@@ -83,8 +113,10 @@ struct Bound {
     D3D11_RECT scissor;
     D3D11_PRIMITIVE_TOPOLOGY topology;
     bool main_pipeline;
-    float frame[4];
-    unsigned char stages[112];
+    float frame[8];
+    ID3D11ShaderResourceView* normal;  // t2 (per-pixel lighting relief)
+    ID3D11ShaderResourceView* shadow_map;  // t3 (the terrain shadow map)
+    unsigned char stages[528];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -96,13 +128,17 @@ void Invalidate() {
 // ---------------------------------------------------------------------------
 
 const char kShaders[] = R"HLSL(
-cbuffer Frame : register(b0) { float4 rt_size; };
-cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color; float4 quad_depth; };
+cbuffer Frame : register(b0) { float4 rt_size; float4 focal; };
+cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color; float4 quad_depth;
+                              float4 quad_extra; };
 
 Texture2D tex0 : register(t0);
 Texture2D tex1 : register(t1);
+Texture2D tex2 : register(t2);
 SamplerState smp0 : register(s0);
 SamplerState smp1 : register(s1);
+Texture2D tex3 : register(t3);      // the game's terrain shadow map (issue #173)
+SamplerState smp2 : register(s2);   // linear, clamped
 
 struct VSIn {
     float4 pos : POSITION;
@@ -117,6 +153,11 @@ struct VSOut {
     INTERP float4 spec : COLOR1;
     float2 uv : TEXCOORD0;
     float fog : TEXCOORD1;
+    float3 vpos : TEXCOORD2;  // view-space position (per-pixel lighting relief)
+    float4 rest : TEXCOORD3;  // the vertex colour, always blended over the triangle (the light the
+                              // per-pixel lighting does not model, also on flat-shaded draws; alpha:
+                              // the terrain shadow)
+    float ours : TEXCOORD4;   // 1: the vertex carries a normal (decided per vertex)
 };
 
 VSOut vs_main(VSIn i) {
@@ -127,9 +168,17 @@ VSOut vs_main(VSIn i) {
     float y = 1.0 - (i.pos.y + 0.5) * 2.0 / rt_size.y;
     o.pos = float4(x * w, y * w, i.pos.z * w, w);
     o.diff = i.diff.bgra;  // D3DCOLOR bytes are B, G, R, A
+    o.rest = o.diff;
+    {
+        float3 en = i.spec.bgr * 2.0 - 1.0;  // the specular colour as o.spec.rgb
+        float el = length(en);
+        o.ours = el > 0.02 && el < 1.3 ? 1.0 : 0.0;  // white (no normal) is 1.73 long
+    }
     o.spec = i.spec.bgra;
     o.uv = i.uv;
     o.fog = o.spec.a;
+    o.vpos = focal.x != 0.0 ? float3((i.pos.x - focal.z) * w / focal.x, (i.pos.y - focal.w) * w / focal.y, w)
+                            : float3(0.0, 0.0, w);
     return o;
 }
 
@@ -141,6 +190,20 @@ cbuffer Stages : register(b0) {
     float4 tfactor;
     float4 fog_color;
     int4 misc;  // alpha test func (0 = off), alpha ref, fog on, specular on
+    float4 tone;  // upscaled copies (issue #69): stage 0 gain, gamma; stage 1 gain, gamma
+    int4 misc2;   // x: alpha to coverage (anti-aliasing, issue #71)
+    // Per-pixel lighting (issue #71, effects.cpp): view-space direction to
+    // the sun (w = on for this draw), sun colour (w = its strength in the
+    // game's terrain shadow), ambient colour.
+    float4 lsun;
+    float4 lcol;
+    float4 lamb;
+    float4 lrelief;  // x: normal-map strength, y: a map is bound (t2), z: point lights
+    float4 lpt[16];  // point lights: [2i] view position, outer; [2i+1] colour, inner
+    float4 lsm0;     // terrain shadow map: u = (x0 - world x) * kx, v = (z0 - world z) * kz
+    float4 lsm1;     // view to world x
+    float4 lsm2;     // view to world z
+    float4 lsm3;     // x on, y one cell (world units), z / w one texel in u / v
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -193,17 +256,115 @@ float4 Stage(int4 c, int4 a, float4 diff, float4 cur, float4 tex, float4 spec) {
 float4 ps_main(VSOut i) : SV_Target {
     float4 t0 = tex0.Sample(smp0, i.uv);
     float4 t1 = tex1.Sample(smp1, i.uv);
-    float4 cur = i.diff;
+    // The game's tone of the texture, when it changed it (issue #69)
+    if (tone.x != 1.0 || tone.y != 1.0) t0.rgb = saturate(tone.x * pow(t0.rgb, tone.y));
+    if (tone.z != 1.0 || tone.w != 1.0) t1.rgb = saturate(tone.z * pow(t1.rgb, tone.w));
+    float4 diff = i.diff;
+    // Per-pixel lighting (issue #71): the vertex's normal (view space) rides
+    // in the specular colour, the game's terrain shadow in the vertex
+    // colour's alpha (0 shadow .. 1 sun), and its colour is the light the
+    // shading does not model. Whether a vertex carries one is decided per
+    // vertex (ours), never from an interpolated length.
+    if (lsun.w > 0.5 && i.ours > 0.5) {
+        float3 e = i.spec.rgb * 2.0 - 1.0;
+        float len = length(e);
+        {
+            float3 n = len > 1e-4 ? e / len : float3(0.0, 0.0, -1.0);
+#if FLAT
+            // Flat shading means faceted: the triangle's own normal (from
+            // the view position's derivatives, towards the camera), not one
+            // corner's, which on a box-shaped building leans with its
+            // averaged neighbours (owner, 2026-12-10: a sharp diagonal shade
+            // across a wall).
+            float3 fnrm = cross(ddx(i.vpos), ddy(i.vpos));
+            if (dot(fnrm, fnrm) > 1e-20) {
+                fnrm = normalize(fnrm);
+                n = dot(fnrm, i.vpos) > 0.0 ? -fnrm : fnrm;
+            }
+#endif
+            if (lrelief.y > 0.5) {
+                // The skin's normal map (x along +u, y along +v) in a tangent
+                // frame from the screen-space derivatives of the view
+                // position and the texture coordinates (cotangent frame).
+                float2 m = (tex2.Sample(smp0, i.uv).rg * 2.0 - 1.0) * lrelief.x;
+                float mz = sqrt(saturate(1.0 - dot(m, m)));
+                float3 dp1 = ddx(i.vpos), dp2 = ddy(i.vpos);
+                float2 du1 = ddx(i.uv), du2 = ddy(i.uv);
+                float3 dp2p = cross(dp2, n), dp1p = cross(n, dp1);
+                float3 tt = dp2p * du1.x + dp1p * du2.x;
+                float3 bb = dp2p * du1.y + dp1p * du2.y;
+                float im = rsqrt(max(max(dot(tt, tt), dot(bb, bb)), 1e-30));
+                float3 r = tt * (im * m.x) + bb * (im * m.y) + n * mz;
+                n = dot(r, r) > 1e-12 ? normalize(r) : n;
+            }
+            float vis = saturate(i.rest.a);
+            if (lsm3.x > 0.5) {
+                // The game's terrain shadow at this pixel: its world point,
+                // pushed 1.5 cells out along the surface (a wall samples
+                // the ground just outside it, not its own footprint's edge),
+                // looked up in the map with four soft taps.
+                float3 np = n * (1.5 * lsm3.y);
+                float3 vp = i.vpos;
+                float wx = dot(lsm1.xyz, vp) + lsm1.w + dot(lsm1.xyz, np);
+                float wz = dot(lsm2.xyz, vp) + lsm2.w + dot(lsm2.xyz, np);
+                float2 uv = float2((lsm0.x - wx) * lsm0.z, (lsm0.y - wz) * lsm0.w);
+                float2 o = lsm3.zw * 0.75;
+                vis = 0.25 * (tex3.Sample(smp2, uv + float2(o.x, o.y)).r + tex3.Sample(smp2, uv + float2(-o.x, o.y)).r +
+                              tex3.Sample(smp2, uv + float2(o.x, -o.y)).r + tex3.Sample(smp2, uv - o).r);
+            }
+            diff.a = 1.0;
+            float d = saturate(dot(n, lsun.xyz));
+            // The frame's point lights at this pixel (the game's falloff).
+            float3 pointl = 0.0;
+            int np = (int)lrelief.z;
+            for (int q = 0; q < 8; ++q) {
+                if (q >= np) break;
+                float3 dl = lpt[2 * q].xyz - i.vpos;
+                float dist = length(dl);
+                float outer = lpt[2 * q].w, inner = lpt[2 * q + 1].w;
+                if (dist < outer && dist > 1e-6) {
+                    float fall = dist <= inner ? 1.0 : saturate((outer - dist) / max(outer - inner, 1e-6));
+                    pointl += lpt[2 * q + 1].rgb * (fall * saturate(dot(n, dl / dist)));
+                }
+            }
+            // The vertex colour holds the light the shading does not model
+            // (the game's colour minus its sun and ambient), 0.5 + d / 2.
+            diff.rgb = saturate(lamb.rgb + lcol.rgb * (d * lerp(lcol.w, 1.0, vis)) + pointl +
+                                (i.rest.rgb * 2.0 - 1.0));
+            // [debug] light_views (Ctrl+F9): 1 the normal, 2 the sun term,
+            // 3 the other light (grey = none), 4 the terrain shadow.
+            if (lrelief.w > 0.5) {
+                int view = (int)lrelief.w;
+                float3 dbg = view == 1 ? n * 0.5 + 0.5
+                           : view == 2 ? d.xxx
+                           : view == 3 ? i.rest.rgb
+                                       : vis.xxx;
+                return float4(dbg, 1.0);
+            }
+        }
+    } else if (lsun.w > 0.5 && lrelief.w > 0.5) {
+        return float4(0.6, 0.0, 0.6, 1.0);  // a lit draw's vertex without a normal: magenta
+    }
+    float4 cur = diff;
     if (s0c.x != 1) {
-        cur = Stage(s0c, s0a, i.diff, cur, t0, i.spec);
+        cur = Stage(s0c, s0a, diff, cur, t0, i.spec);
         if (s1c.x != 1) {
-            cur = Stage(s1c, s1a, i.diff, cur, t1, i.spec);
+            cur = Stage(s1c, s1a, diff, cur, t1, i.spec);
         }
     }
     if (misc.w != 0) {
         cur.rgb = saturate(cur.rgb + i.spec.rgb);
     }
-    if (misc.x != 0) {
+    if (misc.x != 0 && misc2.x != 0) {
+        // Anti-aliasing (issue #71): the alpha test as coverage. The cut lies
+        // where the test would put it (half covered at the reference), spread
+        // over one pixel, so a cut-out's outline is smooth instead of stepped.
+        float ref = max(misc.y, 0.5) / 255.0;
+        float w = max(fwidth(cur.a), 1.0 / 255.0);
+        float cov = saturate((cur.a - ref) / w + 0.5);
+        if (cov <= 0.0) discard;
+        cur.a = cov;
+    } else if (misc.x != 0) {
         int a = (int)round(cur.a * 255.0);
         int r = misc.y;
         bool ok = true;
@@ -222,6 +383,7 @@ float4 ps_main(VSOut i) : SV_Target {
     return cur;
 }
 
+)HLSL" R"HLSL(
 struct QuadOut {
     float4 pos : SV_Position;
     float2 uv : TEXCOORD0;
@@ -238,10 +400,104 @@ QuadOut vs_quad(uint id : SV_VertexID) {
 
 float4 ps_blt(QuadOut i) : SV_Target { return tex0.Sample(smp0, i.uv); }
 float4 ps_fill(QuadOut i) : SV_Target { return quad_color; }
+// A painted 'Mech skin again from upscaled parts (issue #69): the game's own
+// mix, camouflage (tex0) where the base (tex1) is transparent.
+// quad_color: x the mip level of the upscaled pictures at the game's skin
+// size, y/z the difference band (0..1) where the game's skin (tex2) takes
+// over, w 1 when tex2 is bound: the pilot's insignia and other decals the
+// game paints into the skin stay.
+float4 ps_camo(QuadOut i) : SV_Target {
+    float4 c = tex0.Sample(smp0, i.uv);
+    float4 b = tex1.Sample(smp1, i.uv);
+    float3 hd = saturate(lerp(c.rgb, b.rgb, b.a) + quad_depth.yzw);
+    if (quad_color.w > 0.5) {
+        float4 cl = tex0.SampleLevel(smp0, i.uv, quad_color.x);
+        float4 bl = tex1.SampleLevel(smp1, i.uv, quad_color.x);
+        float3 lo = saturate(lerp(cl.rgb, bl.rgb, bl.a) + quad_depth.yzw);
+        float3 g = tex2.Sample(smp1, i.uv).rgb;
+        float3 d = abs(g - lo);
+        float m = smoothstep(quad_color.y, quad_color.z, max(d.r, max(d.g, d.b)));
+        hd = lerp(hd, g, m);
+    }
+    return float4(hd, 1.0);
+}
+// A composited terrain tile on the game's own colours (issue #69, owner
+// 2026-12-09: Jungle Recon's gravel bank grey-green against Classic's beige):
+// the 4x tile (tex0, every mip level, smp0 clamped) keeps its fine detail,
+// its broad colour comes from the game's tile reduced to quad_color.y px
+// (tex1, smp1). quad_color.x: tex0's mip level at that size.
+float4 ps_tmatch(QuadOut i) : SV_Target {
+    float3 hd = tex0.SampleLevel(smp0, i.uv, 0).rgb;
+    float3 lo = tex0.SampleLevel(smp0, i.uv, quad_color.x).rgb;
+    float3 g = tex1.SampleLevel(smp1, i.uv, 0).rgb;
+    return float4(saturate(hd + g - lo), 1.0);
+}
+// A 'Mech shadow again at 4x (issue #69): the game draws the silhouette into
+// a 64x64 texture with on/off alpha; stretched over the ground its pixel
+// steps showed. Cubic B-spline (four bilinear taps, smp0 linear clamp) turns
+// the steps into curves, the smoothstep gives the edge back its shape.
+// quad_color.xy: the source size.
+float4 ps_shadow(QuadOut i) : SV_Target {
+    float2 size = quad_color.xy;
+    float2 st = i.uv * size - 0.5;
+    float2 b = floor(st);
+    float2 f = st - b;
+    float2 f2 = f * f, f3 = f2 * f;
+    float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    float2 w3 = f3 / 6.0;
+    float2 g0 = w0 + w1, g1 = w2 + w3;
+    float2 p0 = (b - 0.5 + w1 / g0) / size;
+    float2 p1 = (b + 1.5 + w3 / g1) / size;
+    float4 c = g0.y * (g0.x * tex0.Sample(smp0, p0) + g1.x * tex0.Sample(smp0, float2(p1.x, p0.y))) +
+               g1.y * (g0.x * tex0.Sample(smp0, float2(p0.x, p1.y)) + g1.x * tex0.Sample(smp0, p1));
+    return float4(c.rgb, smoothstep(0.2, 0.8, c.a));
+}
+// The game's terrain compositing (issue #69, tools/hdtextures/compost.py)
+// again at 4x. i.uv: map units (256 a tile; the map is 2048..8192 across,
+// issue #81). smp0 repeats, smp1 clamps. quad_depth: x 1 / map units (the
+// light's uv), y the mask's half-texel offset in uv, z the step's kind (0
+// background, 1 layer, 2 light, 3 piece, 4 picture, 5 piece multiplied in,
+// 6 the bake's ambient offset added, 7 piece added: runway light strips,
+// a & 0x1C0 == 0x80, 8 picture multiplied in: base roads), w its flags (1 / 2
+// colour mirrored x / y, 4 / 8 mask mirrored x / y, 16 cut by the picture's
+// alpha). quad_color: the mask's (picture's) rect (x0, y0, 1 / width,
+// 1 / height); the light's: rgb the map's tint. quad_extra: the colour's
+// origin (xy) and 1 / its repeat (zw), in map units (one texel a unit).
+float4 ps_compost(QuadOut i) : SV_Target {
+    float kind = quad_depth.z;
+    int flags = (int)(quad_depth.w + 0.5);
+    if (kind > 1.5 && kind < 2.5) {
+        float3 l = tex0.Sample(smp1, i.uv * quad_depth.x + quad_depth.y).rgb;
+        return float4(l * quad_color.rgb, 1.0);
+    }
+    if (kind > 5.5 && kind < 6.5) {
+        return float4(quad_color.rgb, 1.0);
+    }
+    float2 muv = (i.uv - quad_color.xy) * quad_color.zw;
+    if ((kind > 3.5 && kind < 4.5) || kind > 7.5) {
+        float2 puv = float2((flags & 1) ? 1.0 - muv.x : muv.x, (flags & 2) ? 1.0 - muv.y : muv.y);
+        float4 pc = tex0.Sample(smp1, puv + quad_depth.y);
+        return float4(pc.rgb, (flags & 16) ? smoothstep(0.4, 0.6, pc.a) : 1.0);
+    }
+    float2 cuv = (i.uv - quad_extra.xy) * quad_extra.zw;
+    cuv = float2((flags & 1) ? -cuv.x : cuv.x, (flags & 2) ? -cuv.y : cuv.y);
+    float4 ca = tex0.Sample(smp0, cuv);
+    float3 c = ca.rgb;
+    if (kind < 0.5 || kind > 2.5) {
+        return float4(c, (flags & 16) ? ca.a : 1.0);  // a piece cut by its alpha (type-2 pictures)
+    }
+    muv = float2((flags & 4) ? 1.0 - muv.x : muv.x, (flags & 8) ? 1.0 - muv.y : muv.y);
+    float inside = (muv.x >= 0.0 && muv.x < 1.0 && muv.y >= 0.0 && muv.y < 1.0) ? 1.0 : 0.0;
+    float m = tex1.Sample(smp1, muv + quad_depth.y).r * inside;
+    return float4(c, m);
+}
 )HLSL";
 
 ID3DBlob* Compile(pD3DCompile compile, const char* entry, const char* target, bool flat) {
-    D3D_SHADER_MACRO macros[] = {{"INTERP", flat ? "nointerpolation" : ""}, {nullptr, nullptr}};
+    D3D_SHADER_MACRO macros[] = {{"INTERP", flat ? "nointerpolation" : ""}, {"FLAT", flat ? "1" : "0"},
+                                 {nullptr, nullptr}};
     ID3DBlob* code = nullptr;
     ID3DBlob* errors = nullptr;
     HRESULT hr = compile(kShaders, sizeof(kShaders) - 1, "mw4d3d11", macros, nullptr, entry,
@@ -274,6 +530,35 @@ bool CreateShaders() {
     ID3DBlob* psf = Compile(compile, "ps_main", "ps_4_0", true);
     ID3DBlob* psb = Compile(compile, "ps_blt", "ps_4_0", false);
     ID3DBlob* psl = Compile(compile, "ps_fill", "ps_4_0", false);
+    ID3DBlob* psc = Compile(compile, "ps_camo", "ps_4_0", false);
+    if (ID3DBlob* psk = Compile(compile, "ps_compost", "ps_4_0", false)) {
+        if (FAILED(g_device->CreatePixelShader(psk->GetBufferPointer(), psk->GetBufferSize(), nullptr,
+                                               &g_ps_compost))) {
+            g_ps_compost = nullptr;  // only the composited terrain needs it
+        }
+        psk->Release();
+    }
+    if (ID3DBlob* pst = Compile(compile, "ps_tmatch", "ps_4_0", false)) {
+        if (FAILED(g_device->CreatePixelShader(pst->GetBufferPointer(), pst->GetBufferSize(), nullptr,
+                                               &g_ps_tmatch))) {
+            g_ps_tmatch = nullptr;  // terrain tiles then keep the recipe's colours
+        }
+        pst->Release();
+    }
+    if (ID3DBlob* pss = Compile(compile, "ps_shadow", "ps_4_0", false)) {
+        if (FAILED(g_device->CreatePixelShader(pss->GetBufferPointer(), pss->GetBufferSize(), nullptr,
+                                               &g_ps_shadow))) {
+            g_ps_shadow = nullptr;  // only the smoothed shadows need it
+        }
+        pss->Release();
+    }
+    if (psc) {
+        if (FAILED(g_device->CreatePixelShader(psc->GetBufferPointer(), psc->GetBufferSize(),
+                                               nullptr, &g_ps_camo))) {
+            g_ps_camo = nullptr;  // only the painted skins need it
+        }
+        psc->Release();
+    }
     bool ok = vs && vsq && psg && psf && psb && psl;
     if (ok) {
         ok = SUCCEEDED(g_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(),
@@ -388,6 +673,7 @@ Cache<ID3D11BlendState> g_blends;
 Cache<ID3D11DepthStencilState> g_depths;
 Cache<ID3D11RasterizerState> g_rasters;
 Cache<ID3D11SamplerState> g_samplers;
+Cache<ID3D11SamplerState> g_samplers_aniso;  // the upscaled mode's (issue #69)
 
 D3D11_BLEND MapBlend(DWORD b) {
     // D3DBLEND_ZERO..SRCALPHASAT (1..11) have the same values in Direct3D 11.
@@ -509,7 +795,10 @@ void ColorToFloat4(DWORD argb, float* out) {
     out[3] = ((argb >> 24) & 0xFF) / 255.0f;
 }
 
-ID3D11SamplerState* SamplerFor(const DWORD* t) {
+// |aniso|: 16x anisotropic filtering in place of the game's linear filter
+// (the upscaled mode, issue #69: ground seen at a low angle smeared along the
+// view; the switch shows the game's own filtering again).
+ID3D11SamplerState* SamplerFor(const DWORD* t, bool aniso = false) {
     DWORD mag = t[D3DTSS_MAGFILTER];
     DWORD min = t[D3DTSS_MINFILTER];
     DWORD mip = t[D3DTSS_MIPFILTER];
@@ -523,7 +812,8 @@ ID3D11SamplerState* SamplerFor(const DWORD* t) {
                         ((t[D3DTSS_MIPMAPLODBIAS] >> 18) << 18);
     const unsigned long long key =
         (static_cast<unsigned long long>(t[D3DTSS_BORDERCOLOR]) << 32) | packed;
-    if (ID3D11SamplerState* found = g_samplers.Find(key)) {
+    Cache<ID3D11SamplerState>& cache = aniso ? g_samplers_aniso : g_samplers;
+    if (ID3D11SamplerState* found = cache.Find(key)) {
         return found;
     }
     D3D11_SAMPLER_DESC desc{};
@@ -541,6 +831,10 @@ ID3D11SamplerState* SamplerFor(const DWORD* t) {
     desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
     desc.MipLODBias = AsFloat(t[D3DTSS_MIPMAPLODBIAS]);
     desc.MaxAnisotropy = 1;
+    if (aniso && min_linear && mag_linear) {
+        desc.Filter = D3D11_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = 16;
+    }
     desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
     ColorToFloat4(t[D3DTSS_BORDERCOLOR], desc.BorderColor);
     desc.MinLOD = static_cast<float>(max_level);
@@ -549,7 +843,7 @@ ID3D11SamplerState* SamplerFor(const DWORD* t) {
     if (FAILED(g_device->CreateSamplerState(&desc, &state))) {
         return g_smp_point;
     }
-    g_samplers.entries.push_back({key, state});
+    cache.entries.push_back({key, state});
     return state;
 }
 
@@ -568,6 +862,42 @@ bool CreateFixedStates() {
     blend.RenderTarget[0].RenderTargetWriteMask = 0;
     if (FAILED(g_device->CreateBlendState(&blend, &g_blend_none))) {
         return false;
+    }
+    {
+        D3D11_BLEND_DESC b{};
+        b.AlphaToCoverageEnable = TRUE;
+        b.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED |
+                                                  D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                                  D3D11_COLOR_WRITE_ENABLE_BLUE;
+        if (FAILED(g_device->CreateBlendState(&b, &g_blend_a2c))) {
+            g_blend_a2c = nullptr;
+        }
+    }
+    {
+        D3D11_BLEND_DESC b{};
+        D3D11_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[0];
+        t.BlendEnable = TRUE;
+        t.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        t.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        t.BlendOp = D3D11_BLEND_OP_ADD;
+        t.SrcBlendAlpha = D3D11_BLEND_ZERO;
+        t.DestBlendAlpha = D3D11_BLEND_ONE;
+        t.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        t.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                  D3D11_COLOR_WRITE_ENABLE_BLUE;
+        if (FAILED(g_device->CreateBlendState(&b, &g_blend_over_rgb))) {
+            g_blend_over_rgb = nullptr;
+        }
+        t.SrcBlend = D3D11_BLEND_ZERO;
+        t.DestBlend = D3D11_BLEND_SRC_COLOR;
+        if (FAILED(g_device->CreateBlendState(&b, &g_blend_mul_rgb))) {
+            g_blend_mul_rgb = nullptr;
+        }
+        t.SrcBlend = D3D11_BLEND_ONE;
+        t.DestBlend = D3D11_BLEND_ONE;
+        if (FAILED(g_device->CreateBlendState(&b, &g_blend_add_rgb))) {
+            g_blend_add_rgb = nullptr;
+        }
     }
     D3D11_DEPTH_STENCIL_DESC depth{};
     if (FAILED(g_device->CreateDepthStencilState(&depth, &g_depth_off))) {
@@ -598,6 +928,19 @@ bool CreateFixedStates() {
     smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     if (FAILED(g_device->CreateSamplerState(&smp, &g_smp_linear))) {
         return false;
+    }
+    {
+        D3D11_SAMPLER_DESC w = smp;
+        w.AddressU = w.AddressV = w.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        w.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(g_device->CreateSamplerState(&w, &g_smp_wrap))) {
+            g_smp_wrap = nullptr;
+        }
+        D3D11_SAMPLER_DESC c = smp;
+        c.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(g_device->CreateSamplerState(&c, &g_smp_clamp_mip))) {
+            g_smp_clamp_mip = nullptr;
+        }
     }
     if (!CreateGpuTexture(GpuKind::Texture, 1, 1, 1, &g_white)) {
         return false;
@@ -691,6 +1034,7 @@ struct QuadConstants {
     float uv[4];
     float color[4];
     float depth[4];
+    float extra[4];  // terrain compositing: the colour's origin and 1 / repeat (issue #69)
 };
 
 void SetViewport(UINT width, UINT height) {
@@ -701,7 +1045,7 @@ void SetViewport(UINT width, UINT height) {
 
 // Draws a quad covering |rect| (pixels of a width x height target).
 void DrawQuad(const RECT& rect, UINT width, UINT height, const float* uv, const float* color,
-              float depth) {
+              float depth, const float* depth_yzw = nullptr) {
     QuadConstants q{};
     q.pos[0] = rect.left * 2.0f / width - 1.0f;
     q.pos[1] = 1.0f - rect.top * 2.0f / height;
@@ -714,6 +1058,9 @@ void DrawQuad(const RECT& rect, UINT width, UINT height, const float* uv, const 
         memcpy(q.color, color, sizeof(q.color));
     }
     q.depth[0] = depth;
+    if (depth_yzw) {
+        memcpy(&q.depth[1], depth_yzw, 3 * sizeof(float));
+    }
     g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
     g_ctx->IASetInputLayout(nullptr);
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -732,6 +1079,142 @@ void UnbindTextures() {
 bool ClipRect(RECT* r, UINT width, UINT height) {
     RECT all = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     return IntersectRect(r, r, &all) != FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// Anti-aliasing ([graphics] antialias, issue #71): multisampled twins of the
+// mission's render target and depth buffer (GpuTexture::ms_*).
+// ---------------------------------------------------------------------------
+
+void ReleaseTwin(GpuTexture* t) {
+    if (t->ms_rtv && g_bound.rtv == t->ms_rtv) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g_bound.rtv = nullptr;
+        g_bound.dsv = nullptr;
+    }
+    if (t->ms_dsv && g_bound.dsv == t->ms_dsv) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g_bound.rtv = nullptr;
+        g_bound.dsv = nullptr;
+    }
+    if (t->ms_rtv) t->ms_rtv->Release();
+    if (t->ms_dsv) t->ms_dsv->Release();
+    if (t->ms_tex) t->ms_tex->Release();
+    t->ms_rtv = nullptr;
+    t->ms_dsv = nullptr;
+    t->ms_tex = nullptr;
+    t->ms_samples = 0;
+    t->ms_newer = false;
+    t->single_newer = false;
+}
+
+// The largest count up to |want| both formats support (0: none).
+UINT SupportedSamples(UINT want) {
+    static UINT cached_want = 0, cached = 0;
+    if (want == cached_want) {
+        return cached;
+    }
+    cached_want = want;
+    cached = 0;
+    for (UINT n = want; n >= 2; n /= 2) {
+        UINT q1 = 0, q2 = 0;
+        if (SUCCEEDED(g_device->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, n, &q1)) &&
+            SUCCEEDED(g_device->CheckMultisampleQualityLevels(DXGI_FORMAT_D24_UNORM_S8_UINT, n, &q2)) &&
+            q1 > 0 && q2 > 0) {
+            cached = n;
+            break;
+        }
+    }
+    Log("d3d11: anti-aliasing %ux requested, %ux used\n", want, cached);
+    return cached;
+}
+
+bool EnsureTwin(GpuTexture* t, UINT samples) {
+    if (t->ms_tex && t->ms_samples == samples) {
+        return true;
+    }
+    ReleaseTwin(t);
+    const bool depth = t->kind == GpuKind::Depth;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = t->width;
+    desc.Height = t->height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = depth ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = samples;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET;
+    HRESULT hr = g_device->CreateTexture2D(&desc, nullptr, &t->ms_tex);
+    if (SUCCEEDED(hr)) {
+        hr = depth ? g_device->CreateDepthStencilView(t->ms_tex, nullptr, &t->ms_dsv)
+                   : g_device->CreateRenderTargetView(t->ms_tex, nullptr, &t->ms_rtv);
+    }
+    if (FAILED(hr)) {
+        Log("d3d11: %ux anti-aliasing twin %ux%u failed (%08lX)\n", samples, t->width, t->height, hr);
+        ReleaseTwin(t);
+        return false;
+    }
+    t->ms_samples = samples;
+    if (depth) {
+        g_ctx->ClearDepthStencilView(t->ms_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    } else {
+        t->single_newer = true;  // the twin starts from the target's picture
+    }
+    return true;
+}
+
+// The twin's drawing into the target itself (before anything else reads or
+// writes the target).
+void Resolve(GpuTexture* t) {
+    if (t && t->ms_tex && t->ms_newer && t->kind == GpuKind::RenderTarget) {
+        g_ctx->ResolveSubresource(t->tex, 0, t->ms_tex, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+        t->ms_newer = false;
+    }
+}
+
+// The target itself was written (after Resolve): the twin is out of date.
+void Touched(GpuTexture* t) {
+    if (t && t->ms_tex) {
+        t->single_newer = true;
+    }
+}
+
+// The target's picture into the twin, before drawing into the twin.
+void BringTwinUp(GpuTexture* t) {
+    if (!t->ms_rtv || !t->single_newer || !t->srv) {
+        return;
+    }
+    const RECT all = {0, 0, static_cast<LONG>(t->width), static_cast<LONG>(t->height)};
+    const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    g_ctx->OMSetRenderTargets(1, &t->ms_rtv, nullptr);
+    SetViewport(t->width, t->height);
+    g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
+    g_ctx->PSSetShaderResources(0, 1, &t->srv);
+    g_ctx->PSSetSamplers(0, 1, &g_smp_point);
+    DrawQuad(all, t->width, t->height, uv, nullptr, 0.0f);
+    UnbindTextures();
+    Invalidate();
+    t->single_newer = false;
+}
+
+// Samples for a draw into s->target (0: draw into the target itself):
+// missions only, with the enhanced look, into a render target that has a
+// depth buffer of its size (the 3D picture) or already has a twin.
+UINT DrawSamples(const DrawState* s) {
+    const UINT want = mw4hdtex::Antialias();
+    GpuTexture* rt = s->target;
+    if (want < 2 || !rt || rt->kind != GpuKind::RenderTarget || mw4ddraw::ShellMode() != 0) {
+        return 0;
+    }
+    if (s->depth && (s->depth->width != rt->width || s->depth->height != rt->height)) {
+        return 0;
+    }
+    if (!s->depth && !rt->ms_tex) {
+        return 0;
+    }
+    return SupportedSamples(want);
 }
 
 // ---------------------------------------------------------------------------
@@ -823,6 +1306,217 @@ struct Vertex {  // FVF 0x1C4
 #pragma pack(pop)
 static_assert(sizeof(Vertex) == 32, "vertex layout");
 
+// ---------------------------------------------------------------------------
+// [debug] light_fit (issue #71 experiment, normal mapping): the game lights
+// its vertices itself (brightness = ambient + sun . normal, Blade's lit
+// formats) and hands over screen positions. Each mission frame the sun is
+// fitted back: view-space triangle normals from screen x, y and 1 / rhw (the
+// game's fixed 90-degree horizontal field of view, 4:3 vertical), least
+// squares over the vertex-lit triangles; "up" from the unlit ground. Logged
+// every 60 frames; the picture is not changed. The sun's height above the
+// ground (asin of sun . up) must hold still while the camera turns.
+// ---------------------------------------------------------------------------
+
+struct LightFitSums {
+    double ata[4][4];
+    double aty[4];
+    double yy;
+    long tris;
+    long draws;
+    double up[3];      // area-weighted normals of the composited ground tiles
+    double up_all[3];  // of every unlit triangle (when no ground tile is drawn)
+};
+LightFitSums g_lf{};
+double g_lf_prev[4] = {};
+bool g_lf_have_prev = false;
+unsigned g_lf_frames = 0;
+// The sun smoothed over frames whose fit explains enough (r2 >= 0.4).
+double g_lf_smooth[3] = {};
+bool g_lf_have_smooth = false;
+
+bool ViewPos(const Vertex& v, double w, double h, double out[3]) {
+    if (!(v.rhw > 1e-8f)) {
+        return false;
+    }
+    const double z = 1.0 / v.rhw;
+    out[0] = (v.x - w * 0.5) * z / (w * 0.5);
+    out[1] = -(v.y - h * 0.5) * z / (h / 1.5);
+    out[2] = z;
+    return true;
+}
+
+double Brightness(DWORD c) {
+    return (((c >> 16) & 255) + ((c >> 8) & 255) + (c & 255)) / (3.0 * 255.0);
+}
+
+void LightFitDraw(const DrawState* s, const Vertex* v, DWORD count, const WORD* idx, DWORD icount) {
+    const DWORD n = idx ? icount : count;
+    if (n < 3 || !s->target) {
+        return;
+    }
+    const DWORD first = v[idx ? idx[0] : 0].diffuse & 0xFFFFFF;
+    bool lit = false;
+    for (DWORD i = 0; i < n && !lit; ++i) {
+        const DWORD k = idx ? idx[i] : i;
+        lit = k < count && (v[k].diffuse & 0xFFFFFF) != first;
+    }
+    const double w = s->target->width, h = s->target->height;
+    long used = 0;
+    for (DWORD t = 0; t + 2 < n; t += 3) {
+        double p[3][3];
+        double y = 0;
+        bool ok = true;
+        for (int k = 0; k < 3 && ok; ++k) {
+            const DWORD i = idx ? idx[t + k] : t + k;
+            ok = i < count && ViewPos(v[i], w, h, p[k]);
+            if (ok) {
+                y += Brightness(v[i].diffuse) / 3.0;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        const double e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
+        const double e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+        double nrm[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+                         e1[0] * e2[1] - e1[1] * e2[0]};
+        const double len = std::sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+        if (len < 1e-9) {
+            continue;
+        }
+        const double c[3] = {p[0][0] + p[1][0] + p[2][0], p[0][1] + p[1][1] + p[2][1],
+                             p[0][2] + p[1][2] + p[2][2]};
+        const double sign = (nrm[0] * c[0] + nrm[1] * c[1] + nrm[2] * c[2]) > 0 ? -1.0 : 1.0;
+        for (double& x : nrm) {
+            x *= sign / len;
+        }
+        if (!lit) {
+            const bool ground = s->texture[0] && s->texture[0]->hd_terrain;
+            for (int k = 0; k < 3; ++k) {
+                g_lf.up_all[k] += nrm[k] * len;
+                if (ground) {
+                    g_lf.up[k] += nrm[k] * len;
+                }
+            }
+            continue;
+        }
+        // Faces the last fit puts in the shade carry no sun term (the clamp).
+        if (g_lf_have_prev &&
+            nrm[0] * g_lf_prev[1] + nrm[1] * g_lf_prev[2] + nrm[2] * g_lf_prev[3] <= 0) {
+            continue;
+        }
+        const double x[4] = {1.0, nrm[0], nrm[1], nrm[2]};
+        for (int r = 0; r < 4; ++r) {
+            for (int q = 0; q < 4; ++q) {
+                g_lf.ata[r][q] += x[r] * x[q];
+            }
+            g_lf.aty[r] += x[r] * y;
+        }
+        g_lf.yy += y * y;
+        ++used;
+    }
+    if (used) {
+        ++g_lf.draws;
+        g_lf.tris += used;
+    }
+}
+
+void LightFitFrame() {
+    ++g_lf_frames;
+    if (g_lf.tris >= 50) {
+        double a[4][5];
+        for (int r = 0; r < 4; ++r) {
+            for (int q = 0; q < 4; ++q) {
+                a[r][q] = g_lf.ata[r][q];
+            }
+            a[r][4] = g_lf.aty[r];
+        }
+        bool ok = true;
+        for (int col = 0; col < 4 && ok; ++col) {
+            int piv = col;
+            for (int r = col + 1; r < 4; ++r) {
+                if (std::fabs(a[r][col]) > std::fabs(a[piv][col])) {
+                    piv = r;
+                }
+            }
+            if (std::fabs(a[piv][col]) < 1e-9) {
+                ok = false;
+                break;
+            }
+            for (int q = 0; q < 5; ++q) {
+                std::swap(a[col][q], a[piv][q]);
+            }
+            for (int r = 0; r < 4; ++r) {
+                if (r != col) {
+                    const double f = a[r][col] / a[col][col];
+                    for (int q = col; q < 5; ++q) {
+                        a[r][q] -= f * a[col][q];
+                    }
+                }
+            }
+        }
+        if (ok) {
+            double sol[4];
+            for (int r = 0; r < 4; ++r) {
+                sol[r] = a[r][4] / a[r][r];
+            }
+            double fit = 0;  // sol' A'A sol - 2 sol' A'y + y'y
+            for (int r = 0; r < 4; ++r) {
+                for (int q = 0; q < 4; ++q) {
+                    fit += sol[r] * g_lf.ata[r][q] * sol[q];
+                }
+                fit -= 2 * sol[r] * g_lf.aty[r];
+            }
+            const double sse = fit + g_lf.yy;
+            const double nn = static_cast<double>(g_lf.tris);
+            const double mean = g_lf.aty[0] / nn;
+            const double sst = g_lf.yy - nn * mean * mean;
+            const double r2 = sst > 1e-12 ? 1.0 - sse / sst : 0.0;
+            memcpy(g_lf_prev, sol, sizeof(sol));
+            g_lf_have_prev = true;
+            const double k = std::sqrt(sol[1] * sol[1] + sol[2] * sol[2] + sol[3] * sol[3]);
+            if (r2 >= 0.4 && k > 1e-6) {
+                for (int q = 0; q < 3; ++q) {
+                    const double d = sol[q + 1] / k;
+                    g_lf_smooth[q] = g_lf_have_smooth ? g_lf_smooth[q] * 0.9 + d * 0.1 : d;
+                }
+                g_lf_have_smooth = true;
+            }
+            const double gl = std::sqrt(g_lf.up[0] * g_lf.up[0] + g_lf.up[1] * g_lf.up[1] +
+                                        g_lf.up[2] * g_lf.up[2]);
+            const bool from_ground = gl > 1e-9;
+            if (!from_ground) {
+                memcpy(g_lf.up, g_lf.up_all, sizeof(g_lf.up));
+            }
+            if (g_lf_frames % 60 == 0) {
+                const double ul = std::sqrt(g_lf.up[0] * g_lf.up[0] + g_lf.up[1] * g_lf.up[1] +
+                                            g_lf.up[2] * g_lf.up[2]);
+                double sm_elev = -99;
+                const double sl = std::sqrt(g_lf_smooth[0] * g_lf_smooth[0] + g_lf_smooth[1] * g_lf_smooth[1] +
+                                            g_lf_smooth[2] * g_lf_smooth[2]);
+                if (g_lf_have_smooth && sl > 1e-9 && ul > 1e-9) {
+                    const double d = (g_lf_smooth[0] * g_lf.up[0] + g_lf_smooth[1] * g_lf.up[1] +
+                                      g_lf_smooth[2] * g_lf.up[2]) / (sl * ul);
+                    sm_elev = std::asin(d < -1 ? -1 : d > 1 ? 1 : d) * 57.29578;
+                }
+                Log("light: smoothed sun height %.1f deg (up from %s)\n", sm_elev,
+                    from_ground ? "ground tiles" : "all unlit");
+                double elev = -99;
+                if (k > 1e-6 && ul > 1e-9) {
+                    const double d = (sol[1] * g_lf.up[0] + sol[2] * g_lf.up[1] + sol[3] * g_lf.up[2]) / (k * ul);
+                    elev = std::asin(d < -1 ? -1 : d > 1 ? 1 : d) * 57.29578;
+                }
+                Log("light: ambient %.3f sun %.3f dir (%.3f %.3f %.3f), up (%.2f %.2f %.2f), sun height %.1f deg, "
+                    "r2 %.3f, rms %.3f, %ld triangles in %ld draws\n",
+                    sol[0], k, k > 1e-6 ? sol[1] / k : 0, k > 1e-6 ? sol[2] / k : 0, k > 1e-6 ? sol[3] / k : 0,
+                    ul > 1e-9 ? g_lf.up[0] / ul : 0, ul > 1e-9 ? g_lf.up[1] / ul : 0, ul > 1e-9 ? g_lf.up[2] / ul : 0,
+                    elev, r2, std::sqrt(sse > 0 ? sse / nn : 0), g_lf.tris, g_lf.draws);
+            }
+        }
+    }
+    g_lf = LightFitSums{};
+}
+
 constexpr DWORD kGameFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1;
 
 // Stride of a flexible vertex format, or 0 when it is not pre-transformed.
@@ -857,6 +1551,7 @@ UINT FvfLayout(DWORD fvf, UINT* diffuse, UINT* specular, UINT* tex) {
 
 std::vector<Vertex> g_convert;
 std::vector<WORD> g_fan;
+bool g_draw_lit = false;  // this draw is lit per pixel (issue #71)
 
 const void* GameVertices(DWORD fvf, const void* vertices, DWORD count) {
     if (fvf == kGameFvf) {
@@ -900,15 +1595,32 @@ void LogOnce(const char* what, DWORD value) {
 }
 
 // Binds the device's pipeline for a draw. Returns false when it cannot draw.
-bool ApplyState(DrawState* s) {
+bool ApplyState(DrawState* s, bool* into_twin) {
     GpuTexture* rt = s->target;
+    *into_twin = false;
     if (!rt || !rt->rtv) {
         return false;
     }
+    // A render target sampled as a texture: its twin's drawing first.
+    for (int stage = 0; stage < 2; ++stage) {
+        if (s->texture[stage] && s->texture[stage] != rt) {
+            Resolve(s->texture[stage]);
+        }
+    }
+    ID3D11RenderTargetView* rtv = rt->rtv;
     ID3D11DepthStencilView* dsv = s->depth ? s->depth->dsv : nullptr;
-    if (g_bound.rtv != rt->rtv || g_bound.dsv != dsv) {
-        g_ctx->OMSetRenderTargets(1, &rt->rtv, dsv);
-        g_bound.rtv = rt->rtv;
+    const UINT samples = DrawSamples(s);
+    if (samples && EnsureTwin(rt, samples) && (!s->depth || EnsureTwin(s->depth, samples))) {
+        BringTwinUp(rt);
+        rtv = rt->ms_rtv;
+        dsv = s->depth ? s->depth->ms_dsv : nullptr;
+        *into_twin = true;
+    } else {
+        Resolve(rt);
+    }
+    if (g_bound.rtv != rtv || g_bound.dsv != dsv) {
+        g_ctx->OMSetRenderTargets(1, &rtv, dsv);
+        g_bound.rtv = rtv;
         g_bound.dsv = dsv;
     }
     if (g_bound.vp_w != rt->width || g_bound.vp_h != rt->height) {
@@ -932,7 +1644,16 @@ bool ApplyState(DrawState* s) {
         g_bound.depth = nullptr;
         g_bound.raster = nullptr;
     }
-    const float frame[4] = {static_cast<float>(rt->width), static_cast<float>(rt->height), 0, 0};
+    float frame[8] = {static_cast<float>(rt->width), static_cast<float>(rt->height), 0, 0, 0, 0, 0, 0};
+    {
+        mw4fx::FrameLight fl;
+        if (g_draw_lit && mw4fx::GetFrameLight(&fl) && fl.fx != 0.0f && fl.fy != 0.0f) {
+            frame[4] = fl.fx;
+            frame[5] = fl.fy;
+            frame[6] = fl.cx;
+            frame[7] = fl.cy;
+        }
+    }
     if (memcmp(frame, g_bound.frame, sizeof(frame)) != 0) {
         g_ctx->UpdateSubresource(g_cb_frame, 0, nullptr, frame, 0, 0);
         memcpy(g_bound.frame, frame, sizeof(frame));
@@ -957,11 +1678,6 @@ bool ApplyState(DrawState* s) {
         g_ctx->PSSetShader(ps, nullptr, 0);
         g_bound.ps = ps;
     }
-    ID3D11BlendState* blend = BlendFor(*s);
-    if (blend != g_bound.blend) {
-        g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
-        g_bound.blend = blend;
-    }
     ID3D11DepthStencilState* depth = DepthFor(*s);
     if (depth != g_bound.depth) {
         g_ctx->OMSetDepthStencilState(depth, 0);
@@ -978,8 +1694,17 @@ bool ApplyState(DrawState* s) {
         float tfactor[4];
         float fog[4];
         int misc[4];
+        float tone[4];
+        int misc2[4];
+        float lsun[4];
+        float lcol[4];
+        float lamb[4];
+        float lrelief[4];
+        float lpt[16][4];
+        float lsm[4][4];
     } c{};
-    static_assert(sizeof(c) == 112, "stage constants");
+    static_assert(sizeof(c) == 528, "stage constants");
+    static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
     const DWORD* t1 = s->tss[1];
     c.s0c[0] = static_cast<int>(t0[D3DTSS_COLOROP]);
@@ -1003,11 +1728,103 @@ bool ApplyState(DrawState* s) {
             c.misc[0] = 0;  // ALWAYS
         }
         c.misc[1] = static_cast<int>(s->rs[D3DRENDERSTATE_ALPHAREF] & 0xFF);
+        // A cut-out sprite's upscaled copy (issue #69) keeps a smooth alpha on
+        // every level: cut at one half, its outline is a curve at any
+        // distance (with the game's "more than 0" the soft rim would show).
+        const GpuTexture* t0tex = s->texture[0];
+        if (c.misc[0] != 0 && t0tex && t0tex->hd && t0tex->hd_cutout && mw4hdtex::Enhanced() && !g_flat_icon) {
+            c.misc[0] = D3DCMP_GREATEREQUAL;
+            c.misc[1] = 128;
+        }
+    }
+    for (int stage = 0; stage < 2; ++stage) {
+        const GpuTexture* tx = s->texture[stage];
+        const bool toned = tx && tx->hd && mw4hdtex::Enhanced() && !g_flat_icon;
+        c.tone[stage * 2] = toned ? tx->hd_gain : 1.0f;
+        c.tone[stage * 2 + 1] = toned ? tx->hd_gamma : 1.0f;
     }
     c.misc[2] = s->rs[D3DRENDERSTATE_FOGENABLE] ? 1 : 0;
     c.misc[3] = s->rs[D3DRENDERSTATE_SPECULARENABLE] ? 1 : 0;
     if (s->rs[D3DRENDERSTATE_FOGENABLE] && s->rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE) {
         LogOnce("table fog mode (not emulated)", s->rs[D3DRENDERSTATE_FOGTABLEMODE]);
+    }
+    // Anti-aliasing (issue #71): an alpha-tested cut-out in the 3D picture
+    // (depth on, no blending; "more than" the reference) drawn as coverage
+    // of the multisampled twin, so its outline is smooth.
+    const bool cut = c.misc[0] == D3DCMP_GREATER || c.misc[0] == D3DCMP_GREATEREQUAL ||
+                     (c.misc[0] == D3DCMP_NOTEQUAL && c.misc[1] == 0);
+    c.misc2[0] = *into_twin && g_blend_a2c && cut && !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+                         s->rs[D3DRENDERSTATE_ZENABLE] && s->depth
+                     ? 1
+                     : 0;
+    // An upscaled 1-bit mask (lattices, railings) drawn as coverage: its
+    // levels blended (linear mips, below) and cut at one half, the mask's
+    // own edge. With the game's "not 0" on stepped mip levels the outline
+    // crept along thin bars as the view moved (owner, 2026-12-09: "like an
+    // escalator" on the oil rig's derrick).
+    const GpuTexture* mask_tex = s->texture[0];
+    const bool a2c_mask = c.misc2[0] && mask_tex && mask_tex->hd && mw4hdtex::Enhanced() && !g_flat_icon &&
+                          mask_tex->hd_alpha && !mask_tex->hd_cutout;
+    if (a2c_mask) {
+        c.misc[1] = 128;
+    }
+    if (g_draw_lit) {
+        mw4fx::FrameLight light;
+        if (mw4fx::GetFrameLight(&light)) {
+            memcpy(c.lsun, light.to_sun, sizeof(float) * 3);
+            c.lsun[3] = 1.0f;
+            memcpy(c.lcol, light.sun, sizeof(float) * 3);
+            c.lcol[3] = light.shadow;
+            memcpy(c.lamb, light.ambient, sizeof(float) * 3);
+            mw4fx::PointLight pts[mw4fx::kMaxPointLights];
+            const int np = mw4fx::GetPointLights(pts);
+            c.lrelief[2] = static_cast<float>(np);
+            if (light.shm_on) {
+                ID3D11ShaderResourceView* sv = mw4fx::ShadowMapView();
+                UINT sw = 0, sh = 0;
+                mw4fx::ShadowMapSize(&sw, &sh);
+                if (sv && sw && sh) {
+                    memcpy(c.lsm[0], light.shm, sizeof(float) * 4);
+                    memcpy(c.lsm[1], light.v2w[0], sizeof(float) * 4);
+                    memcpy(c.lsm[2], light.v2w[1], sizeof(float) * 4);
+                    c.lsm[3][0] = 1.0f;
+                    c.lsm[3][1] = light.cell;
+                    c.lsm[3][2] = 1.0f / sw;
+                    c.lsm[3][3] = 1.0f / sh;
+                    if (g_bound.shadow_map != sv) {
+                        g_ctx->PSSetShaderResources(3, 1, &sv);
+                        g_ctx->PSSetSamplers(2, 1, &g_smp_linear);
+                        g_bound.shadow_map = sv;
+                    }
+                }
+            }
+            c.lrelief[3] = static_cast<float>(mw4fx::DebugView());
+            for (int q = 0; q < np; ++q) {
+                memcpy(c.lpt[2 * q], pts[q].pos, sizeof(float) * 3);
+                c.lpt[2 * q][3] = pts[q].outer;
+                memcpy(c.lpt[2 * q + 1], pts[q].color, sizeof(float) * 3);
+                c.lpt[2 * q + 1][3] = pts[q].inner;
+            }
+            GpuTexture* t0n = s->texture[0];
+            const float relief = mw4fx::Relief();
+            if (t0n && t0n->hd && !t0n->hd_normal && !t0n->hd_normal_tried && relief != 0.0f) {
+                mw4hdtex::WantNormal(t0n);
+            }
+            if (t0n && t0n->hd_normal && relief != 0.0f) {
+                c.lrelief[0] = relief;
+                c.lrelief[1] = 1.0f;
+                if (g_bound.normal != t0n->hd_normal) {
+                    ID3D11ShaderResourceView* nv = t0n->hd_normal;
+                    g_ctx->PSSetShaderResources(2, 1, &nv);
+                    g_bound.normal = nv;
+                }
+            }
+        }
+    }
+    ID3D11BlendState* blend = c.misc2[0] ? g_blend_a2c : BlendFor(*s);
+    if (blend != g_bound.blend) {
+        g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+        g_bound.blend = blend;
     }
     if (memcmp(&c, g_bound.stages, sizeof(c)) != 0) {
         g_ctx->UpdateSubresource(g_cb_stages, 0, nullptr, &c, 0, 0);
@@ -1016,15 +1833,57 @@ bool ApplyState(DrawState* s) {
 
     for (int stage = 0; stage < 2; ++stage) {
         GpuTexture* tex = s->texture[stage];
-        ID3D11ShaderResourceView* srv = (tex && tex->srv) ? tex->srv : g_white.srv;
+        bool hd = false;
+        ID3D11ShaderResourceView* srv = tex ? mw4hdtex::Pick(tex, &hd) : nullptr;
+        if (tex && g_flat_icon && hd) {
+            srv = tex->srv;
+            hd = false;
+        }
+        if (stage == 0 && g_shadow_srv) {
+            srv = g_shadow_srv;
+        }
+        if (!srv) {
+            srv = g_white.srv;
+            hd = false;
+        }
         if (tex && tex == s->target) {
             srv = g_white.srv;  // cannot sample the target being drawn
+            hd = false;
         }
         if (srv != g_bound.srv[stage]) {
             g_ctx->PSSetShaderResources(stage, 1, &srv);
             g_bound.srv[stage] = srv;
         }
-        ID3D11SamplerState* smp = SamplerFor(s->tss[stage]);
+        // An upscaled copy (issue #69) has a mip chain even where the game's
+        // texture had none; without mips the larger picture would shimmer
+        // more than the original at a distance. Cut-outs (alpha) step
+        // between levels (their alpha is re-thresholded per level), so their
+        // edges stay as hard as the original's.
+        ID3D11SamplerState* smp;
+        const DWORD mip = s->tss[stage][D3DTSS_MIPFILTER];
+        const bool aniso = tex && mw4hdtex::Enhanced();
+        const float terrain_bias = hd && tex->hd_terrain ? mw4hdtex::TerrainLodBias() : 0.0f;
+        if (hd && (mip == D3DTFP_NONE || mip == 0 || tex->hd_alpha || tex->hd_cutout || terrain_bias != 0.0f)) {
+            DWORD t[32];
+            memcpy(t, s->tss[stage], sizeof(t));
+            const bool smooth_mask = stage == 0 && a2c_mask;  // drawn as coverage (above)
+            t[D3DTSS_MIPFILTER] = tex->hd_alpha && !tex->hd_cutout && !smooth_mask ? D3DTFP_POINT : D3DTFP_LINEAR;
+            t[D3DTSS_MAXMIPLEVEL] = 0;
+            if (tex->hd_cutout || smooth_mask) {
+                t[D3DTSS_MAGFILTER] = D3DTFG_LINEAR;
+                t[D3DTSS_MINFILTER] = D3DTFN_LINEAR;
+            }
+            if (terrain_bias != 0.0f) {
+                // Composited terrain (issue #69): the fine detail of the 4x
+                // tile fades out with distance (owner, 2026-12-04: the middle
+                // distance read as noisy next to the original).
+                const float b = AsFloat(t[D3DTSS_MIPMAPLODBIAS]) + terrain_bias;
+                memcpy(&t[D3DTSS_MIPMAPLODBIAS], &b, sizeof(b));
+            }
+            smp = SamplerFor(t, aniso && (!tex->hd_alpha || tex->hd_cutout || smooth_mask));
+        } else {
+            smp = SamplerFor(s->tss[stage], aniso && !(hd && tex->hd_alpha));
+        }
         if (smp != g_bound.smp[stage]) {
             g_ctx->PSSetSamplers(stage, 1, &smp);
             g_bound.smp[stage] = smp;
@@ -1077,8 +1936,8 @@ bool RenderInit() {
     if (!CreateShaders()) {
         return false;
     }
-    g_cb_frame = MakeConstantBuffer(16);
-    g_cb_stages = MakeConstantBuffer(112);
+    g_cb_frame = MakeConstantBuffer(32);
+    g_cb_stages = MakeConstantBuffer(528);
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
     if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||
@@ -1187,7 +2046,23 @@ bool CreateGpuTexture(GpuKind kind, UINT width, UINT height, UINT levels, GpuTex
     return true;
 }
 
+ID3D11Device* RenderDevice() { return g_device; }
+
+void ForgetBound(ID3D11ShaderResourceView* srv) {
+    for (int i = 0; i < 2; ++i) {
+        if (srv && g_bound.srv[i] == srv) {
+            ID3D11ShaderResourceView* none = nullptr;
+            g_ctx->PSSetShaderResources(i, 1, &none);
+            g_bound.srv[i] = nullptr;
+        }
+    }
+}
+
 void ReleaseGpuTexture(GpuTexture* t) {
+    mw4hdtex::OnRelease(t);
+    if (g_ctx) {
+        ReleaseTwin(t);
+    }
     if (g_ctx && (t->rtv || t->dsv || t->srv)) {
         // Do not leave a released view bound.
         if ((t->rtv && g_bound.rtv == t->rtv) || (t->dsv && g_bound.dsv == t->dsv)) {
@@ -1214,6 +2089,8 @@ void UploadBgra(GpuTexture* t, UINT level, const RECT* rect, const void* pixels,
     if (!t->tex || level >= t->levels) {
         return;
     }
+    Resolve(t);
+    Touched(t);
     const UINT lw = (t->width >> level) ? (t->width >> level) : 1;
     const UINT lh = (t->height >> level) ? (t->height >> level) : 1;
     D3D11_BOX box{0, 0, 0, lw, lh, 1};
@@ -1234,6 +2111,7 @@ bool ReadBgra(GpuTexture* t, void* pixels, UINT pitch) {
     if (!t->tex || t->kind == GpuKind::Depth) {
         return false;
     }
+    Resolve(t);
     // One staging texture, kept while reads keep the same size (the menu
     // present and the HD movie snapshots read the 800x600 frame often).
     static ID3D11Texture2D* staging = nullptr;
@@ -1282,6 +2160,9 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
     if (IsRectEmpty(&dr)) {
         return;
     }
+    Resolve(src);
+    Resolve(dst);
+    Touched(dst);
     const float uv[4] = {static_cast<float>(src_rect.left) / src->width,
                          static_cast<float>(src_rect.top) / src->height,
                          static_cast<float>(src_rect.right) / src->width,
@@ -1299,6 +2180,322 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
     Invalidate();
 }
 
+ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
+                                      ID3D11ShaderResourceView* base, UINT size,
+                                      ID3D11ShaderResourceView* game, UINT game_size,
+                                      const float* offset, unsigned long long* bytes) {
+    if (!g_ready || !g_ps_camo || !camo || !base || size == 0) {
+        return nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = size;
+    desc.Height = size;
+    desc.MipLevels = 0;  // the full chain, filled by GenerateMips
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &tex))) {
+        return nullptr;
+    }
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = desc.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rd.Texture2D.MipSlice = 0;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(g_device->CreateRenderTargetView(tex, &rd, &rtv)) ||
+        FAILED(g_device->CreateShaderResourceView(tex, nullptr, &srv))) {
+        if (rtv) {
+            rtv->Release();
+        }
+        tex->Release();
+        return nullptr;
+    }
+    const float opaque[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    g_ctx->ClearRenderTargetView(rtv, opaque);
+    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    SetViewport(size, size);
+    g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_camo, nullptr, 0);
+    ID3D11ShaderResourceView* views[3] = {camo, base, game};
+    g_ctx->PSSetShaderResources(0, 3, views);
+    // Mip levels needed (the comparison at the game's size): the repeating
+    // sampler, which has them (the plain linear one stops at level 0).
+    ID3D11SamplerState* lin = g_smp_wrap ? g_smp_wrap : g_smp_linear;
+    ID3D11SamplerState* smp[2] = {lin, lin};
+    g_ctx->PSSetSamplers(0, 2, smp);
+    const RECT all = {0, 0, static_cast<LONG>(size), static_cast<LONG>(size)};
+    const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    // Where the game's skin differs from base + camouflage by more than
+    // 0.10..0.20 (the upscale itself stays well inside that), it is kept.
+    float lod = 0.0f;
+    for (UINT s2 = game_size; game && s2 && s2 < size; s2 *= 2) {
+        lod += 1.0f;
+    }
+    const float decal[4] = {lod, 0.10f, 0.20f, game && game_size ? 1.0f : 0.0f};
+    // The game's per-channel offset of this skin (0..255), applied to the
+    // painted picture so it is as dark or light as the game's.
+    float off[3] = {0, 0, 0};
+    for (int k = 0; k < 3 && offset; ++k) {
+        off[k] = offset[k] / 255.0f;
+    }
+    DrawQuad(all, size, size, uv, decal, 0.0f, off);
+    ID3D11ShaderResourceView* none3[3] = {};
+    g_ctx->PSSetShaderResources(0, 3, none3);
+    UnbindTextures();
+    ID3D11RenderTargetView* none = nullptr;
+    g_ctx->OMSetRenderTargets(1, &none, nullptr);
+    Invalidate();
+    g_ctx->GenerateMips(srv);
+    rtv->Release();
+    tex->Release();
+    *bytes = static_cast<unsigned long long>(size) * size * 4 * 4 / 3;
+    return srv;
+}
+
+// The composited tile (hd, size across, with mips) on the game's own colours
+// (ps_tmatch): the game's tile (32-bit BGRA, game_w across) reduced to match_px (64 by default),
+// the resolution of the baked level-1 page and of the far pages' colour
+// (tools/hdtextures/compost_pages.py --match-page), so near and far agree.
+ID3D11ShaderResourceView* MatchTerrain(ID3D11ShaderResourceView* hd, UINT size, const BYTE* game, int game_w,
+                                       int match_px) {
+    if (!g_ps_tmatch || !g_smp_clamp_mip || !g_smp_linear) {
+        return nullptr;
+    }
+    // match_px: 64 (compost.txt 'match 1', the far pages' scale); 128 with
+    // 'match 2' (2026-12-10, Griffon Base: the original asphalt's grime
+    // blotches are finer than 4 units and were lost at 64).
+    const int want = match_px > 0 ? match_px : 64;
+    const int low = game_w < want ? game_w : want;
+    const int k = game_w / low;
+    if (k * low != game_w || size % static_cast<UINT>(low) != 0) {
+        return nullptr;
+    }
+    float level = 0.0f;
+    for (UINT s = size; s > static_cast<UINT>(low); s /= 2) {
+        level += 1.0f;
+    }
+    if ((static_cast<UINT>(low) << static_cast<int>(level)) != size) {
+        return nullptr;  // the mip chain would not line up with the reduced tile
+    }
+    // The game's tile box-reduced, 16 bits a channel (RGBA).
+    std::vector<uint16_t> px(static_cast<size_t>(low) * low * 4);
+    for (int y = 0; y < low; ++y) {
+        for (int x = 0; x < low; ++x) {
+            unsigned sum[3] = {0, 0, 0};
+            for (int j = 0; j < k; ++j) {
+                const BYTE* row = game + (static_cast<size_t>(y * k + j) * game_w + x * k) * 4;
+                for (int i = 0; i < k; ++i) {
+                    sum[0] += row[i * 4 + 2];
+                    sum[1] += row[i * 4 + 1];
+                    sum[2] += row[i * 4];
+                }
+            }
+            uint16_t* o = &px[(static_cast<size_t>(y) * low + x) * 4];
+            for (int c = 0; c < 3; ++c) {
+                o[c] = static_cast<uint16_t>((sum[c] * 257u + (k * k) / 2) / (k * k));
+            }
+            o[3] = 0xFFFF;
+        }
+    }
+    D3D11_TEXTURE2D_DESC ld{};
+    ld.Width = ld.Height = static_cast<UINT>(low);
+    ld.MipLevels = 1;
+    ld.ArraySize = 1;
+    ld.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+    ld.SampleDesc.Count = 1;
+    ld.Usage = D3D11_USAGE_IMMUTABLE;
+    ld.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{px.data(), static_cast<UINT>(low) * 8, 0};
+    ID3D11Texture2D* gtex = nullptr;
+    ID3D11ShaderResourceView* gsrv = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&ld, &init, &gtex)) ||
+        FAILED(g_device->CreateShaderResourceView(gtex, nullptr, &gsrv))) {
+        if (gtex) {
+            gtex->Release();
+        }
+        return nullptr;
+    }
+    gtex->Release();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = size;
+    desc.MipLevels = 0;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = desc.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &tex)) ||
+        FAILED(g_device->CreateRenderTargetView(tex, &rd, &rtv)) ||
+        FAILED(g_device->CreateShaderResourceView(tex, nullptr, &srv))) {
+        if (rtv) {
+            rtv->Release();
+        }
+        if (tex) {
+            tex->Release();
+        }
+        gsrv->Release();
+        return nullptr;
+    }
+    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    SetViewport(size, size);
+    g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_tmatch, nullptr, 0);
+    ID3D11ShaderResourceView* views[2] = {hd, gsrv};
+    g_ctx->PSSetShaderResources(0, 2, views);
+    ID3D11SamplerState* smp[2] = {g_smp_clamp_mip, g_smp_linear};
+    g_ctx->PSSetSamplers(0, 2, smp);
+    const RECT all = {0, 0, static_cast<LONG>(size), static_cast<LONG>(size)};
+    const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    const float c[4] = {level, static_cast<float>(low), 0.0f, 0.0f};
+    DrawQuad(all, size, size, uv, c, 0.0f);
+    ID3D11ShaderResourceView* none2[2] = {};
+    g_ctx->PSSetShaderResources(0, 2, none2);
+    UnbindTextures();
+    ID3D11RenderTargetView* none = nullptr;
+    g_ctx->OMSetRenderTargets(1, &none, nullptr);
+    Invalidate();
+    g_ctx->GenerateMips(srv);
+    rtv->Release();
+    tex->Release();
+    gsrv->Release();
+    return srv;
+}
+
+ID3D11ShaderResourceView* ComposeTerrain(const CompostDraw* draws, size_t count, float tile_x,
+                                         float tile_y, float tile_units, UINT size,
+                                         unsigned long long* bytes, const BYTE* game, int game_w, int match_px) {
+    if (!g_ready || !g_ps_compost || !g_blend_over_rgb || !g_blend_mul_rgb || !g_blend_add_rgb || !g_smp_wrap ||
+        size == 0) {
+        return nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = size;
+    desc.Height = size;
+    desc.MipLevels = 0;  // the full chain, filled by GenerateMips
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &tex))) {
+        return nullptr;
+    }
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = desc.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(g_device->CreateRenderTargetView(tex, &rd, &rtv)) ||
+        FAILED(g_device->CreateShaderResourceView(tex, nullptr, &srv))) {
+        if (rtv) {
+            rtv->Release();
+        }
+        tex->Release();
+        return nullptr;
+    }
+    const float opaque[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    g_ctx->ClearRenderTargetView(rtv, opaque);
+    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    SetViewport(size, size);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_compost, nullptr, 0);
+    ID3D11SamplerState* smp[2] = {g_smp_wrap, g_smp_linear};
+    g_ctx->PSSetSamplers(0, 2, smp);
+    const float scale = size / tile_units;  // output texels per map unit
+    for (size_t i = 0; i < count; ++i) {
+        const CompostDraw& d = draws[i];
+        // The step's part of the tile, in map units and output texels.
+        const float x0 = d.x0 > tile_x ? d.x0 : tile_x;
+        const float y0 = d.y0 > tile_y ? d.y0 : tile_y;
+        const float x1 = d.x1 < tile_x + tile_units ? d.x1 : tile_x + tile_units;
+        const float y1 = d.y1 < tile_y + tile_units ? d.y1 : tile_y + tile_units;
+        if (x1 <= x0 || y1 <= y0 || (!d.colour && d.kind != 6)) {
+            continue;
+        }
+        RECT r = {static_cast<LONG>((x0 - tile_x) * scale), static_cast<LONG>((y0 - tile_y) * scale),
+                  static_cast<LONG>((x1 - tile_x) * scale + 0.999f),
+                  static_cast<LONG>((y1 - tile_y) * scale + 0.999f)};
+        // uv = map units at the rect's texel edges (the rect is whole texels).
+        const float uv[4] = {tile_x + r.left / scale, tile_y + r.top / scale, tile_x + r.right / scale,
+                             tile_y + r.bottom / scale};
+        float color[4] = {0, 0, 0, 0};
+        // depth.x: 1 / map units for the light (its rect spans the map, so
+        // 1 / d.x1; smaller maps are 2048..6144 across, issue #81).
+        float depth[4] = {d.kind == 2 ? 1.0f / d.x1 : 0.0f, d.offset, static_cast<float>(d.kind),
+                          static_cast<float>(d.flags)};
+        float extra[4] = {d.cox, d.coy, d.cpx > 0 ? 1.0f / d.cpx : 1.0f / 256, d.cpy > 0 ? 1.0f / d.cpy : 1.0f / 256};
+        ID3D11ShaderResourceView* views[2] = {d.colour ? d.colour : g_white.srv, d.mask ? d.mask : g_white.srv};
+        if (d.kind == 2 || d.kind == 6) {
+            memcpy(color, d.tint, sizeof(d.tint));
+            g_ctx->OMSetBlendState(d.kind == 2 ? g_blend_mul_rgb : g_blend_add_rgb, nullptr, 0xFFFFFFFF);
+        } else if (d.kind == 5 || d.kind == 7) {
+            color[0] = d.mx0;
+            color[1] = d.my0;
+            color[2] = 1.0f / (d.mx1 - d.mx0);
+            color[3] = 1.0f / (d.my1 - d.my0);
+            g_ctx->OMSetBlendState(d.kind == 5 ? g_blend_mul_rgb : g_blend_add_rgb, nullptr, 0xFFFFFFFF);
+        } else {
+            color[0] = d.mx0;
+            color[1] = d.my0;
+            color[2] = 1.0f / (d.mx1 - d.mx0);
+            color[3] = 1.0f / (d.my1 - d.my0);
+            g_ctx->OMSetBlendState(d.kind == 0   ? g_blend_copy_rgb
+                                   : d.kind == 8 ? g_blend_mul_rgb
+                                                 : g_blend_over_rgb,
+                                   nullptr, 0xFFFFFFFF);
+        }
+        g_ctx->PSSetShaderResources(0, 2, views);
+        QuadConstants q{};
+        q.pos[0] = r.left * 2.0f / size - 1.0f;
+        q.pos[1] = 1.0f - r.top * 2.0f / size;
+        q.pos[2] = r.right * 2.0f / size - 1.0f;
+        q.pos[3] = 1.0f - r.bottom * 2.0f / size;
+        memcpy(q.uv, uv, sizeof(q.uv));
+        memcpy(q.color, color, sizeof(q.color));
+        memcpy(q.depth, depth, sizeof(q.depth));
+        memcpy(q.extra, extra, sizeof(q.extra));
+        g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
+        g_ctx->IASetInputLayout(nullptr);
+        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        g_ctx->VSSetShader(g_vs_quad, nullptr, 0);
+        g_ctx->VSSetConstantBuffers(1, 1, &g_cb_quad);
+        g_ctx->PSSetConstantBuffers(1, 1, &g_cb_quad);
+        g_ctx->RSSetState(g_raster_quad);
+        g_ctx->Draw(4, 0);
+    }
+    UnbindTextures();
+    ID3D11RenderTargetView* none = nullptr;
+    g_ctx->OMSetRenderTargets(1, &none, nullptr);
+    Invalidate();
+    g_ctx->GenerateMips(srv);
+    rtv->Release();
+    tex->Release();
+    *bytes = static_cast<unsigned long long>(size) * size * 4 * 4 / 3;
+    if (game && game_w > 0) {
+        if (ID3D11ShaderResourceView* matched = MatchTerrain(srv, size, game, game_w, match_px)) {
+            srv->Release();
+            srv = matched;
+        }
+    }
+    return srv;
+}
+
 void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb) {
     if (!dst->rtv) {
         return;
@@ -1313,8 +2510,16 @@ void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb) {
     if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(dst->width) &&
         r.bottom == static_cast<LONG>(dst->height)) {
         g_ctx->ClearRenderTargetView(dst->rtv, color);
+        if (dst->ms_rtv) {
+            // Cleared whole: both copies the same, nothing to copy over.
+            g_ctx->ClearRenderTargetView(dst->ms_rtv, color);
+            dst->ms_newer = false;
+            dst->single_newer = false;
+        }
         return;
     }
+    Resolve(dst);
+    Touched(dst);
     g_ctx->OMSetRenderTargets(1, &dst->rtv, nullptr);
     SetViewport(dst->width, dst->height);
     g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
@@ -1336,15 +2541,128 @@ void ClearDepth(GpuTexture* depth, const RECT* rect, float z) {
     if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(depth->width) &&
         r.bottom == static_cast<LONG>(depth->height)) {
         g_ctx->ClearDepthStencilView(depth->dsv, D3D11_CLEAR_DEPTH, z, 0);
+        if (depth->ms_dsv) {
+            g_ctx->ClearDepthStencilView(depth->ms_dsv, D3D11_CLEAR_DEPTH, z, 0);
+        }
         return;
     }
-    g_ctx->OMSetRenderTargets(0, nullptr, depth->dsv);
-    SetViewport(depth->width, depth->height);
-    g_ctx->OMSetBlendState(g_blend_none, nullptr, 0xFFFFFFFF);
-    g_ctx->OMSetDepthStencilState(g_depth_always, 0);
-    g_ctx->PSSetShader(g_ps_fill, nullptr, 0);
-    DrawQuad(r, depth->width, depth->height, nullptr, nullptr, z);
+    // The anti-aliasing twin (issue #71) too.
+    for (ID3D11DepthStencilView* view : {depth->dsv, depth->ms_dsv}) {
+        if (!view) {
+            continue;
+        }
+        g_ctx->OMSetRenderTargets(0, nullptr, view);
+        SetViewport(depth->width, depth->height);
+        g_ctx->OMSetBlendState(g_blend_none, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_depth_always, 0);
+        g_ctx->PSSetShader(g_ps_fill, nullptr, 0);
+        DrawQuad(r, depth->width, depth->height, nullptr, nullptr, z);
+    }
     Invalidate();
+}
+
+// The mouse in the pixels of the frame last presented. false: unknown, or
+// the frame is not scaled into the window (nothing to do for the cursor).
+bool MouseInFrame(float* mx, float* my) {
+    if (!g_present_hwnd || g_present_w <= 0 || g_present_h <= 0) {
+        return false;
+    }
+    const int vw = g_present_view.right - g_present_view.left;
+    const int vh = g_present_view.bottom - g_present_view.top;
+    POINT p{};
+    if (vw <= 0 || vh <= 0 || vh <= g_present_h || !GetCursorPos(&p) || !ScreenToClient(g_present_hwnd, &p)) {
+        return false;
+    }
+    *mx = static_cast<float>(p.x - g_present_view.left) * g_present_w / vw;
+    *my = static_cast<float>(p.y - g_present_view.top) * g_present_h / vh;
+    return true;
+}
+
+// A 'Mech shadow draw (issue #69): the game's 64x64 silhouette texture
+// (clamped, no copy from the pack) on ground triangles in the shadows'
+// vertex colour (white, alpha 0x66; measured 2026-12-04 with the trace).
+bool IsMechShadow(const DrawState* s, const Vertex& v) {
+    const GpuTexture* t = s->texture[0];
+    return t && !t->hd && t->width == 64 && t->height == 64 && v.diffuse == 0x66FFFFFF &&
+           s->tss[0][D3DTSS_ADDRESSU] == D3DTADDRESS_CLAMP && s->tss[0][D3DTSS_ADDRESSV] == D3DTADDRESS_CLAMP;
+}
+
+// The silhouette again at 256x256 with smooth edges (ps_shadow), once per
+// frame per shadow texture (the game redraws them as the 'Mechs move).
+ID3D11ShaderResourceView* SmoothShadow(GpuTexture* src) {
+    struct Copy {
+        const GpuTexture* src;
+        ID3D11Texture2D* tex;
+        ID3D11RenderTargetView* rtv;
+        ID3D11ShaderResourceView* srv;
+        unsigned frame;
+    };
+    static std::vector<Copy> copies;
+    constexpr UINT kSize = 256;
+    if (!g_ps_shadow || !src->srv) {
+        return nullptr;
+    }
+    Copy* c = nullptr;
+    for (Copy& e : copies) {
+        if (e.src == src) {
+            c = &e;
+        }
+    }
+    if (!c) {
+        if (copies.size() >= 64) {
+            // Shadows of 'Mechs that are gone: reuse the oldest.
+            c = &copies[0];
+            for (Copy& e : copies) {
+                if (e.frame < c->frame) {
+                    c = &e;
+                }
+            }
+        } else {
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = desc.Height = kSize;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            Copy n{};
+            if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &n.tex)) ||
+                FAILED(g_device->CreateRenderTargetView(n.tex, nullptr, &n.rtv)) ||
+                FAILED(g_device->CreateShaderResourceView(n.tex, nullptr, &n.srv))) {
+                if (n.rtv) {
+                    n.rtv->Release();
+                }
+                if (n.tex) {
+                    n.tex->Release();
+                }
+                return nullptr;
+            }
+            copies.push_back(n);
+            c = &copies.back();
+        }
+        c->src = src;
+        c->frame = g_frame - 1;
+    }
+    if (c->frame != g_frame) {
+        c->frame = g_frame;
+        g_ctx->OMSetRenderTargets(1, &c->rtv, nullptr);
+        SetViewport(kSize, kSize);
+        g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+        g_ctx->PSSetShader(g_ps_shadow, nullptr, 0);
+        g_ctx->PSSetShaderResources(0, 1, &src->srv);
+        g_ctx->PSSetSamplers(0, 1, &g_smp_linear);
+        const RECT all = {0, 0, static_cast<LONG>(kSize), static_cast<LONG>(kSize)};
+        const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        const float size[4] = {static_cast<float>(src->width), static_cast<float>(src->height), 0.0f, 0.0f};
+        DrawQuad(all, kSize, kSize, uv, size, 0.0f);
+        UnbindTextures();
+        ID3D11RenderTargetView* none = nullptr;
+        g_ctx->OMSetRenderTargets(1, &none, nullptr);
+        Invalidate();
+    }
+    return c->srv;
 }
 
 HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertices,
@@ -1385,8 +2703,217 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
             LogOnce("unsupported primitive type", type);
             return D3D_OK;
     }
-    if (!ApplyState(s)) {
+    // Per-pixel lighting (issue #71): a mission draw of opaque models
+    // (cut-outs such as foliage cards keep the game's light) whose vertices
+    // carry normals (effects.cpp put them in the specular colour); checked
+    // on a copy, as the vertices are the game's.
+    g_draw_lit = false;
+    if (mw4fx::Lighting() && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
+        !s->rs[D3DRENDERSTATE_ALPHATESTENABLE] && !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+        topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && mw4ddraw::ShellMode() == 0) {
+        if (data != g_convert.data()) {
+            g_convert.resize(vertex_count);
+            memcpy(g_convert.data(), data, vertex_count * sizeof(Vertex));
+            data = g_convert.data();
+        }
+        g_draw_lit = mw4fx::CheckNormals(reinterpret_cast<BYTE*>(g_convert.data()), sizeof(Vertex),
+                                         offsetof(Vertex, diffuse), offsetof(Vertex, specular),
+                                         vertex_count) > 0;
+    }
+    if (!g_draw_lit && mw4fx::Lighting() && s->depth &&
+        mw4fx::AnyMarked(static_cast<const BYTE*>(data), sizeof(Vertex), offsetof(Vertex, diffuse),
+                         offsetof(Vertex, specular), vertex_count)) {
+        // A draw keeping the game's light holds vertices given a normal
+        // (their alpha carries the terrain shadow): the game's alpha back.
+        if (data != g_convert.data()) {
+            g_convert.resize(vertex_count);
+            memcpy(g_convert.data(), data, vertex_count * sizeof(Vertex));
+            data = g_convert.data();
+        }
+        mw4fx::UnmarkVertices(reinterpret_cast<BYTE*>(g_convert.data()), sizeof(Vertex), offsetof(Vertex, diffuse),
+                              offsetof(Vertex, specular), vertex_count);
+    }
+    const Vertex* tv = static_cast<const Vertex*>(data);
+    if (mw4hdtex::LightFit() && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->depth &&
+        s->rs[D3DRENDERSTATE_ZENABLE] && mw4ddraw::ShellMode() == 0) {
+        LightFitDraw(s, tv, vertex_count, indices, index_count);
+    }
+    if (mw4fx::LightLog() && s->depth && s->rs[D3DRENDERSTATE_ZENABLE]) {
+        mw4fx::NoteVertices(&tv->specular, sizeof(Vertex), vertex_count);
+    }
+    if (mw4hdtex::Tracing() && s->texture[0] && s->texture[0]->width >= 64) {
+        // [debug] tex_dump: the first draw of each texture with alpha test or
+        // blending on (cut-out sprites: how the game draws them).
+        static std::vector<const void*> seen;
+        const GpuTexture* t0 = s->texture[0];
+        const bool test = s->rs[D3DRENDERSTATE_ALPHATESTENABLE] != 0;
+        const bool blend = s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] != 0;
+        static std::vector<const void*> plain;
+        if (test && !t0->hd && t0->width == t0->height && plain.size() < 60 &&
+            std::find(plain.begin(), plain.end(), t0) == plain.end()) {
+            // An alpha-tested texture without an upscaled copy: its picture.
+            plain.push_back(t0);
+            Log("trace: alpha-tested without a copy %ux%u (%p), blend %d, %lu vertices\n", t0->width, t0->height,
+                static_cast<const void*>(t0), blend ? 1 : 0, vertex_count);
+            mw4hdtex::Snapshot(const_cast<GpuTexture*>(t0), 0x7000 + static_cast<unsigned>(plain.size()));
+        }
+        if ((test || blend) && t0->hd_alpha && seen.size() < 200 &&
+            std::find(seen.begin(), seen.end(), t0) == seen.end()) {
+            seen.push_back(t0);
+            Log("trace: alpha draw %ux%u hd %d cutout %d key %016llx: test %d func %lu ref %lu, blend %d %lu/%lu, "
+                "filter mag %lu min %lu mip %lu, lod bias %.2f max level %lu, %lu vertices\n",
+                t0->width, t0->height, t0->hd ? 1 : 0, t0->hd_cutout ? 1 : 0, t0->hd_key, test ? 1 : 0,
+                s->rs[D3DRENDERSTATE_ALPHAFUNC], s->rs[D3DRENDERSTATE_ALPHAREF], blend ? 1 : 0,
+                s->rs[D3DRENDERSTATE_SRCBLEND], s->rs[D3DRENDERSTATE_DESTBLEND], s->tss[0][D3DTSS_MAGFILTER],
+                s->tss[0][D3DTSS_MINFILTER], s->tss[0][D3DTSS_MIPFILTER],
+                AsFloat(s->tss[0][D3DTSS_MIPMAPLODBIAS]), s->tss[0][D3DTSS_MAXMIPLEVEL], vertex_count);
+        }
+    }
+    g_shadow_srv = nullptr;
+    if (IsMechShadow(s, tv[0]) && mw4hdtex::Enhanced()) {
+        g_shadow_srv = SmoothShadow(s->texture[0]);
+    }
+    g_flat_icon = false;
+    if (s->texture[0] && vertex_count <= 6 && tv[0].z <= 1e-3f) {
+        // The 2D interface: a quad at the front of the screen (depth 0 on
+        // every vertex), as the menus and the cursor draw (the mission
+        // menu's cursor is cut from a 256 x 256 sheet). The pack leaves the
+        // interface out; a colour-signature match there is a mistake.
+        g_flat_icon = true;
+        for (DWORD i = 1; i < vertex_count; ++i) {
+            if (tv[i].z != tv[0].z || tv[i].rhw != tv[0].rhw) {
+                g_flat_icon = false;
+                break;
+            }
+        }
+    }
+    // The menus' cursor at the mission menu's size: the interface quad of
+    // cursor size whose top-left corner is at the mouse (or that cuts the
+    // same part of the same sheet as the last one found, when the mouse
+    // moved since the game read it) is not drawn into the 800x600 frame;
+    // Present draws it into the window at its own size, its corner (the
+    // arrow's tip) where the scaled frame puts it, so clicks land where
+    // they did.
+    if (g_flat_icon && (vertex_count == 4 || vertex_count == 6) && mw4ddraw::ShellMode() != 0 &&
+        s->target && s->target->width == 800 && s->target->height == 600) {
+        float x0 = tv[0].x, x1 = tv[0].x, y0 = tv[0].y, y1 = tv[0].y;
+        float u0 = tv[0].u, u1 = tv[0].u, v0 = tv[0].v, v1 = tv[0].v;
+        for (DWORD i = 1; i < vertex_count; ++i) {
+            x0 = (std::min)(x0, tv[i].x);
+            x1 = (std::max)(x1, tv[i].x);
+            y0 = (std::min)(y0, tv[i].y);
+            y1 = (std::max)(y1, tv[i].y);
+            u0 = (std::min)(u0, tv[i].u);
+            u1 = (std::max)(u1, tv[i].u);
+            v0 = (std::min)(v0, tv[i].v);
+            v1 = (std::max)(v1, tv[i].v);
+        }
+        float mx = 0, my = 0;
+        if (x1 - x0 >= 8 && x1 - x0 <= 48 && y1 - y0 >= 8 && y1 - y0 <= 48 && MouseInFrame(&mx, &my)) {
+            // A picture counts as the cursor once it has followed the mouse
+            // to three places (an icon under the mouse never moves with
+            // it); from then on the same cut and size near the mouse is the
+            // cursor (the game read the mouse a little earlier).
+            struct Cut {
+                float uv[4], w, h;
+                bool Same(const float* o, float ow, float oh) const {
+                    return std::fabs(uv[0] - o[0]) < 1e-4f && std::fabs(uv[1] - o[1]) < 1e-4f &&
+                           std::fabs(uv[2] - o[2]) < 1e-4f && std::fabs(uv[3] - o[3]) < 1e-4f &&
+                           std::fabs(w - ow) < 0.5f && std::fabs(h - oh) < 0.5f;
+                }
+            };
+            static Cut confirmed{}, candidate{};
+            static bool have_confirmed = false;
+            static float cand_x = -1, cand_y = -1;
+            static int cand_moves = 0;
+            const float uv[4] = {u0, v0, u1, v1};
+            const float w = x1 - x0, h = y1 - y0;
+            const bool at_mouse = std::fabs(x0 - mx) <= 3.0f && std::fabs(y0 - my) <= 3.0f;
+            const bool near_mouse = std::fabs(x0 - mx) <= 64.0f && std::fabs(y0 - my) <= 64.0f;
+            bool is_cursor = have_confirmed && near_mouse && confirmed.Same(uv, w, h);
+            if (!is_cursor && at_mouse) {
+                if (candidate.Same(uv, w, h)) {
+                    if (x0 != cand_x || y0 != cand_y) {
+                        ++cand_moves;
+                    }
+                } else {
+                    candidate = Cut{{u0, v0, u1, v1}, w, h};
+                    cand_moves = 0;
+                }
+                cand_x = x0;
+                cand_y = y0;
+                if (cand_moves >= 3) {
+                    confirmed = candidate;
+                    have_confirmed = true;
+                    is_cursor = true;
+                }
+            }
+            if (is_cursor) {
+                g_menu_cursor.valid = s->texture[0]->srv != nullptr;
+                g_menu_cursor.srv = s->texture[0]->srv;  // the game's own picture
+                // Direct3D 7 pixel centres are at integers: the quad's edges
+                // are half a pixel out.
+                g_menu_cursor.x = x0 + 0.5f;
+                g_menu_cursor.y = y0 + 0.5f;
+                g_menu_cursor.w = x1 - x0;
+                g_menu_cursor.h = y1 - y0;
+                g_menu_cursor.uv[0] = u0;
+                g_menu_cursor.uv[1] = v0;
+                g_menu_cursor.uv[2] = u1;
+                g_menu_cursor.uv[3] = v1;
+                g_flat_icon = false;
+                return D3D_OK;
+            }
+        }
+    }
+    bool into_twin = false;
+    const bool applied = ApplyState(s, &into_twin);
+    g_shadow_srv = nullptr;
+    g_flat_icon = false;
+    if (!applied) {
         return D3D_OK;
+    }
+    if (into_twin) {
+        s->target->ms_newer = true;
+    } else {
+        Touched(s->target);
+    }
+    if (s->texture[0] && mw4hdtex::Tracing() &&
+        (mw4hdtex::Traced(s->texture[0]) || tv[0].diffuse == 0x66FFFFFF)) {
+        // [debug] tex_dump: what the 'Mech shadow draws look like (the mask
+        // and every draw with the shadows' vertex colour): two draws per
+        // texture, 40 textures.
+        static std::vector<std::pair<const void*, int>> seen;
+        int* count = nullptr;
+        for (auto& e : seen) {
+            if (e.first == s->texture[0]) {
+                count = &e.second;
+            }
+        }
+        if (!count && seen.size() < 40) {
+            seen.push_back({s->texture[0], 0});
+            count = &seen.back().second;
+        }
+        if (count && *count < 2) {
+            ++*count;
+            if (!s->texture[0]->hd) {
+                static unsigned snaps = 0;
+                mw4hdtex::Snapshot(s->texture[0], ++snaps);
+            }
+            const Vertex* v = tv;
+            Log("trace: shadow draw type %d, %lu vertices, %lu indices, texture %p %ux%u (hd %d, mask %d), "
+                "src %lu dst %lu, addr %lu/%lu, filter %lu/%lu\n",
+                static_cast<int>(type), vertex_count, index_count, static_cast<const void*>(s->texture[0]),
+                s->texture[0]->width, s->texture[0]->height, s->texture[0]->hd ? 1 : 0,
+                mw4hdtex::Traced(s->texture[0]) ? 1 : 0,
+                s->rs[D3DRENDERSTATE_SRCBLEND], s->rs[D3DRENDERSTATE_DESTBLEND],
+                s->tss[0][D3DTSS_ADDRESSU], s->tss[0][D3DTSS_ADDRESSV], s->tss[0][D3DTSS_MAGFILTER],
+                s->tss[0][D3DTSS_MINFILTER]);
+            for (DWORD i = 0; i < vertex_count && i < 8; ++i) {
+                Log("trace:   %.1f %.1f %.4f rhw %.4f diffuse %08lx uv %.3f %.3f\n", v[i].x, v[i].y, v[i].z,
+                    v[i].rhw, v[i].diffuse, v[i].u, v[i].v);
+            }
+        }
     }
     const UINT voffset = RingWrite(D3D11_BIND_VERTEX_BUFFER, &g_vb, &g_vb_size, &g_vb_pos, data,
                                    vertex_count * sizeof(Vertex));
@@ -1597,8 +3124,13 @@ void DrawLine(GpuTexture* dst, const RECT& clip, float x0, float y0, float x1, f
 }
 
 HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
+    ++g_frame;
     if (!g_ready || !hwnd || !src || !src->srv) {
         return DD_OK;
+    }
+    Resolve(src);
+    if (mw4hdtex::LightFit() && mw4ddraw::ShellMode() == 0) {
+        LightFitFrame();
     }
     RECT client{};
     GetClientRect(hwnd, &client);
@@ -1616,6 +3148,10 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     const bool same = content_w == client.right && content_h == client.bottom;
     const RECT view = same ? client : mw4ddraw::FitAspect(client.right, client.bottom, content_w,
                                                           content_h);
+    g_present_hwnd = hwnd;
+    g_present_view = view;
+    g_present_w = content_w;
+    g_present_h = content_h;
     const float black[4] = {0, 0, 0, 1};
     g_ctx->ClearRenderTargetView(g_swap.rtv, black);
     // Menus (anything but a mission) scaled like the Direct3D 7 path: Lanczos
@@ -1639,6 +3175,27 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     UnbindTextures();
     Invalidate();
     }
+    if (g_menu_cursor.valid && !same && g_menu_cursor.srv) {
+        // The menus' cursor (taken out of the frame in Draw) at its own size,
+        // its corner where the scaled frame puts it.
+        const float sx = static_cast<float>(view.right - view.left) / content_w;
+        const float sy = static_cast<float>(view.bottom - view.top) / content_h;
+        const LONG cx = view.left + static_cast<LONG>((g_menu_cursor.x - src_rect.left) * sx + 0.5f);
+        const LONG cy = view.top + static_cast<LONG>((g_menu_cursor.y - src_rect.top) * sy + 0.5f);
+        const RECT r = {cx, cy, cx + static_cast<LONG>(g_menu_cursor.w + 0.5f),
+                        cy + static_cast<LONG>(g_menu_cursor.h + 0.5f)};
+        g_ctx->OMSetRenderTargets(1, &g_swap.rtv, nullptr);
+        SetViewport(g_swap.width, g_swap.height);
+        g_ctx->OMSetBlendState(g_blend_over_rgb ? g_blend_over_rgb : g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+        g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
+        g_ctx->PSSetShaderResources(0, 1, &g_menu_cursor.srv);
+        g_ctx->PSSetSamplers(0, 1, &g_smp_point);
+        DrawQuad(r, g_swap.width, g_swap.height, g_menu_cursor.uv, nullptr, 0.0f);
+        UnbindTextures();
+        Invalidate();
+    }
+    g_menu_cursor.valid = false;
     if (!same) {
         mw4ddraw::PublishFrontendView(view, content_w, content_h);
     }

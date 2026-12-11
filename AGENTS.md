@@ -25,6 +25,12 @@ Rebirth. The product is a runtime patch that:
   (`mw4patch-hd\`, about 270 MB; the originals are untouched and still
   played for sound and timing). The copies are built locally
   (`tools/hdmovies/`, into the gitignored `hd-movies\`) and never committed.
+  Third owner decision (2026-12-11, release 3.0.0): the upscaled textures
+  and the 'Mech skins' normal maps (issues #69, #173; about 11.4 GB, the
+  approved pack) ship as separate release files, the texture bundles,
+  installed by the installer into `mw4patch-hd-textures\` and
+  `mw4patch-hd-normals\` and removed on uninstall. Built locally
+  (`tools/New-Mw4TextureBundles.ps1`), never committed.
 - only acts on the supported build (every patch site is found by a unique
   byte pattern; anything else leaves the game untouched)
 
@@ -42,9 +48,17 @@ or asks for the game folder, verifies 3.1c, and installs:
   full_company`, issue #21, experimental): 7 lancemates where a mission
   allows any.
 - optionally (ticked by default) the upscaled movies (issue #52).
-- optionally the Direct3D 11 renderer (`[graphics] backend=d3d11`, issue
-  #70, experimental, unticked by default; 2026-12-03, release 2.3.0): the
-  same picture as the Direct3D 7 path (`docs/D3D11.md`).
+- the Direct3D 11 renderer with per-pixel lighting, always (owner decision
+  2026-12-11, release 3.0.0: `[graphics] backend=d3d11`, `lighting=1`, no
+  installer option; Ctrl+F10 in a mission switches the lighting off;
+  `docs/D3D11.md`). Until 3.0.0 it was an unticked experimental option.
+- the upscaled textures (issue #69, ticked when found): installed from the
+  release's separate texture bundles,
+  `MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, which
+  the player puts next to the Setup exe (owner decision 2026-12-11: the
+  textures ship with the release, on by default; Ctrl+F11 switches back to
+  the original textures). They are too large for the exe and for one
+  GitHub release file (`docs/PATCHER.md`, "Texture bundles").
 
 Its **Play** button starts the game through the patch's windowed shortcut.
 
@@ -177,8 +191,41 @@ picture** (no new shaders; checked by frame comparison against the Direct3D 7
 path, `docs/D3D11.md`). It stays opt-in (`[graphics] backend=d3d11`) until
 that check passes, and the rules above still apply to what it draws. New
 visuals on top of it (#71) and upscaled textures (#69) are separate,
-switchable layers. Reforged (MW4Engine, #64) is tabled: its look clashed with
+switchable layers. Owner decision (2026-12-11, release 3.0.0): Direct3D 11
+is always on, with no option to change it, and the upscaled textures and the
+per-pixel lighting (#173, the "Shaded" look) are on by default; Ctrl+F11 and
+Ctrl+F10 still switch each back to the original picture in game.
+Reforged (MW4Engine, #64) is tabled: its look clashed with
 the original art.
+
+Owner decision (2026-12-04, issue #69): **upscaled textures** are allowed as
+an exception to the texture-replacement rule above, on these conditions:
+
+- **Player's choice, Classic always available.** It is an opt-in mode the
+  player can switch on and off while playing (first version: a hotkey,
+  `[graphics] hd_textures_key`, default Ctrl+F11). Switched off, the game
+  draws exactly the stock textures.
+- **Same art, more resolution.** Every replacement is made from the game's
+  own texture, never a new or photoreal asset. Each one must pass a
+  shrink-back check (scaled back to the original size it matches the
+  original within a stated tolerance; otherwise it falls back to a plain
+  upscale), keep the original's colours, and keep alpha-tested edges hard.
+  The original texture stays a mip level, so distant surfaces look as stock.
+- **Direct3D 11 only.** Replacements are swapped in at the texture upload in
+  the Direct3D 11 backend and live only on the GPU (no large-address-aware
+  change to `MW4Mercs.exe`; see the #69 comment).
+- **Not committed.** The pack is built locally (`tools/hdtextures/`, into a
+  gitignored folder), like the movies. How it ships to players (installer
+  component or separate download) is a separate owner decision.
+- Owner approval of each texture category from side-by-side screenshots
+  before it is enabled.
+- Owner decision (2026-12-04): anisotropic filtering (16x) is part of the
+  upscaled mode (the same switch; Classic keeps the game's own filtering),
+  an exception to the anisotropic-filtering exclusion above.
+- Owner decision (2026-12-04): the ground near the camera, which the game
+  composites at run time from its terrain layers, is composited again on
+  the GPU from upscaled copies of those same layers; replacement or
+  reinterpreted terrain art (as MW4Engine's) is not wanted.
 
 The windowed 1024x768 mode and working in-game resolution menu are
 compatibility requirements, not a visual overhaul. Keep the original 4:3
@@ -346,7 +393,7 @@ dinput.dll / ddraw.dll          native runtime hook
 | `docs/REBIRTH.md` | Rebirth status and the unverified Phase 2 claim |
 | `docs/ROADMAP.md` | Milestones and non-goals |
 | `docs/HOOK.md` | Development `dinput.dll` hook: windowed mode, Windowed checkbox, frontend scaling |
-| `docs/D3D11.md` | Direct3D 11 backend (issue #70): what the game uses of DirectDraw / Direct3D 7 (API census), the backend design and plan |
+| `docs/D3D11.md` | Direct3D 11 backend (issue #70): what the game uses of DirectDraw / Direct3D 7 (API census), the backend design and plan; the Ctrl+F10 effects switch and per-pixel lighting (#71, #173) |
 | `docs/KNOWN-ISSUES.md` | Open problems from play testing (rendering, audio, fullscreen) |
 | `docs/PATCHER.md` | Development `mw4patch.exe`: verification, install, backups, uninstall |
 | `docs/REGRESSION.md` | Release regression test (`tools/Test-Mw4Regression.ps1`): scenarios, output, failures |
@@ -354,10 +401,14 @@ dinput.dll / ddraw.dll          native runtime hook
 | `templates/options.ini` | Known-good configuration template |
 | `src/hook/` | Native dinput proxy and window/resolution hooks |
 | `src/patcher/` | Installer: GUI release build and command-line `mw4patch.exe` |
-| `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`) |
+| `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`); with `-TexturePack`/`-NormalMaps` also the texture bundles |
+| `tools/New-Mw4TextureBundles.ps1` | Builds the release's texture bundles (`dist\MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, each under 2 GB) from the approved pack (`tools/hdtextures/bundle_list.py`, `mw4patch.exe bundle`) |
 | `tools/Test-Mw4Regression.ps1` | Release regression test: fresh extraction, installer, every feature in the real game, uninstall (issue #45) |
 | `tools/Invoke-Mw4D3DCensus.ps1` | Development: DirectDraw / Direct3D 7 API census through menus, MechLab and two missions (issue #70) |
 | `tools/Invoke-Mw4D3D11Compare.ps1` | Development: the same menu route on the Direct3D 7 path and the Direct3D 11 backend, raw frames compared (issue #70) |
+| `tools/hdtextures/` | Upscaled texture pack: extract, upscale, pack (issue #69; README) |
+| `tools/Invoke-Mw4HdTextures.ps1` | Development: MechLab and a mission with the upscaled textures, captured both ways; `-Dump` checks the lookup keys (issue #69) |
+| `tools/Test-Mw4HdMechs.ps1` | Development: every 'Mech of the Instant Action list with several camouflages in the MechLab (and every camouflage on one 'Mech, and the Eaton mission), once per pilot; reports any 'Mech or camouflage the pack does not recognise (issue #84) |
 | `tools/Get-Mw4InstallInfo.ps1` | Identify a build and validate options.ini |
 | `tools/Test-Mw4Manifest.ps1` | Verify files against a manifest |
 | `tools/Repair-Mw4Config.ps1` | Write a safe options.ini with backup |
@@ -417,7 +468,10 @@ High-value files:
 9. **The release is the GUI installer** built by `tools/New-Mw4Release.ps1`.
    It must never write a file named like a game file (the game folder has its
    own `README.txt`), and the shipped `mw4hook.ini` must not enable debug or
-   opt-in features (the build checks).
+   opt-in features (the build checks). Since 3.0.0 it must turn on Direct3D
+   11 and the lighting (owner decision 2026-12-11; the build checks that
+   too). A release also uploads the texture bundles
+   (`dist\MW4Mercs-ModernizationPatch-Textures-<version>-*.mw4tex`).
 10. **Document every binary change** with:
     - target file name and SHA-256
     - version
@@ -574,6 +628,23 @@ High-value files:
   power-of-two copies. 2560x1440, 2560x1600, 3440x1440 and 3840x2160 missions
   load and render on the 2560x1440 test monitor (4K is scaled by the
   borderless window). `docs/HOOK.md`.
+- Every 'Mech at the approved HD level (2026-12-04, issue #84): all 128
+  bases, all 58 camouflages and all 441 ready-made skins upscaled with the
+  approved Mad Cat recipe (PBRify V4, fine-detail boost 1.2 at radius 2,
+  UltraSharp alpha, shrink-back checked; the Mad Cat base reproduces pack C
+  byte-for-byte). The game paints a 'Mech's skin at every level from that
+  level's files, so `camo.txt` carries every level 0..5 (512..16 px) and the
+  hook recognises painted skins from 512 down to 16 px (`hdtex_pack.cpp`,
+  `tools/hdtextures/`). Verified in Eaton - Merc Alley: painted skins
+  recognised at 512/256/128/32/16 px, errors 1.6-6.4, both pilot tones
+  (exact keys and the darker offset fit). The owner played it manually
+  (pack `hd-textures-play6`) and approved the look; four bases whose boost
+  failed the shrink-back check (Canis, Crab, Grizzly, Behemoth II) carry
+  the unboosted PBRify picture, which the owner also approved
+  (`artifacts\hdmechs\fallback-bases.png`). The per-'Mech automated check
+  `tools/Test-Mw4HdMechs.ps1` (one pilot per run, a report of anything not
+  recognised) is committed but its 'Mech-list walk is off by one and the
+  MechLab close is flaky; the manual test covered the check.
 
 ### Open
 

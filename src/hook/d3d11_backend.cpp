@@ -371,6 +371,7 @@ class Surface final : public IDirectDrawSurface7 {
         ToBgra(desc.ddpfPixelFormat, origin, src_pitch, w, h, bgra.data(), w * 4);
         if (kind == Kind::VidTexture || kind == Kind::RenderTarget) {
             UploadBgra(&root->gpu, level, &r, bgra.data(), w * 4);
+            mw4hdtex::OnChanged(&root->gpu, level);
         }
     }
 
@@ -1373,6 +1374,7 @@ HRESULT Surface::Blt(LPRECT dst_rect, LPDIRECTDRAWSURFACE7 src7, LPRECT src_rect
                        reinterpret_cast<BYTE*>(&argb), 4);
                 std::vector<DWORD> fill(static_cast<size_t>(w) * h, argb);
                 UploadBgra(&root->gpu, level, &dr, fill.data(), w * 4);
+                mw4hdtex::OnChanged(&root->gpu, level);
                 return DD_OK;
             }
             default:
@@ -1428,6 +1430,10 @@ HRESULT Surface::Blt(LPRECT dst_rect, LPDIRECTDRAWSURFACE7 src7, LPRECT src_rect
                 FillRects(from, aim.area, aim.dots, G::kDots, 1, G::kOutline);
                 FillRects(from, aim.area, aim.dots, G::kDots, 0, G::kGreen);
             }
+            if (src->kind == Kind::RenderTarget) {
+                mw4hdtex::OnPresent(from, sr);  // upscaled textures: hotkey, badge
+                mw4fx::OnPresent(from, sr);     // new effects: hotkey, badge
+            }
             return Present(PresentWindow(this), from, sr);
         }
         case Kind::RenderTarget: {
@@ -1449,6 +1455,7 @@ HRESULT Surface::Blt(LPRECT dst_rect, LPDIRECTDRAWSURFACE7 src7, LPRECT src_rect
                 return DD_OK;
             }
             UploadBgra(&root->gpu, level, &dr, pixels.data(), dw * 4);
+            mw4hdtex::OnUpload(&root->gpu, level, dr, pixels.data(), src->Bpp());
             return DD_OK;
         }
         case Kind::Sys: {
@@ -2187,6 +2194,7 @@ HRESULT CreateDirectDraw(GUID* guid, REFIID iid, void** out) {
     if (!RenderInit()) {
         return DDERR_GENERIC;
     }
+    mw4fx::Start();  // new effects' settings; hooks the game's lighting when asked
     auto* dd = new DirectDraw();
     if (!dd->Init(guid)) {
         delete dd;

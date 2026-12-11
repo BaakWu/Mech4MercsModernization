@@ -1,9 +1,12 @@
 #include "hook.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace mw4hook {
 namespace {
@@ -12,21 +15,141 @@ HANDLE g_log_file = INVALID_HANDLE_VALUE;
 CRITICAL_SECTION g_log_lock;
 Config g_config;
 
-void BuildLogPath(wchar_t* out, size_t cch) {
+// <game folder>\mw4hook-logs\ (created). The ddraw proxy writes its log
+// there too (ddraw_proxy.cpp).
+bool LogFolder(wchar_t* out, size_t cch) {
     DWORD len = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cch));
     if (len == 0 || len >= cch) {
-        out[0] = L'\0';
-        return;
+        return false;
     }
     wchar_t* slash = wcsrchr(out, L'\\');
     if (!slash) {
+        return false;
+    }
+    slash[1] = L'\0';
+    if (wcscat_s(out, cch, L"mw4hook-logs\\") != 0) {
+        return false;
+    }
+    CreateDirectoryW(out, nullptr);
+    return true;
+}
+
+void BuildLogPath(wchar_t* out, size_t cch) {
+    if (!LogFolder(out, cch)) {
         out[0] = L'\0';
         return;
     }
-    slash[1] = L'\0';
     wchar_t name[64];
     wsprintfW(name, L"mw4hook-%lu.log", GetCurrentProcessId());
     wcscat_s(out, cch, name);
+}
+
+// The logs of a process: mw4hook-<pid>.log (this hook) and
+// mw4hook-ddraw-<pid>.log (the ddraw proxy).
+bool LogPid(const wchar_t* name, DWORD* pid, bool* ddraw) {
+    const wchar_t* p = name;
+    if (_wcsnicmp(p, L"mw4hook-", 8) != 0) {
+        return false;
+    }
+    p += 8;
+    *ddraw = _wcsnicmp(p, L"ddraw-", 6) == 0;
+    if (*ddraw) {
+        p += 6;
+    }
+    if (*p < L'0' || *p > L'9') {
+        return false;
+    }
+    wchar_t* end = nullptr;
+    *pid = wcstoul(p, &end, 10);
+    return end && _wcsicmp(end, L".log") == 0;
+}
+
+// Owner, 2026-12-09: the logs in a folder of their own, and only the last
+// three sessions kept. Logs left in the game folder by older builds are
+// moved in first. A session is a process that ran the game (it has a ddraw
+// log; the short process that only relaunches with -window does not count),
+// or this one. Logs of processes older than the third newest session are
+// deleted.
+void TidyLogs() {
+    wchar_t folder[MAX_PATH];
+    if (!LogFolder(folder, MAX_PATH)) {
+        return;
+    }
+    wchar_t game[MAX_PATH];
+    wcscpy_s(game, folder);
+    game[wcslen(game) - wcslen(L"mw4hook-logs\\")] = L'\0';
+    WIN32_FIND_DATAW fd;
+    std::wstring pattern = std::wstring(game) + L"mw4hook-*.log";
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            DWORD pid = 0;
+            bool ddraw = false;
+            if (LogPid(fd.cFileName, &pid, &ddraw) && pid != GetCurrentProcessId()) {
+                MoveFileExW((std::wstring(game) + fd.cFileName).c_str(),
+                            (std::wstring(folder) + fd.cFileName).c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    struct Proc {
+        DWORD pid;
+        ULONGLONG first, last;
+        bool session;
+    };
+    std::vector<Proc> procs;
+    h = FindFirstFileW((std::wstring(folder) + L"mw4hook-*.log").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        DWORD pid = 0;
+        bool ddraw = false;
+        if (!LogPid(fd.cFileName, &pid, &ddraw)) {
+            continue;
+        }
+        const ULONGLONG created = (static_cast<ULONGLONG>(fd.ftCreationTime.dwHighDateTime) << 32) |
+                                  fd.ftCreationTime.dwLowDateTime;
+        const ULONGLONG written = (static_cast<ULONGLONG>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                  fd.ftLastWriteTime.dwLowDateTime;
+        Proc* p = nullptr;
+        for (Proc& q : procs) {
+            if (q.pid == pid) {
+                p = &q;
+            }
+        }
+        if (!p) {
+            procs.push_back({pid, created, written, false});
+            p = &procs.back();
+        }
+        p->first = (std::min)(p->first, created);
+        p->last = (std::max)(p->last, written);
+        p->session = p->session || ddraw || pid == GetCurrentProcessId();
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::vector<Proc> sessions;
+    for (const Proc& p : procs) {
+        if (p.session) {
+            sessions.push_back(p);
+        }
+    }
+    if (sessions.size() <= 3) {
+        return;
+    }
+    std::sort(sessions.begin(), sessions.end(), [](const Proc& a, const Proc& b) { return a.first > b.first; });
+    // Kept: the three newest sessions and anything started since a minute
+    // before the oldest of them (its relaunch process).
+    const ULONGLONG keep_from = sessions[2].first - 60ull * 10000000ull;
+    for (const Proc& p : procs) {
+        if (p.pid == GetCurrentProcessId() || p.last >= keep_from || p.first >= keep_from) {
+            continue;
+        }
+        wchar_t name[64];
+        wsprintfW(name, L"mw4hook-%lu.log", p.pid);
+        DeleteFileW((std::wstring(folder) + name).c_str());
+        wsprintfW(name, L"mw4hook-ddraw-%lu.log", p.pid);
+        DeleteFileW((std::wstring(folder) + name).c_str());
+    }
 }
 
 void LoadConfig() {
@@ -70,6 +193,7 @@ void LoadConfig() {
     g_config.aim_auto_center = GetPrivateProfileIntW(L"aim", L"auto_center", 0, path) != 0;
     g_config.full_company = GetPrivateProfileIntW(L"campaign", L"full_company", 0, path) != 0;
     g_config.vanilla_campaign = GetPrivateProfileIntW(L"campaign", L"vanilla", 1, path) != 0;
+    g_config.ia_all_missions = GetPrivateProfileIntW(L"instant_action", L"all_missions", 1, path) != 0;
     g_config.hud_sharp = GetPrivateProfileIntW(L"hud", L"sharp", 1, path) != 0;
     g_config.mechlab_filter = GetPrivateProfileIntW(L"mechlab", L"class_filter", 1, path) != 0;
     g_config.menu_badge = GetPrivateProfileIntW(L"frontend", L"badge", 1, path) != 0;
@@ -148,6 +272,7 @@ void LogInit(HINSTANCE /*self*/) {
     GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
     Log("exe: %ls\n", exe_path);
     Log("cmdline: %ls\n", GetCommandLineW());
+    TidyLogs();
 }
 
 void Log(const char* fmt, ...) {

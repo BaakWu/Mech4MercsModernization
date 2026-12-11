@@ -65,7 +65,7 @@ The hook writes the test traces only with `[debug] automation=1`
 
 | Id | Checks | How |
 |---|---|---|
-| INST-1 | install (#35) | install record, `imagehlp.dll` renamed to `imagehlp.dll.mw4patch-disabled`, `mw5=1 track_pointer=1 full_company=1 decay=0 backend=d3d7` (the Direct3D 11 renderer is off unless ticked) |
+| INST-1 | install (#35) | install record, `imagehlp.dll` renamed to `imagehlp.dll.mw4patch-disabled`, `mw5=1 track_pointer=1 full_company=1 decay=0 backend=d3d11 hd_textures=1 lighting=1` (Direct3D 11 and its lighting are always on since 3.0.0); the upscaled textures installed from the `.mw4tex` bundles next to the installer (record `hd_textures=1`, every file `mw4patch-textures.txt` lists present; the installer's textures checkbox ticked) |
 | DISP-1 | launch | `main window created`: client 1024x768, framed, centred in the primary monitor's work area; `-window` from the shortcut |
 | CAMO-1 | new pilot camouflage (#19) | Roster > New > Kell Hounds, Camouflage `1-Ops - Red`, Vanilla Campaign ticked; the campaign's 'Mechs read skin `1`, never `7` (Pink); MechLab frame |
 | LAB-3 | campaign MechLab filter (#28) | Class Light lists only class-0 rows (`mechlab:` trace) |

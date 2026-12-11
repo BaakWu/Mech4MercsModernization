@@ -138,12 +138,41 @@ IMFSourceReader* OpenReader(const wchar_t* file, int w, int h) {
     }
     reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
     reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
+    // The video processor keeps the picture's shape: asked for a box of
+    // another shape it shrinks the picture and fills the rest with black
+    // bars (MP3Loop: 1280x1984 into the 383x496 box the game stretches its
+    // 320x496 movie to came out 640 px wide between two bars, and the
+    // masked paste mixed it with the game's stretched movie). Output pixels
+    // shaped so the source fills w x h stretch it the way the game does.
+    UINT64 par_num = 1, par_den = 1;
+    IMFMediaType* native = nullptr;
+    if (SUCCEEDED(reader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
+                                             &native))) {
+        UINT32 nw = 0, nh = 0;
+        UINT32 pn = 1, pd = 1;
+        if (SUCCEEDED(MFGetAttributeSize(native, MF_MT_FRAME_SIZE, &nw, &nh)) && nw && nh) {
+            if (FAILED(MFGetAttributeRatio(native, MF_MT_PIXEL_ASPECT_RATIO, &pn, &pd)) || !pn || !pd) {
+                pn = pd = 1;
+            }
+            // Output PAR = (source width * PAR * h) : (source height * w).
+            par_num = static_cast<UINT64>(nw) * pn * static_cast<UINT64>(h);
+            par_den = static_cast<UINT64>(nh) * pd * static_cast<UINT64>(w);
+            while (par_num > 0xFFFFFFFFull || par_den > 0xFFFFFFFFull) {
+                par_num >>= 1;
+                par_den >>= 1;
+            }
+            if (!par_num || !par_den) {
+                par_num = par_den = 1;
+            }
+        }
+        native->Release();
+    }
     IMFMediaType* type = nullptr;
     MFCreateMediaType(&type);
     type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     MFSetAttributeSize(type, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
-    MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, static_cast<UINT32>(par_num), static_cast<UINT32>(par_den));
     type->SetUINT32(MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(w * 4));
     hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
                                      nullptr, type);

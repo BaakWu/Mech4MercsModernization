@@ -189,6 +189,10 @@ void LoadConfig() {
         return;
     }
     slash[1] = L'\0';
+    // In the hook's log folder (log.cpp; the dinput hook keeps the last
+    // three sessions there).
+    wcscat_s(path, L"mw4hook-logs\\");
+    CreateDirectoryW(path, nullptr);
     wchar_t name[64];
     wsprintfW(name, L"mw4hook-ddraw-%lu.log", GetCurrentProcessId());
     wcscat_s(path, name);

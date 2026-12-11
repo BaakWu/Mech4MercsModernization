@@ -131,14 +131,15 @@ $ui = @{
 
 function Start-Session([string]$Tag) {
     Stop-Game
-    Get-ChildItem -LiteralPath $install -Filter 'mw4hook-*' -ErrorAction SilentlyContinue |
+    # The hook's logs are in mw4hook-logs\, the census files in the game folder.
+    Get-ChildItem -LiteralPath $install, (Join-Path $install 'mw4hook-logs') -Filter 'mw4hook-*' -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^mw4hook-(\d+|ddraw-\d+|census-\d+)\.(log|txt)$|^mw4hook-census-soft.*\.bmp$' } | Remove-Item -Force
     Start-Process -FilePath (Join-Path $install 'MechWarrior 4 Mercenaries (Windowed).lnk') | Out-Null
     $deadline = (Get-Date).AddSeconds(90)
     while ((Get-Date) -lt $deadline -and -not $script:gamePid) {
         Start-Sleep -Milliseconds 500
         foreach ($p in Get-GameProcesses) {
-            $log = Join-Path $install "mw4hook-$($p.Id).log"
+            $log = Join-Path $install "mw4hook-logs\mw4hook-$($p.Id).log"
             if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -Pattern 'auto: automation enabled' -Quiet)) {
                 $script:gamePid = $p.Id
                 $script:logPath = $log
@@ -158,7 +159,7 @@ function Start-Session([string]$Tag) {
 
 function Save-Session([string]$Tag) {
     Start-Sleep -Seconds 6  # the census file is rewritten every 5 s
-    foreach ($f in Get-ChildItem -LiteralPath $install -File | Where-Object { $_.Name -match "^mw4hook-(ddraw-|census-)?$($script:gamePid)\.(log|txt)$" }) {
+    foreach ($f in Get-ChildItem -LiteralPath $install, (Join-Path $install 'mw4hook-logs') -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^mw4hook-(ddraw-|census-)?$($script:gamePid)\.(log|txt)$" }) {
         Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $OutDir "$Tag-$($f.Name)") -Force
         if ($f.Name -like 'mw4hook-census-*') { Remove-Item -LiteralPath $f.FullName -Force }
     }

@@ -29,6 +29,8 @@
 /dist/*.exe
 /dist/*.zip
 /dist/*.pdb
+/dist/*.mw4tex
+/dist/*.tmp
 
 # Hook build output and local link leftovers.
 /src/hook/bin/
@@ -40,6 +42,16 @@
 # the game's own movies; never committed.
 /hd-movies/
 
+# Upscaled textures (issue #69): the work folder (extracted and upscaled
+# game textures) and the built pack. Made from the game's own textures;
+# never committed.
+/hd-textures/
+/hd-textures-*/
+
 # Reforged (#64, tabled) downloads and movies: never committed
 /DX11HDFeatures/
 /hd-movies-reforged/
+
+# Python bytecode
+__pycache__/
+/hd-normals*/

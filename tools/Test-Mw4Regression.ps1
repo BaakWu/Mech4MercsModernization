@@ -102,6 +102,19 @@ public static class Win {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, StringBuilder l);
     [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr dc, int index);
+    // Physical pixels per logical pixel of the main monitor for this
+    // (DPI-unaware) script: 1.25 at 125% display scaling. The patched game is
+    // DPI aware, so its window positions are physical pixels.
+    public static double DpiScale() {
+        IntPtr dc = GetDC(IntPtr.Zero);
+        int physical = GetDeviceCaps(dc, 118);  // DESKTOPHORZRES
+        int logical = GetDeviceCaps(dc, 8);     // HORZRES
+        ReleaseDC(IntPtr.Zero, dc);
+        return logical > 0 && physical > 0 ? (double)physical / logical : 1.0;
+    }
 
     // Visible top-level windows of a process, optionally of one class.
     public static List<IntPtr> Windows(int pid, string cls) {
@@ -498,7 +511,7 @@ function Invoke-Ui([string]$Name, [string[]]$Commands, [string]$Expect, [double]
 
 function Start-Game {
     Stop-Game
-    Get-ChildItem -LiteralPath $install -Filter 'mw4hook-*.log' -ErrorAction SilentlyContinue | Remove-Item -Force
+    Get-ChildItem -LiteralPath (Join-Path $install 'mw4hook-logs') -Filter 'mw4hook-*.log' -ErrorAction SilentlyContinue | Remove-Item -Force
     $shortcut = Join-Path $install 'MechWarrior 4 Mercenaries (Windowed).lnk'
     Assert (Test-Path -LiteralPath $shortcut) "patch shortcut missing: $shortcut"
     Start-Process -FilePath $shortcut | Out-Null
@@ -506,7 +519,7 @@ function Start-Game {
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
         foreach ($p in Get-GameProcesses) {
-            $log = Join-Path $install "mw4hook-$($p.Id).log"
+            $log = Join-Path $install "mw4hook-logs\mw4hook-$($p.Id).log"
             if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -Pattern 'auto: automation enabled' -Quiet)) {
                 $script:gamePid = $p.Id
                 $script:logPath = $log
@@ -623,7 +636,7 @@ function Invoke-Installer([ValidateSet('install', 'uninstall')][string]$Action, 
     Assert ($now -eq $installerHash) "the installer changed during the run ($installerHash -> $now)"
     if ($Cli) {
         $exe = Join-Path $repo 'dist\mw4patch.exe'
-        $cliArgs = if ($Action -eq 'install') { @('install', $install, '--yes', '--mw5', '--full-company', '--hd-movies') } else { @('uninstall', $install, '--yes') }
+        $cliArgs = if ($Action -eq 'install') { @('install', $install, '--yes', '--mw5', '--full-company', '--hd-movies', '--hd-textures') } else { @('uninstall', $install, '--yes') }
         $out = & $exe @cliArgs 2>&1
         $code = $LASTEXITCODE
         $out | Set-Content -LiteralPath $logFile
@@ -649,12 +662,14 @@ function Invoke-Installer([ValidateSet('install', 'uninstall')][string]$Action, 
             Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 105))) 'installer: MW5 controls not ticked'
             Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 106))) 'installer: full company not ticked'
             Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 111))) 'installer: upscaled movies not ticked'
+            Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 113))) 'installer: upscaled textures not ticked (texture bundles next to the installer?)'
         }
         [Mw4Test.Win]::Click($button)
         # Uninstall asks first; then a result box ("Installed", "Installation
         # failed" or "Uninstall").
         $message = ''
-        $deadline = (Get-Date).AddSeconds(180)
+        # Installing the texture bundles (about 11 GB) takes minutes.
+        $deadline = (Get-Date).AddSeconds(1200)
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 400
             $dialog = [Mw4Test.Win]::Windows($proc.Id, '#32770') | Select-Object -First 1
@@ -1308,7 +1323,7 @@ try {
             Assert (-not (Test-Path -LiteralPath $imagehlp)) 'Assets\Binaries\imagehlp.dll is still in place'
             Assert (Test-Path -LiteralPath "$imagehlp.mw4patch-disabled") 'imagehlp.dll.mw4patch-disabled missing'
             $ini = Join-Path $install 'mw4hook.ini'
-            foreach ($k in @(@('controls', 'mw5', '1'), @('aim', 'track_pointer', '1'), @('campaign', 'full_company', '1'), @('controls', 'decay', '0'), @('graphics', 'backend', 'd3d7'))) {
+            foreach ($k in @(@('controls', 'mw5', '1'), @('aim', 'track_pointer', '1'), @('campaign', 'full_company', '1'), @('controls', 'decay', '0'), @('graphics', 'backend', 'd3d11'), @('graphics', 'hd_textures', '1'), @('graphics', 'lighting', '1'))) {
                 $v = Get-IniValue $ini $k[0] $k[1]
                 Assert ($v -eq $k[2]) "mw4hook.ini [$($k[0])] $($k[1])=$v (expected $($k[2]))"
             }
@@ -1323,7 +1338,16 @@ try {
                 Assert ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -eq $sha) "movie hash differs: mw4patch-hd\$name"
             }
             Assert ($movies.Count -eq 21) "$($movies.Count) upscaled movies installed (expected 21)"
-            "installed $(Get-IniValue $record '' 'tool_version'); imagehlp.dll set aside; mw5=1 track_pointer=1 full_company=1 decay=0 backend=d3d7; 21 upscaled movies"
+            # Upscaled textures (#69): installed from the bundles next to the
+            # installer; every file the list names is there.
+            Assert ((Get-IniValue $record '' 'hd_textures') -eq '1') "install record: hd_textures=$(Get-IniValue $record '' 'hd_textures') (expected 1)"
+            $texList = Join-Path $install 'mw4patch-textures.txt'
+            Assert (Test-Path -LiteralPath $texList) 'mw4patch-textures.txt missing'
+            $texFiles = @(Get-Content -LiteralPath $texList | Where-Object { $_ -and -not $_.StartsWith('#') })
+            $texMissing = @($texFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $install $_)) })
+            Assert ($texFiles.Count -gt 10000 -and -not $texMissing) "$($texFiles.Count) texture files listed, $($texMissing.Count) missing (e.g. $($texMissing | Select-Object -First 3))"
+            Assert (Test-Path -LiteralPath (Join-Path $install 'mw4patch-hd-textures\index.txt')) 'mw4patch-hd-textures\index.txt missing'
+            "installed $(Get-IniValue $record '' 'tool_version'); imagehlp.dll set aside; mw5=1 track_pointer=1 full_company=1 decay=0 backend=d3d11 lighting=1; 21 upscaled movies; $($texFiles.Count) upscaled texture files"
         }
         if (-not $ok) { throw 'install failed; nothing else can run' }
     }
@@ -1374,7 +1398,11 @@ try {
             $cw, $ch, $ww, $wh, $x, $y = 1..6 | ForEach-Object { [int]$Matches[$_] }
             Assert ($log -match '^launch: -window present') 'the shortcut did not pass -window'
             Assert ($cw -eq 1024 -and $ch -eq 768) "client ${cw}x${ch} (expected 1024x768)"
-            $work = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+            # The work area in physical pixels (the game is DPI aware; this
+            # script is not, run 20261211-095618 at 125% scaling).
+            $k = [Mw4Test.Win]::DpiScale()
+            $w = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+            $work = [System.Drawing.Rectangle]::new([int]($w.X * $k), [int]($w.Y * $k), [int]($w.Width * $k), [int]($w.Height * $k))
             $ex = $work.X + [int](($work.Width - $ww) / 2)
             $ey = $work.Y + [int](($work.Height - $wh) / 2)
             # Owner 2026-11-26: centred on the primary monitor, not to the pixel.
@@ -1427,8 +1455,9 @@ try {
             Assert ($m.Off -and $m.On) 'mission: Alt+Enter did not switch both ways'
             $size = [System.Drawing.Image]::FromFile($m.Borderless)
             $bw = $size.Width; $size.Dispose()
-            $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            Assert ($bw -eq $screen.Width) "mission borderless frame is $bw wide (monitor $($screen.Width))"
+            # In physical pixels, as the game (DPI aware) sees the monitor.
+            $screenWidth = [int]([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width * [Mw4Test.Win]::DpiScale())
+            Assert ($bw -eq $screenWidth) "mission borderless frame is $bw wide (monitor $screenWidth)"
             'checkbox off + saved, Alt+Enter on + saved (menus); Alt+Enter off/on in the mission'
         } | Out-Null
         Test-Scenario 'CTRL-1' {
@@ -1746,7 +1775,7 @@ try {
         # Whole-session checks from the logs, then close the game.
         Save-Evidence 'session'
         $hookLog = Read-Log
-        $ddraw = if ($script:gamePid) { Join-Path $install "mw4hook-ddraw-$script:gamePid.log" } else { '' }
+        $ddraw = if ($script:gamePid) { Join-Path $install "mw4hook-logs\mw4hook-ddraw-$script:gamePid.log" } else { '' }
         $ddrawLog = if ($ddraw -and (Test-Path -LiteralPath $ddraw)) { Get-Content -LiteralPath $ddraw } else { @() }
         if ($hookLog.Count) {
             Test-Scenario 'DISP-4' {
@@ -1831,7 +1860,7 @@ try {
             $imagehlp = Join-Path $install 'Assets\Binaries\imagehlp.dll'
             Assert (Test-Path -LiteralPath $imagehlp) 'imagehlp.dll not restored'
             Assert (-not (Test-Path -LiteralPath "$imagehlp.mw4patch-disabled")) 'imagehlp.dll.mw4patch-disabled left behind'
-            $left = @('dinput.dll', 'ddraw.dll', 'mw4hook.ini', 'mw4patch-install.ini', 'mw4hook-pilots.ini', 'MechWarrior 4 Mercenaries (Windowed).lnk', 'mw4patch-hd') |
+            $left = @('dinput.dll', 'ddraw.dll', 'mw4hook.ini', 'mw4patch-install.ini', 'mw4hook-pilots.ini', 'MechWarrior 4 Mercenaries (Windowed).lnk', 'mw4patch-hd', 'mw4patch-hd-textures', 'mw4patch-hd-normals', 'mw4patch-textures.txt') |
                 Where-Object { Test-Path -LiteralPath (Join-Path $install $_) }
             $logs = @(Get-ChildItem -LiteralPath $install -Filter 'mw4hook*' -ErrorAction SilentlyContinue)
             Assert (-not $left -and -not $logs) "left behind: $(@($left) + @($logs | ForEach-Object Name) -join ', ')"
