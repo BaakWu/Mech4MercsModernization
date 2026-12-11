@@ -13,6 +13,9 @@
 
 1. Open the [latest release](https://github.com/BaakWu/Mech4MercsModernization/releases/latest).
 2. Download `MW4Mercs-ModernizationPatch-Setup-<version>.exe` under **Assets**.
+   For the upscaled textures, also download **every**
+   `MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex` file
+   (about 9 GB in all) into the same folder as the Setup exe.
 3. Run it, check that it found your game folder, and click **Install**. Then
    start the game as usual.
 
@@ -106,29 +109,32 @@ allow **7**, so you can field 8 'Mechs. The pre-mission screen opens the
 **Secondary Lance**; it needs a lance commander, and the pilots and 'Mechs
 come from your company as usual. Missions are not rebalanced for it.
 
-### Optional: Direct3D 11 renderer (experimental)
+### Direct3D 11, per-pixel lighting and upscaled textures (3.0)
 
-Ticked in the installer (issue #70, off by default): the game draws through
-Direct3D 11 instead of its 2002 Direct3D 7 path. It draws **the same
-picture** - the same textures, colours, fog and HUD, checked frame by frame
-against the Direct3D 7 path - only through a modern graphics API. The
-Windowed checkbox, borderless, the aim marker and the upscaled movies all
-work with it. Untick it and press Update to go back. Not yet tested with
-MekTek's online play.
+Since 3.0 the game always draws through **Direct3D 11** instead of its 2002
+Direct3D 7 path (issue #70), and two visual upgrades are on by default, each
+with a key to switch back to the original look in a mission:
+
+- **per-pixel lighting** (issues #71, #173): 'Mechs and buildings lit per
+  pixel from their own normals and the game's sun, with relief from the
+  'Mech skins' normal maps and the terrain's shadow. **Ctrl+F10** switches
+  it off and on.
+- **upscaled textures** (issue #69): 'Mechs, camouflages, terrain,
+  buildings and skies upscaled from the game's own art (no new or
+  replacement art), with anti-aliasing. **Ctrl+F11** switches between them
+  and the original textures. They come as separate download files (see
+  step 2 above); without them the patch installs everything else.
 
 The patch does **not** reimplement the engine or change the single-player
 campaign.
 
-### Not a renderer replacement
+### What stays original
 
-The game must continue to look like the original 2002 release:
-
-- the original DirectX 7 rendering path (the optional Direct3D 11 renderer
-  draws the same picture)
-- original textures, models, lighting, water, terrain, skies, effects, and HUD
-- original 4:3 display modes
-- no HDR, TAA, baked GI, new shadows, new water, terrain or texture replacement,
-  grass/clutter, model replacement, widescreen/FOV changes, or HUD restyling
+- original models, water, skies, effects, HUD layout and 4:3 picture
+- Ctrl+F10 and Ctrl+F11 turn the new lighting and textures off, giving
+  the game's own picture
+- no HDR, TAA, baked GI, new water, replacement art, grass/clutter, model
+  replacement, widescreen/FOV changes, or HUD restyling
 - no 64-channel audio change
 
 The display changes are compatibility-oriented: windowed or borderless play at
@@ -143,7 +149,9 @@ Run `MW4Mercs-ModernizationPatch-Setup-<version>.exe`:
    MechWarrior 4: Mercenaries 3.1c.
 2. Windowed mode and the display fixes are always installed, and so is the
    Throttle Decay setting (off until you switch it on in the game). Tick
-   **MechWarrior 5-style controls** if you want them.
+   **MechWarrior 5-style controls** if you want them. **Upscaled textures**
+   is ticked when the `.mw4tex` texture files are next to the installer
+   (installing them takes a few minutes and about 12 GB of disk space).
 3. Click **Install**, then start the game as usual. It opens in a window; set
    the size and the Windowed option in Options > Video.
 
@@ -167,6 +175,8 @@ Build the installer with:
 
 ```powershell
 pwsh ./tools/New-Mw4Release.ps1     # dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe
+# with the texture bundles (the packs are built locally, tools/hdtextures):
+pwsh ./tools/New-Mw4Release.ps1 -TexturePack <pack folder> -NormalMaps <normal maps folder>
 ```
 
 ## Supported game

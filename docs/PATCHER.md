@@ -33,10 +33,18 @@ One window:
     which the ddraw proxy shows in place of the game's movies
     (`docs/HOOK.md`). A build without `hd-movies\` has no movies and the
     checkbox is disabled.
-  - *Direct3D 11 renderer* (optional, experimental, unticked by default;
-    issue #70): writes `[graphics] backend=d3d11` (unticked: `d3d7`), so the
-    ddraw proxy draws through its Direct3D 11 backend (`docs/D3D11.md`).
-    An update keeps the installed choice unless the checkbox is changed.
+  - *Upscaled textures* (ticked when the texture bundles are next to the
+    installer; issue #69, owner decision 2026-12-11): installs the
+    `MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex` files
+    found next to the Setup exe into `mw4patch-hd-textures\` and
+    `mw4patch-hd-normals\` and writes `[graphics] hd_textures=1` (see
+    "Texture bundles" below). Without the bundles the checkbox is disabled
+    and says so; an update without them keeps installed textures.
+  - Since 3.0.0 the **Direct3D 11 renderer** and its per-pixel lighting are
+    part of the required component, with no checkbox (owner decision
+    2026-12-11): every install writes `[graphics] backend=d3d11` and the
+    shipped `[graphics] lighting=1` (Ctrl+F10 in a mission switches the
+    lighting off, Ctrl+F11 the textures; `docs/D3D11.md`).
 - **Play** (enabled when the patch is installed) starts the game through the
   patch's windowed shortcut, or `MW4Mercs.exe -window` when the shortcut is
   missing, and closes the installer.
@@ -46,8 +54,8 @@ One window:
 Install/uninstall run on a worker thread; the result is shown in a message
 box. If the folder is not writable (Program Files), the installer offers to
 restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
-`--full-company`, `--hd-movies` / `--no-hd-movies` and `--d3d11` /
-`--no-d3d11`).
+`--full-company`, `--hd-movies` / `--no-hd-movies` and `--hd-textures` /
+`--no-hd-textures`).
 
 **Update** re-runs install over an existing install:
 
@@ -95,8 +103,9 @@ On install it:
    update keeps the player's values,
 6. extracts `dinput.dll`, `ddraw.dll`, and `mw4hook.ini` (with `[controls]
    mw5` set from the MW5 choice, `[campaign] full_company` from the full
-   company choice, `[graphics] backend` from the Direct3D 11 choice, and
-   `decay` carried over from an existing install),
+   company choice, `[graphics] backend=d3d11`, `[graphics] hd_textures`
+   from whether the textures are installed, and `decay` carried over from
+   an existing install),
 7. creates `MechWarrior 4 Mercenaries (Windowed).lnk` and updates the existing
    `Shortcut to MW4Mercs.exe.lnk` to use `-window`,
 8. sets the game's `Assets\Binaries\imagehlp.dll` (2003) aside as
@@ -107,12 +116,51 @@ On install it:
    movie (skipped when the file there already has the same hash; a file of
    the same name the patch did not install is the player's own and is kept);
    unticked on an update, removes the movies it installed,
-10. writes `mw4patch-install.ini` with installed hashes, backup names,
+10. with *Upscaled textures* and a complete bundle whose id differs from the
+   installed one: installs every file of the bundle (each checked by its
+   SHA-256), removes files an older bundle installed that the new one does
+   not have, and writes the list of installed files to
+   `mw4patch-textures.txt`; the same bundle again is left as it is.
+   Unticked, removes the installed textures,
+11. writes `mw4patch-install.ini` with installed hashes, backup names,
    `aside.imagehlp.dll`, `hd_movies=1|0`, `movie.<name>=<sha256>` per
-   installed movie and `hd_dir_created=1` when it made the folder.
+   installed movie, `hd_dir_created=1` when it made the folder,
+   `hd_textures=1|0` and `hd_textures_bundle=<id>`.
 
 Uninstall also deletes the movies the record lists (only when their hash
-still matches) and `mw4patch-hd\` when the patch created it and it is empty.
+still matches) and `mw4patch-hd\` when the patch created it and it is empty,
+and every file `mw4patch-textures.txt` lists (only inside
+`mw4patch-hd-textures\` and `mw4patch-hd-normals\`), the folders that leaves
+empty, and the list.
+
+## Texture bundles
+
+The upscaled textures (issue #69) and the 'Mech skins' normal maps (#173),
+about 11.4 GB, are too large for the installer exe and for one GitHub
+release file (2 GB at most). The release carries them as separate files,
+`MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, each under
+2,000,000,000 bytes; the player puts all of them next to the Setup exe.
+
+Format (`src/patcher/main.cpp`, "Upscaled texture bundles"): a 64-byte
+header (`MW4TEX01`, part, parts, a 16-byte bundle id, entries in this part
+and in all parts, bytes installed, the part file's size), then entries of
+whole files: path (UTF-8, relative to the game folder, only under the two
+texture folders), kind (stored, LZMS, or a copy of an identical file listed
+before), size and SHA-256. Each file is compressed on its own with Windows'
+LZMS (`cabinet.dll`, the Compression API; Windows 8 and later), about 18%
+smaller than the BC7 textures (zip: 16%, 7-Zip LZMA: 26%, measured
+2026-12-11). The installer reads the parts in order, decompresses and checks
+the files on up to 8 threads, and refuses a bundle whose parts are missing,
+cut short, or hold a path outside the texture folders. The bundle id is a
+hash of every path and its content.
+
+Built by `tools/New-Mw4TextureBundles.ps1 -Pack <approved pack> -Normals
+<normal maps>` (or `tools/New-Mw4Release.ps1 -TexturePack ... -NormalMaps
+...`): `tools/hdtextures/bundle_list.py` lists what the hook reads (the
+pack's `index.txt`, `camo.txt`, `sigs.txt` and the files they name, each
+`compost\<map>\compost.txt` and its pictures, the normal maps' `.dds`;
+leftovers of earlier builds stay out, identical files are stored once), and
+`mw4patch.exe bundle <list> <out-dir>` compresses them on every core.
 
 The movies are embedded as RCDATA from `IDR_HD_MOVIE_BASE` (1000) with a
 `<id> <name> <sha256>` list (`IDR_HD_LIST`); `src/patcher/build.ps1 -HdMovies
@@ -155,16 +203,18 @@ The console waits for Enter before closing so the result can be read.
 mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]
                        [--full-company | --no-full-company]
                        [--hd-movies | --no-hd-movies]
-                       [--d3d11 | --no-d3d11]
+                       [--hd-textures | --no-hd-textures]
 mw4patch.exe uninstall [install-dir] [--yes]
 mw4patch.exe verify    [install-dir]
 mw4patch.exe info      [install-dir]
+mw4patch.exe bundle    <list> <out-dir>
 ```
 
 If `install-dir` is omitted, the current directory is used. Without `--mw5` /
 `--no-mw5`, install keeps the installed MW5 setting (off on a first install);
-the same for `--full-company` / `--no-full-company` and `--d3d11` /
-`--no-d3d11` (`[graphics] backend`, off on a first install). A new `--mw5` /
+the same for `--full-company` / `--no-full-company`. Without
+`--hd-textures` / `--no-hd-textures`, the textures are installed when the
+bundles are next to `mw4patch.exe` or already installed. A new `--mw5` /
 `--no-mw5` also sets `[aim] track_pointer` to match; otherwise an existing
 `track_pointer` is kept, so an update never turns off the aim point on its
 own.

@@ -20,6 +20,21 @@ The version is `kToolVersion` in `src/patcher/main.cpp`. The build refuses a
 shipped `mw4hook.ini` with a `[debug]` section or an opt-in feature enabled.
 See `docs/PATCHER.md`.
 
+## Texture bundles
+
+```text
+dist\MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex
+```
+
+The upscaled textures and normal maps (issue #69), each file under 2 GB,
+released next to the installer; the installer installs them when they are in
+its folder. Build them with:
+
+```powershell
+pwsh ./tools/New-Mw4Release.ps1 -TexturePack <pack> -NormalMaps <normal maps>
+pwsh ./tools/New-Mw4TextureBundles.ps1 -Pack <pack> -Normals <normal maps>
+```
+
 ## Command-line installer
 
 ```text

@@ -3,7 +3,13 @@ param(
     # Skip rebuilding (use what is in artifacts\).
     [switch]$NoBuild,
     # Build without the upscaled movies (issue #52). A release needs them.
-    [switch]$NoHdMovies
+    [switch]$NoHdMovies,
+    # The approved upscaled texture pack and the skins' normal maps (both
+    # gitignored, tools\hdtextures): built into the release's texture bundles
+    # (dist\MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex).
+    # Without them the bundles already in dist\ are kept.
+    [string]$TexturePack = '',
+    [string]$NormalMaps = ''
 )
 
 # Builds the release: the GUI installer with the hook embedded.
@@ -39,11 +45,15 @@ if (-not $NoBuild) {
 }
 
 # The shipped settings must not enable development features or opt-in
-# behavior by default.
+# behavior by default. Since 3.0.0 (owner decision 2026-12-11) the Direct3D 11
+# renderer, its per-pixel lighting and the upscaled textures are on.
 $ini = Get-Content (Join-Path $repo 'artifacts\hook\mw4hook.ini') -Raw
 if ($ini -match '(?im)^\s*\[debug\]') { throw 'mw4hook.ini contains a [debug] section.' }
 if ($ini -match '(?im)^\s*(mw5|decay|track_pointer|gyro|full_company)\s*=\s*1') { throw 'mw4hook.ini enables an opt-in feature by default.' }
-if ($ini -match '(?im)^\s*backend\s*=\s*d3d11') { throw 'mw4hook.ini turns on the Direct3D 11 backend.' }
+if ($ini -notmatch '(?im)^\s*backend\s*=\s*d3d11') { throw 'mw4hook.ini does not turn on the Direct3D 11 backend.' }
+if ($ini -notmatch '(?im)^\s*lighting\s*=\s*1') { throw 'mw4hook.ini does not turn on the per-pixel lighting.' }
+if ($ini -match '(?im)^\s*view_distance\s*=\s*([2-9]|\d\d)') { throw 'mw4hook.ini turns on the shelved view distance (#174).' }
+if ($ini -match '(?im)^\s*(hd_textures_dir|normal_maps_dir)\s*=') { throw 'mw4hook.ini names a development texture folder.' }
 
 $setup = Join-Path $repo 'artifacts\MW4Mercs-ModernizationPatch-Setup.exe'
 if (-not (Test-Path $setup)) { throw "Missing build output: $setup" }
@@ -56,4 +66,18 @@ Write-Host "Release: $out"
 Write-Host ("SHA-256: {0}" -f (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant())
 foreach ($f in 'dinput.dll', 'ddraw.dll', 'mw4hook.ini') {
     Write-Host ('  {0}  {1} (embedded)' -f (Get-FileHash (Join-Path $repo "artifacts\hook\$f") -Algorithm SHA256).Hash.ToLowerInvariant(), $f)
+}
+
+# The upscaled textures (issue #69) ship as separate bundle files next to the
+# installer (too large for it and for one GitHub release file).
+if ($TexturePack) {
+    pwsh (Join-Path $PSScriptRoot 'New-Mw4TextureBundles.ps1') -Pack $TexturePack -Normals $NormalMaps -OutDir $dist
+    if ($LASTEXITCODE) { throw 'Texture bundles failed.' }
+} else {
+    $bundles = @(Get-ChildItem -LiteralPath $dist -Filter "MW4Mercs-ModernizationPatch-Textures-$version-*.mw4tex")
+    if ($bundles.Count) {
+        Write-Host "Texture bundles (not rebuilt): $($bundles.Count) in $dist"
+    } else {
+        Write-Warning "No texture bundles for $version in $dist (pass -TexturePack and -NormalMaps)"
+    }
 }

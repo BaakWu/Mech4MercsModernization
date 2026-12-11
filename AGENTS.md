@@ -25,6 +25,12 @@ Rebirth. The product is a runtime patch that:
   (`mw4patch-hd\`, about 270 MB; the originals are untouched and still
   played for sound and timing). The copies are built locally
   (`tools/hdmovies/`, into the gitignored `hd-movies\`) and never committed.
+  Third owner decision (2026-12-11, release 3.0.0): the upscaled textures
+  and the 'Mech skins' normal maps (issues #69, #173; about 11.4 GB, the
+  approved pack) ship as separate release files, the texture bundles,
+  installed by the installer into `mw4patch-hd-textures\` and
+  `mw4patch-hd-normals\` and removed on uninstall. Built locally
+  (`tools/New-Mw4TextureBundles.ps1`), never committed.
 - only acts on the supported build (every patch site is found by a unique
   byte pattern; anything else leaves the game untouched)
 
@@ -42,9 +48,17 @@ or asks for the game folder, verifies 3.1c, and installs:
   full_company`, issue #21, experimental): 7 lancemates where a mission
   allows any.
 - optionally (ticked by default) the upscaled movies (issue #52).
-- optionally the Direct3D 11 renderer (`[graphics] backend=d3d11`, issue
-  #70, experimental, unticked by default; 2026-12-03, release 2.3.0): the
-  same picture as the Direct3D 7 path (`docs/D3D11.md`).
+- the Direct3D 11 renderer with per-pixel lighting, always (owner decision
+  2026-12-11, release 3.0.0: `[graphics] backend=d3d11`, `lighting=1`, no
+  installer option; Ctrl+F10 in a mission switches the lighting off;
+  `docs/D3D11.md`). Until 3.0.0 it was an unticked experimental option.
+- the upscaled textures (issue #69, ticked when found): installed from the
+  release's separate texture bundles,
+  `MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, which
+  the player puts next to the Setup exe (owner decision 2026-12-11: the
+  textures ship with the release, on by default; Ctrl+F11 switches back to
+  the original textures). They are too large for the exe and for one
+  GitHub release file (`docs/PATCHER.md`, "Texture bundles").
 
 Its **Play** button starts the game through the patch's windowed shortcut.
 
@@ -177,7 +191,11 @@ picture** (no new shaders; checked by frame comparison against the Direct3D 7
 path, `docs/D3D11.md`). It stays opt-in (`[graphics] backend=d3d11`) until
 that check passes, and the rules above still apply to what it draws. New
 visuals on top of it (#71) and upscaled textures (#69) are separate,
-switchable layers. Reforged (MW4Engine, #64) is tabled: its look clashed with
+switchable layers. Owner decision (2026-12-11, release 3.0.0): Direct3D 11
+is always on, with no option to change it, and the upscaled textures and the
+per-pixel lighting (#173, the "Shaded" look) are on by default; Ctrl+F11 and
+Ctrl+F10 still switch each back to the original picture in game.
+Reforged (MW4Engine, #64) is tabled: its look clashed with
 the original art.
 
 Owner decision (2026-12-04, issue #69): **upscaled textures** are allowed as
@@ -383,7 +401,8 @@ dinput.dll / ddraw.dll          native runtime hook
 | `templates/options.ini` | Known-good configuration template |
 | `src/hook/` | Native dinput proxy and window/resolution hooks |
 | `src/patcher/` | Installer: GUI release build and command-line `mw4patch.exe` |
-| `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`) |
+| `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`); with `-TexturePack`/`-NormalMaps` also the texture bundles |
+| `tools/New-Mw4TextureBundles.ps1` | Builds the release's texture bundles (`dist\MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, each under 2 GB) from the approved pack (`tools/hdtextures/bundle_list.py`, `mw4patch.exe bundle`) |
 | `tools/Test-Mw4Regression.ps1` | Release regression test: fresh extraction, installer, every feature in the real game, uninstall (issue #45) |
 | `tools/Invoke-Mw4D3DCensus.ps1` | Development: DirectDraw / Direct3D 7 API census through menus, MechLab and two missions (issue #70) |
 | `tools/Invoke-Mw4D3D11Compare.ps1` | Development: the same menu route on the Direct3D 7 path and the Direct3D 11 backend, raw frames compared (issue #70) |
@@ -449,7 +468,10 @@ High-value files:
 9. **The release is the GUI installer** built by `tools/New-Mw4Release.ps1`.
    It must never write a file named like a game file (the game folder has its
    own `README.txt`), and the shipped `mw4hook.ini` must not enable debug or
-   opt-in features (the build checks).
+   opt-in features (the build checks). Since 3.0.0 it must turn on Direct3D
+   11 and the lighting (owner decision 2026-12-11; the build checks that
+   too). A release also uploads the texture bundles
+   (`dist\MW4Mercs-ModernizationPatch-Textures-<version>-*.mw4tex`).
 10. **Document every binary change** with:
     - target file name and SHA-256
     - version

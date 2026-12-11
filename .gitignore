@@ -29,6 +29,8 @@
 /dist/*.exe
 /dist/*.zip
 /dist/*.pdb
+/dist/*.mw4tex
+/dist/*.tmp
 
 # Hook build output and local link leftovers.
 /src/hook/bin/

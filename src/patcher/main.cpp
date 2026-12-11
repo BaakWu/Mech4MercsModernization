@@ -18,7 +18,15 @@
 #include <wincrypt.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdarg>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <cstdlib>
 #include <cstdio>
 #include <cwchar>
@@ -32,7 +40,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"2.3.0";
+constexpr const wchar_t* kToolVersion = L"3.0.0";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -60,6 +68,14 @@ constexpr const wchar_t* kExistingShortcutBackup =
 // Upscaled movies (issue #52), played by the ddraw proxy from this folder.
 // Optional component; the release embeds them (owner decision 2026-11-28).
 constexpr const wchar_t* kHdDirName = L"mw4patch-hd";
+// Upscaled textures (issue #69) and the 'Mech skins' normal maps (#173),
+// installed from the release's separate texture bundles (owner decision
+// 2026-12-11). The hook reads them from these folders (its defaults).
+constexpr const wchar_t* kTexDirName = L"mw4patch-hd-textures";
+constexpr const wchar_t* kNormalDirName = L"mw4patch-hd-normals";
+// The files the bundles installed, one per line (uninstall removes them).
+constexpr const wchar_t* kTexListName = L"mw4patch-textures.txt";
+constexpr const wchar_t* kTexBundlePrefix = L"MW4Mercs-ModernizationPatch-Textures-";
 
 // ---------------------------------------------------------------------------
 // Console and string helpers
@@ -809,6 +825,7 @@ struct RollbackState {
     bool imagehlpSetAside = false;
     std::vector<std::wstring> moviesWritten;
     bool hdDirCreated = false;
+    std::vector<std::wstring> texturesWritten;
 };
 
 // Sets the game's imagehlp.dll aside (see kImagehlpName). Returns true when
@@ -855,6 +872,26 @@ void Rollback(const std::wstring& install, const RollbackState& state) {
     }
     if (state.hdDirCreated) {
         RemoveDirectoryW(Join(install, kHdDirName).c_str());  // only when empty
+    }
+    if (!state.texturesWritten.empty()) {
+        std::vector<std::wstring> dirs;
+        for (const std::wstring& file : state.texturesWritten) {
+            DeleteFileW(file.c_str());
+            const size_t slash = file.find_last_of(L'\\');
+            if (slash != std::wstring::npos) {
+                dirs.push_back(file.substr(0, slash));
+            }
+        }
+        std::sort(dirs.begin(), dirs.end());
+        dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
+        std::sort(dirs.begin(), dirs.end(),
+                  [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
+        for (const std::wstring& dir : dirs) {
+            RemoveDirectoryW(dir.c_str());  // only when empty
+        }
+        for (const wchar_t* top : {kTexDirName, kNormalDirName}) {
+            RemoveDirectoryW(Join(install, top).c_str());
+        }
     }
     if (state.imagehlpSetAside) {
         RestoreImagehlp(install);
@@ -940,16 +977,15 @@ int InstalledFullCompany(const std::wstring& install) {
     return InstalledIniInt(install, L"campaign", L"full_company");
 }
 
-// [graphics] backend: 1 = the Direct3D 11 renderer (issue #70), 0 = the
-// original Direct3D 7 path, -1 when the patch is not installed.
-int InstalledD3d11(const std::wstring& install) {
-    const std::wstring path = Join(install, kIniName);
-    if (!FileExists(path)) {
+// The upscaled textures (issue #69): 1 / 0 from the install record, -1 when
+// the patch is not installed or the record predates them.
+int InstalledHdTextures(const std::wstring& install) {
+    std::map<std::string, std::string> record;
+    if (!ReadKeyValueFile(Join(install, kRecordName), record)) {
         return -1;
     }
-    wchar_t value[32] = {};
-    GetPrivateProfileStringW(L"graphics", L"backend", L"d3d7", value, 32, path.c_str());
-    return _wcsicmp(value, L"d3d11") == 0 ? 1 : 0;
+    auto it = record.find("hd_textures");
+    return it == record.end() ? -1 : (it->second == "1" ? 1 : 0);
 }
 
 // The upscaled movies component (issue #52): 1 / 0 from the install record,
@@ -1023,16 +1059,884 @@ void SetIniValue(std::string& text, const std::string& section, const std::strin
     text.insert(end, key + "=" + value + "\r\n");
 }
 
+// ---------------------------------------------------------------------------
+// Upscaled texture bundles (issue #69; owner decision 2026-12-11)
+// ---------------------------------------------------------------------------
+// About 11 GB of textures and normal maps: too large for the installer exe
+// and for one GitHub release file (2 GB at most). The release carries them as
+//   MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex
+// next to the Setup exe. Each part holds whole files, each compressed on its
+// own with Windows' LZMS (cabinet.dll, Windows 8 and later) and checked by its
+// SHA-256 when installed:
+//   header, 64 bytes: "MW4TEX01", u32 part (1-based), u32 parts,
+//     u8 bundle id[16], u32 entries in this part, u32 entries in all parts,
+//     u64 bytes installed by all parts, u64 size of this part file, u64 0
+//   entry: u16 path length, u8 kind (0 stored, 1 LZMS, 2 a copy of the file
+//     its data names), u8 0, u64 size, u64 data size, u8 sha256[32],
+//     path (UTF-8, '/', relative to the game folder), data
+// Built by `mw4patch.exe bundle` (tools/New-Mw4TextureBundles.ps1). The id
+// is a hash of every path and its content, so an update with the same
+// textures leaves the installed ones as they are.
+
+constexpr char kTexMagic[8] = {'M', 'W', '4', 'T', 'E', 'X', '0', '1'};
+constexpr size_t kTexHeaderSize = 64;
+constexpr size_t kTexEntryFixed = 2 + 1 + 1 + 8 + 8 + 32;
+constexpr uint64_t kTexPartLimit = 2000000000ull;  // GitHub: under 2 GiB a file
+constexpr DWORD kLzms = 5;                         // COMPRESS_ALGORITHM_LZMS
+
+// The Compression API, loaded at run time (the installer itself still starts
+// on Windows 7; only the textures need it).
+struct CabinetApi {
+    BOOL(WINAPI* CreateCompressor)(DWORD, void*, void**) = nullptr;
+    BOOL(WINAPI* Compress)(void*, const void*, SIZE_T, void*, SIZE_T, SIZE_T*) = nullptr;
+    BOOL(WINAPI* CloseCompressor)(void*) = nullptr;
+    BOOL(WINAPI* CreateDecompressor)(DWORD, void*, void**) = nullptr;
+    BOOL(WINAPI* Decompress)(void*, const void*, SIZE_T, void*, SIZE_T, SIZE_T*) = nullptr;
+    BOOL(WINAPI* CloseDecompressor)(void*) = nullptr;
+    bool ok = false;
+};
+
+template <typename F>
+void LoadProc(HMODULE module, const char* name, F* out) {
+    *out = reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+}
+
+const CabinetApi& Cabinet() {
+    static const CabinetApi api = [] {
+        CabinetApi a;
+        wchar_t system[MAX_PATH] = {};
+        GetSystemDirectoryW(system, MAX_PATH);
+        HMODULE m = LoadLibraryW(Join(system, L"cabinet.dll").c_str());
+        if (m) {
+            LoadProc(m, "CreateCompressor", &a.CreateCompressor);
+            LoadProc(m, "Compress", &a.Compress);
+            LoadProc(m, "CloseCompressor", &a.CloseCompressor);
+            LoadProc(m, "CreateDecompressor", &a.CreateDecompressor);
+            LoadProc(m, "Decompress", &a.Decompress);
+            LoadProc(m, "CloseDecompressor", &a.CloseDecompressor);
+        }
+        a.ok = a.CreateCompressor && a.Compress && a.CloseCompressor && a.CreateDecompressor &&
+               a.Decompress && a.CloseDecompressor;
+        return a;
+    }();
+    return api;
+}
+
+bool Sha256Digest(const void* data, size_t size, BYTE digest[32]) {
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    bool ok = false;
+    if (CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
+        if (CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash)) {
+            DWORD length = 32;
+            ok = CryptHashData(hash, static_cast<const BYTE*>(data), static_cast<DWORD>(size), 0) &&
+                 CryptGetHashParam(hash, HP_HASHVAL, digest, &length, 0) && length == 32;
+            CryptDestroyHash(hash);
+        }
+        CryptReleaseContext(provider, 0);
+    }
+    return ok;
+}
+
+template <typename T>
+T GetLe(const BYTE* p) {
+    T v;
+    memcpy(&v, p, sizeof(T));
+    return v;
+}
+
+template <typename T>
+void PutLe(BYTE* p, T v) {
+    memcpy(p, &v, sizeof(T));
+}
+
+bool ReadExact(HANDLE file, void* buffer, size_t size) {
+    BYTE* p = static_cast<BYTE*>(buffer);
+    while (size) {
+        DWORD got = 0;
+        if (!ReadFile(file, p, static_cast<DWORD>(std::min<size_t>(size, 1 << 24)), &got, nullptr) ||
+            got == 0) {
+            return false;
+        }
+        p += got;
+        size -= got;
+    }
+    return true;
+}
+
+bool WriteExact(HANDLE file, const void* data, size_t size) {
+    const BYTE* p = static_cast<const BYTE*>(data);
+    while (size) {
+        DWORD put = 0;
+        if (!WriteFile(file, p, static_cast<DWORD>(std::min<size_t>(size, 1 << 24)), &put, nullptr) ||
+            put == 0) {
+            return false;
+        }
+        p += put;
+        size -= put;
+    }
+    return true;
+}
+
+// Without WriteFileAll's flush: thousands of texture files.
+bool WriteFileQuick(const std::wstring& path, const void* data, size_t size) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const bool ok = WriteExact(file, data, size);
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(path.c_str());
+    }
+    return ok;
+}
+
+// A bundle path is installed only into the two texture folders.
+bool SafeTexPath(const std::string& path) {
+    if (path.empty() || path.size() > 200 || path.back() == '/') {
+        return false;
+    }
+    if (path.rfind("mw4patch-hd-textures/", 0) != 0 && path.rfind("mw4patch-hd-normals/", 0) != 0) {
+        return false;
+    }
+    if (path.find("..") != std::string::npos || path.find(':') != std::string::npos ||
+        path.find('\\') != std::string::npos || path.find("//") != std::string::npos) {
+        return false;
+    }
+    for (char c : path) {
+        if (static_cast<unsigned char>(c) < 0x20) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// "mw4patch-hd-textures/compost/x/c0.dds" -> L"mw4patch-hd-textures\\compost\\x\\c0.dds"
+std::wstring TexRelative(const std::string& path) {
+    std::wstring w = Utf8ToWide(path);
+    std::replace(w.begin(), w.end(), L'/', L'\\');
+    return w;
+}
+
+// Creates the folders between the game folder and a file in it.
+bool EnsureParentDirs(const std::wstring& install, const std::wstring& full) {
+    size_t pos = install.size() + 1;
+    for (;;) {
+        const size_t slash = full.find(L'\\', pos);
+        if (slash == std::wstring::npos) {
+            return true;
+        }
+        const std::wstring dir = full.substr(0, slash);
+        if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            return false;
+        }
+        pos = slash + 1;
+    }
+}
+
+struct TexPart {
+    std::wstring path;
+    uint32_t part = 0;
+    uint32_t parts = 0;
+    uint32_t entries = 0;
+    uint32_t total_entries = 0;
+    std::string id;  // hex
+    uint64_t total_bytes = 0;
+    uint64_t size = 0;
+    bool size_ok = false;  // the file is as long as its header says
+};
+
+bool ReadTexHeader(const std::wstring& path, TexPart* out) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BYTE h[kTexHeaderSize] = {};
+    LARGE_INTEGER size{};
+    const bool ok = ReadExact(file, h, sizeof(h)) && GetFileSizeEx(file, &size);
+    CloseHandle(file);
+    if (!ok || memcmp(h, kTexMagic, sizeof(kTexMagic)) != 0) {
+        return false;
+    }
+    out->path = path;
+    out->part = GetLe<uint32_t>(h + 8);
+    out->parts = GetLe<uint32_t>(h + 12);
+    out->id = HexEncode(h + 16, 16);
+    out->entries = GetLe<uint32_t>(h + 32);
+    out->total_entries = GetLe<uint32_t>(h + 36);
+    out->total_bytes = GetLe<uint64_t>(h + 40);
+    out->size = GetLe<uint64_t>(h + 48);
+    out->size_ok = static_cast<uint64_t>(size.QuadPart) == out->size;
+    return out->part >= 1 && out->part <= out->parts && out->parts <= 1000;
+}
+
+struct TexBundle {
+    std::string id;
+    uint32_t parts = 0;
+    std::vector<TexPart> found;  // by part number
+    uint32_t files = 0;
+    uint64_t bytes = 0;     // installed
+    uint64_t download = 0;  // the part files
+    bool complete = false;
+    std::wstring problem;   // why an incomplete one cannot be used
+};
+
+std::wstring FileNameOf(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+// The texture bundle in `dir`: a complete one when there is one (this
+// version's first), else the most complete one and what is wrong with it.
+TexBundle FindTextureBundle(const std::wstring& dir) {
+    std::map<std::string, TexBundle> by_id;
+    WIN32_FIND_DATAW fd{};
+    HANDLE find =
+        FindFirstFileW(Join(dir, std::wstring(kTexBundlePrefix) + L"*.mw4tex").c_str(), &fd);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            TexPart p;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                !ReadTexHeader(Join(dir, fd.cFileName), &p)) {
+                continue;
+            }
+            TexBundle& b = by_id[p.id];
+            b.id = p.id;
+            b.parts = p.parts;
+            b.files = p.total_entries;
+            b.bytes = p.total_bytes;
+            const bool again = std::any_of(b.found.begin(), b.found.end(),
+                                           [&](const TexPart& q) { return q.part == p.part; });
+            if (!again) {
+                b.found.push_back(p);
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    const std::wstring mine = std::wstring(kTexBundlePrefix) + kToolVersion + L"-";
+    TexBundle best;
+    long long best_score = -1;
+    for (auto& pair : by_id) {
+        TexBundle& b = pair.second;
+        std::sort(b.found.begin(), b.found.end(),
+                  [](const TexPart& x, const TexPart& y) { return x.part < y.part; });
+        std::wstring missing;
+        std::wstring broken;
+        bool this_version = false;
+        for (uint32_t k = 1; k <= b.parts; ++k) {
+            auto it = std::find_if(b.found.begin(), b.found.end(),
+                                   [&](const TexPart& q) { return q.part == k; });
+            if (it == b.found.end()) {
+                missing += (missing.empty() ? L"" : L", ") + std::to_wstring(k) + L"of" +
+                           std::to_wstring(b.parts);
+                continue;
+            }
+            const std::wstring name = FileNameOf(it->path);
+            this_version = this_version || _wcsnicmp(name.c_str(), mine.c_str(), mine.size()) == 0;
+            if (!it->size_ok) {
+                broken += (broken.empty() ? L"" : L", ") + name;
+            } else {
+                b.download += it->size;
+            }
+        }
+        b.complete = missing.empty() && broken.empty();
+        if (!missing.empty()) {
+            b.problem = L"texture bundle part(s) " + missing + L" not found (all " +
+                        std::to_wstring(b.parts) + L" .mw4tex files are needed)";
+        } else if (!broken.empty()) {
+            b.problem = L"incomplete download, download it again: " + broken;
+        }
+        const long long score = (b.complete ? 1000000LL : 0) + (this_version ? 10000LL : 0) +
+                                static_cast<long long>(b.found.size());
+        if (score > best_score) {
+            best_score = score;
+            best = b;
+        }
+    }
+    return best;
+}
+
+struct TexJob {
+    std::string path;
+    BYTE kind = 0;
+    uint64_t size = 0;
+    BYTE sha[32] = {};
+    std::vector<BYTE> data;
+};
+
+// Installs a complete bundle into the game folder. `files` gets every path it
+// installs (relative, '\\'), `written` every file written (for a rollback).
+bool InstallTextureBundle(const std::wstring& install, const TexBundle& bundle,
+                          std::vector<std::wstring>* files, std::vector<std::wstring>* written) {
+    const CabinetApi& cab = Cabinet();
+    if (!cab.ok) {
+        PrintError(L"error: the textures need Windows 8 or later (cabinet.dll compression)\n");
+        return false;
+    }
+    ULARGE_INTEGER free_bytes{};
+    if (GetDiskFreeSpaceExW(install.c_str(), &free_bytes, nullptr, nullptr) &&
+        free_bytes.QuadPart < bundle.bytes + (512ull << 20)) {
+        PrintError(L"error: not enough free disk space for the textures: %llu MB needed, %llu MB "
+                   L"free\n",
+                   (bundle.bytes >> 20) + 512, free_bytes.QuadPart >> 20);
+        return false;
+    }
+
+    std::mutex lock;
+    std::condition_variable cv;
+    std::deque<TexJob> queue;
+    bool done = false;
+    std::atomic<bool> failed{false};
+    std::wstring error;
+    auto fail = [&](const std::wstring& why) {
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (!failed.exchange(true)) {
+                error = why;
+            }
+        }
+        cv.notify_all();
+    };
+
+    const unsigned count = (std::max)(1u, (std::min)(8u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> workers;
+    for (unsigned i = 0; i < count; ++i) {
+        workers.emplace_back([&]() {
+            void* decompressor = nullptr;
+            if (!cab.CreateDecompressor(kLzms, nullptr, &decompressor)) {
+                fail(L"could not start Windows' LZMS decompressor");
+                return;
+            }
+            std::vector<BYTE> out;
+            for (;;) {
+                TexJob job;
+                {
+                    std::unique_lock<std::mutex> guard(lock);
+                    cv.wait(guard, [&] { return !queue.empty() || done || failed.load(); });
+                    if (failed || queue.empty()) {
+                        break;
+                    }
+                    job = std::move(queue.front());
+                    queue.pop_front();
+                }
+                cv.notify_all();
+                const std::vector<BYTE>* content = &job.data;
+                if (job.kind == 1) {
+                    out.resize(static_cast<size_t>(job.size));
+                    SIZE_T got = 0;
+                    if (!cab.Decompress(decompressor, job.data.data(), job.data.size(), out.data(),
+                                        out.size(), &got) ||
+                        got != job.size) {
+                        fail(L"damaged data in the texture bundle: " + Utf8ToWide(job.path) +
+                             L" (download the bundle again)");
+                        break;
+                    }
+                    content = &out;
+                } else if (job.data.size() != job.size) {
+                    fail(L"damaged entry in the texture bundle: " + Utf8ToWide(job.path));
+                    break;
+                }
+                BYTE digest[32] = {};
+                if (!Sha256Digest(content->data(), content->size(), digest) ||
+                    memcmp(digest, job.sha, 32) != 0) {
+                    fail(L"checksum mismatch in the texture bundle: " + Utf8ToWide(job.path) +
+                         L" (download the bundle again)");
+                    break;
+                }
+                const std::wstring target = Join(install, TexRelative(job.path));
+                if (!EnsureParentDirs(install, target) ||
+                    !WriteFileQuick(target, content->data(), content->size())) {
+                    fail(L"could not write " + target);
+                    break;
+                }
+                std::lock_guard<std::mutex> guard(lock);
+                written->push_back(target);
+            }
+            cab.CloseDecompressor(decompressor);
+        });
+    }
+
+    std::vector<std::pair<std::string, std::string>> copies;  // file, identical file
+    std::set<std::string> seen;
+    uint32_t queued = 0;
+    for (const TexPart& part : bundle.found) {
+        if (failed) {
+            break;
+        }
+        HANDLE file = CreateFileW(part.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            fail(L"could not open " + part.path);
+            break;
+        }
+        Print(L"  textures: %ls\n", FileNameOf(part.path).c_str());
+        BYTE header[kTexHeaderSize];
+        bool ok = ReadExact(file, header, sizeof(header));
+        for (uint32_t e = 0; ok && e < part.entries && !failed; ++e) {
+            BYTE fixed[kTexEntryFixed];
+            if (!ReadExact(file, fixed, sizeof(fixed))) {
+                ok = false;
+                break;
+            }
+            TexJob job;
+            const uint16_t length = GetLe<uint16_t>(fixed);
+            job.kind = fixed[2];
+            job.size = GetLe<uint64_t>(fixed + 4);
+            const uint64_t data_size = GetLe<uint64_t>(fixed + 12);
+            memcpy(job.sha, fixed + 20, 32);
+            if (length == 0 || job.kind > 2 || job.size > (1ull << 31) || data_size > (1ull << 31)) {
+                ok = false;
+                break;
+            }
+            job.path.resize(length);
+            job.data.resize(static_cast<size_t>(data_size));
+            if (!ReadExact(file, &job.path[0], length) ||
+                (data_size && !ReadExact(file, job.data.data(), job.data.size()))) {
+                ok = false;
+                break;
+            }
+            if (!SafeTexPath(job.path) || !seen.insert(job.path).second) {
+                fail(L"unexpected path in the texture bundle: " + Utf8ToWide(job.path));
+                break;
+            }
+            files->push_back(TexRelative(job.path));
+            if (job.kind == 2) {
+                std::string source(job.data.begin(), job.data.end());
+                if (!SafeTexPath(source)) {
+                    fail(L"unexpected path in the texture bundle: " + Utf8ToWide(source));
+                    break;
+                }
+                copies.emplace_back(job.path, source);
+                continue;
+            }
+            {
+                std::unique_lock<std::mutex> guard(lock);
+                cv.wait(guard, [&] { return queue.size() < 32 || failed.load(); });
+                if (failed) {
+                    break;
+                }
+                queue.push_back(std::move(job));
+            }
+            cv.notify_all();
+            if (++queued % 2000 == 0) {
+                Print(L"  textures: %u of %u files\n", queued, bundle.files);
+            }
+        }
+        CloseHandle(file);
+        if (!ok) {
+            fail(L"the texture bundle file is damaged: " + part.path + L" (download it again)");
+        }
+    }
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        done = true;
+    }
+    cv.notify_all();
+    for (std::thread& t : workers) {
+        t.join();
+    }
+    for (const auto& copy : copies) {
+        if (failed) {
+            break;
+        }
+        const std::wstring target = Join(install, TexRelative(copy.first));
+        const std::wstring source = Join(install, TexRelative(copy.second));
+        if (!EnsureParentDirs(install, target) || !CopyFileW(source.c_str(), target.c_str(), FALSE)) {
+            fail(L"could not write " + target);
+            break;
+        }
+        written->push_back(target);
+    }
+    if (!failed && files->size() != bundle.files) {
+        fail(L"the texture bundle lists " + std::to_wstring(bundle.files) + L" files but holds " +
+             std::to_wstring(files->size()));
+    }
+    if (failed) {
+        PrintError(L"error: %ls\n", error.c_str());
+        return false;
+    }
+    Print(L"Upscaled textures: %zu files installed (%llu MB)\n", files->size(), bundle.bytes >> 20);
+    return true;
+}
+
+bool WriteTextureList(const std::wstring& install, const std::string& id,
+                      const std::vector<std::wstring>& files) {
+    std::string text = "# MechWarrior 4 Mercenaries Modernization Patch: upscaled textures from "
+                       "bundle " + id + "; uninstall removes these files\r\n";
+    for (const std::wstring& f : files) {
+        text += WideToUtf8(f) + "\r\n";
+    }
+    return WriteFileAll(Join(install, kTexListName), text.data(), text.size());
+}
+
+// Removes the files mw4patch-textures.txt lists (except `keep`) and the
+// folders they leave empty; the list too unless files are kept. Only paths
+// in the two texture folders are touched.
+void RemoveListedTextures(const std::wstring& install,
+                          const std::set<std::wstring>* keep = nullptr) {
+    const std::wstring list = Join(install, kTexListName);
+    std::vector<BYTE> data;
+    if (!ReadFileAll(list, data)) {
+        return;
+    }
+    std::string text(data.begin(), data.end());
+    std::vector<std::wstring> dirs;
+    std::set<std::wstring> seen_dirs;
+    int removed = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        eol = eol == std::string::npos ? text.size() : eol;
+        std::string line = TrimAscii(text.substr(pos, eol - pos));
+        pos = eol + 1;
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        std::replace(line.begin(), line.end(), '\\', '/');
+        if (!SafeTexPath(line)) {
+            continue;
+        }
+        const std::wstring rel = TexRelative(line);
+        if (keep && keep->count(rel)) {
+            continue;
+        }
+        if (DeleteFileW(Join(install, rel).c_str())) {
+            ++removed;
+        }
+        for (size_t s = rel.find_last_of(L'\\'); s != std::wstring::npos && s > 0;
+             s = s ? rel.find_last_of(L'\\', s - 1) : std::wstring::npos) {
+            const std::wstring dir = rel.substr(0, s);
+            if (seen_dirs.insert(dir).second) {
+                dirs.push_back(dir);
+            }
+        }
+    }
+    std::sort(dirs.begin(), dirs.end(),
+              [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
+    for (const std::wstring& dir : dirs) {
+        RemoveDirectoryW(Join(install, dir).c_str());  // only when empty
+    }
+    if (!keep) {
+        DeleteFileW(list.c_str());
+    }
+    if (removed) {
+        Print(L"Removed %d upscaled texture file(s)\n", removed);
+    }
+}
+
+// The installed texture bundle's id ("" when none is installed).
+std::string InstalledTextureBundle(const std::wstring& install) {
+    std::map<std::string, std::string> record;
+    if (!ReadKeyValueFile(Join(install, kRecordName), record) ||
+        !FileExists(Join(install, kTexListName))) {
+        return std::string();
+    }
+    auto it = record.find("hd_textures_bundle");
+    return it == record.end() ? std::string() : it->second;
+}
+
+// mw4patch.exe bundle <list> <out-dir>: the release's texture bundles from the
+// list tools/hdtextures/bundle_list.py writes ("F<TAB>source<TAB>path" and
+// "C<TAB>path<TAB>identical path" lines).
+int CommandBundle(const std::wstring& list_path, const std::wstring& out_dir) {
+    const CabinetApi& cab = Cabinet();
+    if (!cab.ok) {
+        PrintError(L"error: cabinet.dll compression is not available\n");
+        return 1;
+    }
+    struct Item {
+        bool copy = false;
+        std::wstring source;
+        std::string path;
+        std::string from;
+    };
+    std::vector<Item> items;
+    {
+        std::vector<BYTE> data;
+        if (!ReadFileAll(list_path, data)) {
+            PrintError(L"error: cannot read %ls\n", list_path.c_str());
+            return 1;
+        }
+        std::string text(data.begin(), data.end());
+        std::set<std::string> paths;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t eol = text.find('\n', pos);
+            eol = eol == std::string::npos ? text.size() : eol;
+            std::string line = text.substr(pos, eol - pos);
+            pos = eol + 1;
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+            const size_t a = line.find('\t');
+            const size_t b = a == std::string::npos ? a : line.find('\t', a + 1);
+            if (b == std::string::npos || (line[0] != 'F' && line[0] != 'C')) {
+                PrintError(L"error: bad list line: %hs\n", line.c_str());
+                return 1;
+            }
+            Item item;
+            item.copy = line[0] == 'C';
+            if (item.copy) {
+                item.path = line.substr(a + 1, b - a - 1);
+                item.from = line.substr(b + 1);
+                if (!paths.count(item.from)) {
+                    PrintError(L"error: copy of a file not listed before: %hs\n", line.c_str());
+                    return 1;
+                }
+            } else {
+                item.source = Utf8ToWide(line.substr(a + 1, b - a - 1));
+                item.path = line.substr(b + 1);
+            }
+            if (!SafeTexPath(item.path) || !paths.insert(item.path).second) {
+                PrintError(L"error: bad or repeated path: %hs\n", item.path.c_str());
+                return 1;
+            }
+            items.push_back(item);
+        }
+    }
+    if (items.empty()) {
+        PrintError(L"error: the list is empty\n");
+        return 1;
+    }
+    CreateDirectoryW(out_dir.c_str(), nullptr);
+    const std::wstring stem = std::wstring(kTexBundlePrefix) + kToolVersion + L"-";
+    {
+        // This version's earlier bundles.
+        WIN32_FIND_DATAW fd{};
+        HANDLE find = FindFirstFileW(Join(out_dir, stem + L"*").c_str(), &fd);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                DeleteFileW(Join(out_dir, fd.cFileName).c_str());
+            } while (FindNextFileW(find, &fd));
+            FindClose(find);
+        }
+    }
+
+    struct Slot {
+        bool ready = false;
+        BYTE kind = 0;
+        uint64_t size = 0;
+        BYTE sha[32] = {};
+        std::vector<BYTE> data;
+        std::wstring error;
+    };
+    std::vector<Slot> slots(items.size());
+    std::mutex lock;
+    std::condition_variable cv;
+    std::atomic<size_t> next{0};
+    size_t written_up_to = 0;
+    std::atomic<bool> failed{false};
+    const unsigned count = (std::max)(1u, std::thread::hardware_concurrency());
+    std::vector<std::thread> workers;
+    for (unsigned w = 0; w < count; ++w) {
+        workers.emplace_back([&]() {
+            void* compressor = nullptr;
+            if (!cab.CreateCompressor(kLzms, nullptr, &compressor)) {
+                failed = true;
+                cv.notify_all();
+                return;
+            }
+            for (;;) {
+                const size_t i = next++;
+                if (i >= items.size()) {
+                    break;
+                }
+                {
+                    std::unique_lock<std::mutex> guard(lock);
+                    cv.wait(guard, [&] { return i < written_up_to + 96 || failed.load(); });
+                    if (failed) {
+                        break;
+                    }
+                }
+                Slot slot;
+                const Item& item = items[i];
+                if (item.copy) {
+                    slot.kind = 2;
+                    slot.data.assign(item.from.begin(), item.from.end());
+                } else {
+                    std::vector<BYTE> raw;
+                    if (!ReadFileAll(item.source, raw) ||
+                        !Sha256Digest(raw.data(), raw.size(), slot.sha)) {
+                        slot.error = L"cannot read " + item.source;
+                    } else {
+                        slot.size = raw.size();
+                        std::vector<BYTE> out(raw.size() + raw.size() / 2 + 65536);
+                        SIZE_T got = 0;
+                        if (!raw.empty() && cab.Compress(compressor, raw.data(), raw.size(), out.data(),
+                                                         out.size(), &got) &&
+                            got < raw.size()) {
+                            out.resize(got);
+                            slot.kind = 1;
+                            slot.data = std::move(out);
+                        } else {
+                            slot.kind = 0;
+                            slot.data = std::move(raw);
+                        }
+                    }
+                }
+                slot.ready = true;
+                {
+                    std::lock_guard<std::mutex> guard(lock);
+                    slots[i] = std::move(slot);
+                }
+                cv.notify_all();
+            }
+            cab.CloseCompressor(compressor);
+        });
+    }
+
+    struct PartInfo {
+        std::wstring temp;
+        uint32_t entries = 0;
+        uint64_t size = 0;
+    };
+    std::vector<PartInfo> parts;
+    HANDLE out = INVALID_HANDLE_VALUE;
+    std::map<std::string, uint64_t> sizes;
+    std::string id_text;
+    uint64_t total_bytes = 0;
+    uint64_t total_data = 0;
+    std::wstring error;
+    auto finish_part = [&]() {
+        if (out != INVALID_HANDLE_VALUE) {
+            CloseHandle(out);
+            out = INVALID_HANDLE_VALUE;
+        }
+    };
+    for (size_t i = 0; i < items.size() && error.empty(); ++i) {
+        Slot slot;
+        {
+            std::unique_lock<std::mutex> guard(lock);
+            cv.wait(guard, [&] { return slots[i].ready || failed.load(); });
+            if (!slots[i].ready) {
+                error = L"the compressor could not start";
+                break;
+            }
+            slot = std::move(slots[i]);
+        }
+        if (!slot.error.empty()) {
+            error = slot.error;
+            break;
+        }
+        const Item& item = items[i];
+        if (item.copy) {
+            slot.size = sizes[item.from];
+            id_text += item.path + " =" + item.from + "\n";
+        } else {
+            id_text += item.path + " " + HexEncode(slot.sha, 32) + "\n";
+        }
+        sizes[item.path] = slot.size;
+        total_bytes += slot.size;
+        const uint64_t entry = kTexEntryFixed + item.path.size() + slot.data.size();
+        if (out != INVALID_HANDLE_VALUE && parts.back().size + entry > kTexPartLimit) {
+            finish_part();
+        }
+        if (out == INVALID_HANDLE_VALUE) {
+            PartInfo p;
+            p.temp = Join(out_dir, stem + L"part" + std::to_wstring(parts.size() + 1) + L".tmp");
+            out = CreateFileW(p.temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+            BYTE zero[kTexHeaderSize] = {};
+            if (out == INVALID_HANDLE_VALUE || !WriteExact(out, zero, sizeof(zero))) {
+                error = L"cannot write " + p.temp;
+                break;
+            }
+            p.size = kTexHeaderSize;
+            parts.push_back(p);
+        }
+        BYTE fixed[kTexEntryFixed] = {};
+        PutLe<uint16_t>(fixed, static_cast<uint16_t>(item.path.size()));
+        fixed[2] = slot.kind;
+        PutLe<uint64_t>(fixed + 4, slot.size);
+        PutLe<uint64_t>(fixed + 12, static_cast<uint64_t>(slot.data.size()));
+        memcpy(fixed + 20, slot.sha, 32);
+        if (!WriteExact(out, fixed, sizeof(fixed)) ||
+            !WriteExact(out, item.path.data(), item.path.size()) ||
+            (!slot.data.empty() && !WriteExact(out, slot.data.data(), slot.data.size()))) {
+            error = L"cannot write " + parts.back().temp;
+            break;
+        }
+        parts.back().entries++;
+        parts.back().size += entry;
+        total_data += slot.data.size();
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            written_up_to = i + 1;
+        }
+        cv.notify_all();
+        if ((i + 1) % 1000 == 0) {
+            Print(L"bundle: %zu of %zu files, %llu MB -> %llu MB, part %zu\n", i + 1, items.size(),
+                  total_bytes >> 20, total_data >> 20, parts.size());
+        }
+    }
+    finish_part();
+    if (!error.empty()) {
+        failed = true;
+    }
+    cv.notify_all();
+    for (std::thread& t : workers) {
+        t.join();
+    }
+    if (!error.empty()) {
+        PrintError(L"error: %ls\n", error.c_str());
+        for (const PartInfo& p : parts) {
+            DeleteFileW(p.temp.c_str());
+        }
+        return 1;
+    }
+
+    BYTE id[32] = {};
+    Sha256Digest(id_text.data(), id_text.size(), id);
+    const uint32_t n = static_cast<uint32_t>(parts.size());
+    for (uint32_t k = 0; k < n; ++k) {
+        BYTE header[kTexHeaderSize] = {};
+        memcpy(header, kTexMagic, sizeof(kTexMagic));
+        PutLe<uint32_t>(header + 8, k + 1);
+        PutLe<uint32_t>(header + 12, n);
+        memcpy(header + 16, id, 16);
+        PutLe<uint32_t>(header + 32, parts[k].entries);
+        PutLe<uint32_t>(header + 36, static_cast<uint32_t>(items.size()));
+        PutLe<uint64_t>(header + 40, total_bytes);
+        PutLe<uint64_t>(header + 48, parts[k].size);
+        HANDLE f = CreateFileW(parts[k].temp.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        const bool ok = f != INVALID_HANDLE_VALUE && WriteExact(f, header, sizeof(header));
+        if (f != INVALID_HANDLE_VALUE) {
+            CloseHandle(f);
+        }
+        const std::wstring final_name = Join(out_dir, stem + std::to_wstring(k + 1) + L"of" +
+                                                          std::to_wstring(n) + L".mw4tex");
+        if (!ok || !MoveFileExW(parts[k].temp.c_str(), final_name.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            PrintError(L"error: cannot finish %ls\n", final_name.c_str());
+            return 1;
+        }
+        Print(L"%ls  %llu MB, %u files\n", final_name.c_str(), parts[k].size >> 20, parts[k].entries);
+    }
+    Print(L"Bundle %hs: %zu files, %llu MB installed, %llu MB in %u part(s)\n",
+          HexEncode(id, 16).c_str(), items.size(), total_bytes >> 20, total_data >> 20, n);
+    return 0;
+}
+
 // mw5: 1 / 0 = MW5-style controls on / off; -1 = keep the installed value
 // (off on a first install). company: the same for the full company of 7
 // lancemates in campaign missions. The Throttle Decay choice made in the game
 // (Options > Game, saved in mw4hook.ini) is kept across re-installs.
 // movies: the upscaled movies (issue #52); -1 = keep the installed choice
 // (on for a first install). Ignored by a build without movies.
-// d3d11: the Direct3D 11 renderer (issue #70, experimental); -1 = keep the
-// installed choice (off for a first install).
+// The Direct3D 11 renderer and its per-pixel lighting are always on (owner
+// decision 2026-12-11, release 3.0.0).
+// textures: the upscaled textures from the bundles next to the installer
+// (issue #69); -1 = on when the bundles are there or already installed.
+std::wstring ExeDir();
+
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
-                   int movies = -1, int d3d11 = -1) {
+                   int movies = -1, int textures = -1) {
     Print(L"mw4patch %ls - install\n", kToolVersion);
     Print(L"Install: %ls\n\n", install.c_str());
 
@@ -1081,12 +1985,29 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         PrintError(L"error: embedded hook payload is missing\n");
         return 1;
     }
+
+    // Upscaled textures (issue #69): installed from the bundles next to the
+    // installer; an update with the same bundle keeps the installed files.
+    const TexBundle texBundle = FindTextureBundle(ExeDir());
+    const std::string texInstalled = InstalledTextureBundle(install);
+    const bool wantTextures =
+        textures >= 0 ? textures != 0 : (texBundle.complete || !texInstalled.empty());
+    enum { kTexNone, kTexKeep, kTexInstall, kTexRemove } texAction = kTexNone;
+    if (wantTextures) {
+        if (texBundle.complete && texBundle.id != texInstalled) {
+            texAction = kTexInstall;
+        } else if (!texInstalled.empty()) {
+            texAction = kTexKeep;
+        }
+    } else if (!texInstalled.empty()) {
+        texAction = kTexRemove;
+    }
+    const bool texturesOn = texAction == kTexInstall || texAction == kTexKeep;
     {
         const int installed_mw5 = InstalledMw5(install);
         const bool use_mw5 = mw5 >= 0 ? mw5 != 0 : installed_mw5 == 1;
         const bool use_company =
             company >= 0 ? company != 0 : InstalledFullCompany(install) == 1;
-        const bool use_d3d11 = d3d11 >= 0 ? d3d11 != 0 : InstalledD3d11(install) == 1;
         const std::wstring existing = Join(install, kIniName);
         const int decay = FileExists(existing)
                               ? static_cast<int>(GetPrivateProfileIntW(L"controls", L"decay", 0,
@@ -1105,7 +2026,8 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
             mw5_unchanged && installed_track >= 0 ? installed_track != 0 : use_mw5;
         SetIniValue(text, "aim", "track_pointer", use_track ? "1" : "0");
         SetIniValue(text, "campaign", "full_company", use_company ? "1" : "0");
-        SetIniValue(text, "graphics", "backend", use_d3d11 ? "d3d11" : "d3d7");
+        SetIniValue(text, "graphics", "backend", "d3d11");
+        SetIniValue(text, "graphics", "hd_textures", texturesOn ? "1" : "0");
         // Player tuning kept from an existing install.
         if (FileExists(existing)) {
             for (const wchar_t* key : {L"sensitivity", L"marker", L"gyro", L"gyro_carry", L"auto_center"}) {
@@ -1124,7 +2046,23 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         Print(L"MechWarrior 5-style controls: %ls\n", use_mw5 ? L"on" : L"off");
         Print(L"Mouse aim point and Gyro Aim: %ls\n", use_track ? L"on" : L"off");
         Print(L"Full company in campaign missions: %ls\n", use_company ? L"on" : L"off");
-        Print(L"Direct3D 11 renderer: %ls\n", use_d3d11 ? L"on" : L"off");
+        Print(L"Direct3D 11 renderer and per-pixel lighting: on (Ctrl+F10 in game)\n");
+        if (texAction == kTexInstall) {
+            Print(L"Upscaled textures: on, from %zu bundle file(s) (Ctrl+F11 in game)\n",
+                  texBundle.found.size());
+        } else if (texAction == kTexKeep) {
+            Print(L"Upscaled textures: on, already installed (Ctrl+F11 in game)\n");
+        } else if (texAction == kTexRemove) {
+            Print(L"Upscaled textures: off\n");
+        } else if (!wantTextures) {
+            Print(L"Upscaled textures: off\n");
+        } else if (texBundle.found.empty()) {
+            Print(L"Upscaled textures: not installed - the %ls*.mw4tex files were not found next "
+                  L"to the installer\n",
+                  kTexBundlePrefix);
+        } else {
+            Print(L"Upscaled textures: not installed - %ls\n", texBundle.problem.c_str());
+        }
     }
     std::string dinputHash;
     std::string ddrawHash;
@@ -1223,6 +2161,12 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
               moviesBytes >> 20);
     } else if (oldRecord.count("hd_movies") && oldRecord["hd_movies"] == "1") {
         Print(L"  - remove the upscaled movies from %ls\\\n", kHdDirName);
+    }
+    if (texAction == kTexInstall) {
+        Print(L"  - install %u upscaled texture files in %ls\\ and %ls\\ (%llu MB)\n",
+              texBundle.files, kTexDirName, kNormalDirName, texBundle.bytes >> 20);
+    } else if (texAction == kTexRemove) {
+        Print(L"  - remove the upscaled textures\n");
     }
     if (backupOptions || backupDinput || backupDdraw || backupIni) {
         Print(L"  - backups:");
@@ -1381,6 +2325,25 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         }
     }
 
+    // Upscaled textures (issue #69). Files an older bundle installed that the
+    // new one does not have are removed after the new ones are in place.
+    if (texAction == kTexInstall) {
+        std::vector<std::wstring> texFiles;
+        if (!InstallTextureBundle(install, texBundle, &texFiles, &state.texturesWritten)) {
+            Rollback(install, state);
+            return 1;
+        }
+        const std::set<std::wstring> keep(texFiles.begin(), texFiles.end());
+        RemoveListedTextures(install, &keep);
+        if (!WriteTextureList(install, texBundle.id, texFiles)) {
+            PrintError(L"error: could not write %ls\n", kTexListName);
+            Rollback(install, state);
+            return 1;
+        }
+    } else if (texAction == kTexRemove) {
+        RemoveListedTextures(install);
+    }
+
     if (!CreateWindowedShortcut(install, kShortcutName, error)) {
         PrintError(L"warning: %ls\n", error.c_str());
     } else {
@@ -1446,6 +2409,10 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         record["hd_dir_created"] = "1";
     }
     record.insert(movieRecord.begin(), movieRecord.end());
+    record["hd_textures"] = texturesOn ? "1" : "0";
+    if (texturesOn) {
+        record["hd_textures_bundle"] = texAction == kTexInstall ? texBundle.id : texInstalled;
+    }
     if (state.shortcutWritten) {
         record["file.shortcut"] = WideToUtf8(kShortcutName);
     }
@@ -1595,6 +2562,9 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     if (record.count("hd_movies") && record["hd_movies"] == "1") {
         Print(L"  - remove the upscaled movies the patch installed in %ls\\\n", kHdDirName);
     }
+    if (FileExists(Join(install, kTexListName))) {
+        Print(L"  - remove the upscaled textures (%ls\\, %ls\\)\n", kTexDirName, kNormalDirName);
+    }
     Print(L"  - restore backups\n\n");
     if (!assumeYes && !PromptYesNo(L"Remove the patch?")) {
         Print(L"Aborted.\n");
@@ -1618,6 +2588,8 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     if (haveRecord) {
         RemoveRecordedMovies(install, record);
     }
+    // Upscaled textures the bundles installed (#69).
+    RemoveListedTextures(install);
     // The game's imagehlp.dll, set aside on install (#35).
     if (RestoreImagehlp(install)) {
         Print(L"Restored %ls\n", kImagehlpName);
@@ -1808,11 +2780,15 @@ void PrintUsage() {
     Print(L"  mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]\n"
           L"                         [--full-company | --no-full-company]\n"
           L"                         [--hd-movies | --no-hd-movies]\n"
-          L"                         [--d3d11 | --no-d3d11]\n");
+          L"                         [--hd-textures | --no-hd-textures]\n");
     Print(L"  mw4patch.exe uninstall [install-dir] [--yes]\n");
     Print(L"  mw4patch.exe verify    [install-dir]\n");
     Print(L"  mw4patch.exe info      [install-dir]\n");
+    Print(L"  mw4patch.exe bundle    <list> <out-dir>   (build the texture bundles)\n");
     Print(L"\nIf install-dir is omitted, the current directory is used.\n");
+    Print(L"The upscaled textures are installed from the %ls*.mw4tex\n"
+          L"files next to mw4patch.exe.\n",
+          kTexBundlePrefix);
 }
 
 std::wstring DefaultInstall() {
@@ -1973,7 +2949,7 @@ enum : int {
     kIdClose,
     kIdMovies,  // after the others: the regression test uses the IDs above
     kIdPlay,
-    kIdD3d11,
+    kIdTextures,  // 113 (was the Direct3D 11 checkbox, always on since 3.0.0)
 };
 constexpr UINT kMsgLog = WM_APP + 1;   // lParam: heap string (free())
 constexpr UINT kMsgDone = WM_APP + 2;  // wParam: result, lParam: 1 install, 2 uninstall
@@ -1985,9 +2961,10 @@ HWND g_status = nullptr;
 HWND g_mw5 = nullptr;
 HWND g_company = nullptr;
 HWND g_movies = nullptr;
-HWND g_d3d11 = nullptr;
+HWND g_textures = nullptr;
 HWND g_play = nullptr;
 bool g_has_movies = false;  // this build embeds the upscaled movies
+TexBundle g_bundle;         // the texture bundle next to the installer
 // The folder the optional checkboxes were last set for: a different folder
 // gets its installed choices, or the defaults (unticked) when the patch is
 // not installed there, never the previous folder's.
@@ -2065,12 +3042,16 @@ void UpdateState() {
                      InstalledFullCompany(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK,
                      g_has_movies && InstalledHdMovies(dir) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(g_d3d11, BM_SETCHECK, InstalledD3d11(dir) == 1 ? BST_CHECKED : BST_UNCHECKED,
+        // Installed textures stay ticked; a new bundle is offered ticked.
+        const int textures = InstalledHdTextures(dir);
+        SendMessageW(g_textures, BM_SETCHECK,
+                     textures == 1 || (textures != 0 && g_bundle.complete) ? BST_CHECKED
+                                                                         : BST_UNCHECKED,
                      0);
     } else if (new_folder) {
         SendMessageW(g_mw5, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_d3d11, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(g_textures, BM_SETCHECK, g_bundle.complete ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK, g_has_movies ? BST_CHECKED : BST_UNCHECKED, 0);
     }
     g_choices_dir = dir;
@@ -2082,7 +3063,8 @@ void UpdateState() {
     EnableWindow(g_mw5, !g_busy);
     EnableWindow(g_company, !g_busy);
     EnableWindow(g_movies, g_has_movies && !g_busy);
-    EnableWindow(g_d3d11, !g_busy);
+    EnableWindow(g_textures,
+                 (g_bundle.complete || (g_installed && InstalledHdTextures(dir) == 1)) && !g_busy);
     EnableWindow(g_play, g_installed && !g_busy);
 }
 
@@ -2164,7 +3146,8 @@ bool RestartAsAdmin(const std::wstring& dir) {
     }
     params += SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-movies"
                                                                        : L" --no-hd-movies";
-    params += SendMessageW(g_d3d11, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --d3d11" : L" --no-d3d11";
+    params += SendMessageW(g_textures, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-textures"
+                                                                         : L" --no-hd-textures";
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof(info);
     info.lpVerb = L"runas";
@@ -2196,14 +3179,14 @@ void Run(int action) {
     const bool mw5 = SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool company = SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool movies = SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    const bool d3d11 = SendMessageW(g_d3d11, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool textures = SendMessageW(g_textures, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_busy = true;
     UpdateState();
     SetWindowTextW(g_log, L"");
-    std::thread([dir, mw5, company, movies, d3d11, action]() {
+    std::thread([dir, mw5, company, movies, textures, action]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         const int result = action == 1 ? CommandInstall(dir, true, mw5 ? 1 : 0, company ? 1 : 0,
-                                                        movies ? 1 : 0, d3d11 ? 1 : 0)
+                                                        movies ? 1 : 0, textures ? 1 : 0)
                                        : CommandUninstall(dir, true);
         CoUninitialize();
         PostMessageW(g_wnd, kMsgDone, static_cast<WPARAM>(result), action);
@@ -2232,6 +3215,8 @@ void Finished(int result, int action) {
     std::wstring text =
         L"The patch is installed.\n\n"
         L"\x2022 Windowed / borderless: Options > Video > Windowed (Alt+Enter switches)\n"
+        L"\x2022 Direct3D 11 with per-pixel lighting: Ctrl+F10 in a mission switches the "
+        L"lighting off and back on\n"
         L"\x2022 Throttle Decay: Options > Game (off until you turn it on)";
     if (SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 MechWarrior 5-style controls: new pilots get them automatically; "
@@ -2245,9 +3230,9 @@ void Finished(int result, int action) {
         text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
                 L"in high resolution";
     }
-    if (SendMessageW(g_d3d11, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-        text += L"\n\x2022 Direct3D 11 renderer (experimental): the same picture through "
-                L"Direct3D 11; untick it and Update to go back";
+    if (InstalledHdTextures(FolderText()) == 1) {
+        text += L"\n\x2022 Upscaled textures: Ctrl+F11 in a mission switches between them and "
+                L"the original textures";
     }
     text += L"\n\nPress Play to start the game.";
     MessageBoxW(g_wnd, text.c_str(), L"Installed", MB_OK | MB_ICONINFORMATION);
@@ -2263,7 +3248,7 @@ HWND Child(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, i
 }
 
 void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool initial_company,
-                    bool initial_movies, bool initial_d3d11) {
+                    bool initial_movies, bool initial_textures) {
     // The initial choices belong to the initial folder (passed on an
     // administrator restart, or read from its install).
     g_choices_dir = initial_dir;
@@ -2282,37 +3267,39 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                      kIdBrowse);
     g_status = Child(L"STATIC", L"", 0, 16, 126, 580, 20, kIdStatus);
 
-    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 378, 0);
+    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 412, 0);
     HWND windowed = Child(L"BUTTON", L"Windowed mode and display fixes (required)",
                           BS_AUTOCHECKBOX, 30, 176, 550, 20, kIdWindowed);
     SendMessageW(windowed, BM_SETCHECK, BST_CHECKED, 0);
     EnableWindow(windowed, FALSE);
     Child(L"STATIC",
           L"Windowed checkbox in Options > Video (framed window or borderless fullscreen, "
-          L"Alt+Enter switches); frame rate, audio, terrain and second-monitor fixes.",
-          0, 50, 197, 530, 32, 0);
+          L"Alt+Enter switches); frame rate, audio, terrain and second-monitor fixes. The game "
+          L"draws through Direct3D 11 with per-pixel lighting (Ctrl+F10 in a mission switches "
+          L"the lighting off).",
+          0, 50, 197, 530, 48, 0);
     HWND decay = Child(L"BUTTON", L"Throttle Decay setting (included)", BS_AUTOCHECKBOX, 30,
-                       236, 550, 20, kIdDecay);
+                       252, 550, 20, kIdDecay);
     SendMessageW(decay, BM_SETCHECK, BST_CHECKED, 0);
     EnableWindow(decay, FALSE);
     Child(L"STATIC",
           L"Adds a Throttle Decay On/Off switch to Options > Game. Off until you turn it on.", 0,
-          50, 257, 530, 18, 0);
+          50, 273, 530, 18, 0);
     g_mw5 = Child(L"BUTTON", L"MechWarrior 5-style controls (optional)",
-                  WS_TABSTOP | BS_AUTOCHECKBOX, 30, 284, 550, 20, kIdMw5);
+                  WS_TABSTOP | BS_AUTOCHECKBOX, 30, 300, 550, 20, kIdMw5);
     SendMessageW(g_mw5, BM_SETCHECK, initial_mw5 ? BST_CHECKED : BST_UNCHECKED, 0);
     Child(L"STATIC",
           L"MW5-style key layout (X full stop, P power, numpad throttle presets), faster W/S "
           L"throttle, and mouse aiming with an aim point the torso turns to. Leave unticked "
           L"to keep MW4's controls.",
-          0, 50, 305, 530, 48, 0);
+          0, 50, 321, 530, 48, 0);
     g_company = Child(L"BUTTON", L"Full company in campaign missions (optional, experimental)",
-                      WS_TABSTOP | BS_AUTOCHECKBOX, 30, 350, 550, 20, kIdCompany);
+                      WS_TABSTOP | BS_AUTOCHECKBOX, 30, 372, 550, 20, kIdCompany);
     SendMessageW(g_company, BM_SETCHECK, initial_company ? BST_CHECKED : BST_UNCHECKED, 0);
     Child(L"STATIC",
           L"Campaign missions that allow lancemates allow 7 (the Secondary Lance too), so you "
           L"field 8 'Mechs. Missions are not rebalanced for it.",
-          0, 50, 371, 530, 32, 0);
+          0, 50, 393, 530, 32, 0);
     std::wstring movies_label = L"Upscaled movies (optional)";
     if (g_has_movies) {
         unsigned long long bytes = 0;
@@ -2324,31 +3311,44 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
     } else {
         movies_label = L"Upscaled movies (not included in this build)";
     }
-    g_movies = Child(L"BUTTON", movies_label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, 30, 412, 550,
+    g_movies = Child(L"BUTTON", movies_label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, 30, 432, 550,
                      20, kIdMovies);
     SendMessageW(g_movies, BM_SETCHECK,
                  g_has_movies && initial_movies ? BST_CHECKED : BST_UNCHECKED, 0);
     Child(L"STATIC",
           L"The intros, campaign movies and menu loops in high resolution (AI-upscaled from "
           L"the originals). The game's own movies stay as they are.",
-          0, 50, 433, 530, 32, 0);
-    g_d3d11 = Child(L"BUTTON", L"Direct3D 11 renderer (optional, experimental)",
-                    WS_TABSTOP | BS_AUTOCHECKBOX, 30, 472, 550, 20, kIdD3d11);
-    SendMessageW(g_d3d11, BM_SETCHECK, initial_d3d11 ? BST_CHECKED : BST_UNCHECKED, 0);
-    Child(L"STATIC",
-          L"Draws the game through Direct3D 11 instead of its 2002 Direct3D 7 path - the same "
-          L"picture, for newer graphics cards. Untick and Update to go back.",
-          0, 50, 493, 530, 32, 0);
+          0, 50, 453, 530, 32, 0);
+    std::wstring textures_label;
+    std::wstring textures_text;
+    if (g_bundle.complete) {
+        textures_label = L"Upscaled textures (" + std::to_wstring(g_bundle.found.size()) +
+                         L" bundle files found, " + std::to_wstring(g_bundle.bytes >> 20) +
+                         L" MB installed)";
+        textures_text = L"Sharper 'Mech, terrain and building textures, upscaled from the game's "
+                        L"own art. Ctrl+F11 in a mission switches back to the original textures.";
+    } else {
+        textures_label = L"Upscaled textures (bundle files not found)";
+        textures_text = g_bundle.found.empty()
+                            ? L"To install them, put the release's " +
+                                  std::wstring(kTexBundlePrefix) +
+                                  L"*.mw4tex files next to this installer and start it again."
+                            : L"Not complete: " + g_bundle.problem + L".";
+    }
+    g_textures = Child(L"BUTTON", textures_label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, 30, 492,
+                       550, 20, kIdTextures);
+    SendMessageW(g_textures, BM_SETCHECK, initial_textures ? BST_CHECKED : BST_UNCHECKED, 0);
+    Child(L"STATIC", textures_text.c_str(), 0, 50, 513, 530, 48, 0);
 
     g_log = Child(L"EDIT", L"",
-                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 544,
+                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 578,
                   580, 114, kIdLog, g_mono);
-    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 670, 96, 30, kIdPlay);
-    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 670, 96, 30,
+    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 704, 96, 30, kIdPlay);
+    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 704, 96, 30,
                       kIdInstall);
     g_uninstall =
-        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 670, 96, 30, kIdUninstall);
-    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 670, 96, 30, kIdClose);
+        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 704, 96, 30, kIdUninstall);
+    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 704, 96, 30, kIdClose);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -2430,7 +3430,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     bool mw5 = false;
     bool company = false;
     int movies = -1;
-    int d3d11 = -1;
+    int textures = -1;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; argv && i < argc; ++i) {
@@ -2444,10 +3444,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             movies = 1;
         } else if (_wcsicmp(argv[i], L"--no-hd-movies") == 0) {
             movies = 0;
-        } else if (_wcsicmp(argv[i], L"--d3d11") == 0) {
-            d3d11 = 1;
-        } else if (_wcsicmp(argv[i], L"--no-d3d11") == 0) {
-            d3d11 = 0;
+        } else if (_wcsicmp(argv[i], L"--hd-textures") == 0) {
+            textures = 1;
+        } else if (_wcsicmp(argv[i], L"--no-hd-textures") == 0) {
+            textures = 0;
         }
     }
     if (argv) {
@@ -2460,9 +3460,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             company = InstalledFullCompany(dir) == 1;
         }
     }
-    // Direct3D 11: off unless the install there has it on.
-    if (d3d11 < 0) {
-        d3d11 = !dir.empty() && InstalledD3d11(dir) == 1 ? 1 : 0;
+    // Textures: on when the bundle is here, unless the install there has them
+    // switched off; on when they are installed.
+    gui::g_bundle = FindTextureBundle(ExeDir());
+    if (textures < 0) {
+        const int installed = dir.empty() ? -1 : InstalledHdTextures(dir);
+        textures = installed == 1 || (installed != 0 && gui::g_bundle.complete) ? 1 : 0;
     }
     // Movies: on unless the install there has them switched off.
     if (movies < 0) {
@@ -2495,7 +3498,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"MW4ModernizationPatchSetup";
     RegisterClassExW(&wc);
 
-    RECT rect = {0, 0, gui::S(612), gui::S(716)};
+    RECT rect = {0, 0, gui::S(612), gui::S(750)};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&rect, style, FALSE);
     const int width = rect.right - rect.left;
@@ -2505,7 +3508,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                  (GetSystemMetrics(SM_CYSCREEN) - height) / 2, width, height,
                                  nullptr, nullptr, instance, nullptr);
     g_output_sink = gui::Sink;
-    gui::CreateControls(dir, mw5, company, movies != 0, d3d11 != 0);
+    gui::CreateControls(dir, mw5, company, movies != 0, textures != 0);
     gui::UpdateState();
     ShowWindow(gui::g_wnd, show);
     UpdateWindow(gui::g_wnd);
@@ -2536,6 +3539,13 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     SetConsoleOutputCP(CP_UTF8);
+    if (_wcsicmp(argv[1], L"bundle") == 0) {
+        if (argc != 4) {
+            PrintUsage();
+            return 1;
+        }
+        return CommandBundle(NormalizePath(argv[2]), NormalizePath(argv[3]));
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     std::wstring command = L"install";
@@ -2544,7 +3554,7 @@ int wmain(int argc, wchar_t** argv) {
     int mw5 = -1;
     int company = -1;
     int movies = -1;
-    int d3d11 = -1;
+    int textures = -1;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -2562,10 +3572,10 @@ int wmain(int argc, wchar_t** argv) {
             movies = 1;
         } else if (arg == L"--no-hd-movies") {
             movies = 0;
-        } else if (arg == L"--d3d11") {
-            d3d11 = 1;
-        } else if (arg == L"--no-d3d11") {
-            d3d11 = 0;
+        } else if (arg == L"--hd-textures") {
+            textures = 1;
+        } else if (arg == L"--no-hd-textures") {
+            textures = 0;
         } else if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
             PrintUsage();
             CoUninitialize();
@@ -2589,7 +3599,7 @@ int wmain(int argc, wchar_t** argv) {
     install = NormalizePath(install);
 
     if (command == L"install") {
-        int result = CommandInstall(install, assumeYes, mw5, company, movies, d3d11);
+        int result = CommandInstall(install, assumeYes, mw5, company, movies, textures);
         CoUninitialize();
         return result;
     }
