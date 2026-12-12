@@ -2703,12 +2703,26 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
             LogOnce("unsupported primitive type", type);
             return D3D_OK;
     }
+    // A flat screen-space draw (every vertex at one depth and 1 / w): the
+    // game's 2D overlays, such as the full-screen fade at a mission's start,
+    // the letterbox bars and the pause menu's veil. Never the lit meshes'
+    // vertices, but GameOS reuses its vertex batches, so their specular can
+    // still look like one of our normals: with a translucent alpha in the
+    // mark's range, "unmarking" made that triangle opaque (half the fade
+    // quad black, cut along the screen's diagonal; 3.0.1, Eaton).
+    bool flat_2d = vertex_count >= 3;
+    {
+        const Vertex* fv = static_cast<const Vertex*>(data);
+        for (DWORD i = 1; flat_2d && i < vertex_count; ++i) {
+            flat_2d = fv[i].z == fv[0].z && fv[i].rhw == fv[0].rhw;
+        }
+    }
     // Per-pixel lighting (issue #71): a mission draw of opaque models
     // (cut-outs such as foliage cards keep the game's light) whose vertices
     // carry normals (effects.cpp put them in the specular colour); checked
     // on a copy, as the vertices are the game's.
     g_draw_lit = false;
-    if (mw4fx::Lighting() && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
+    if (!flat_2d && mw4fx::Lighting() && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
         !s->rs[D3DRENDERSTATE_ALPHATESTENABLE] && !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
         topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && mw4ddraw::ShellMode() == 0) {
         if (data != g_convert.data()) {
@@ -2720,7 +2734,7 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
                                          offsetof(Vertex, diffuse), offsetof(Vertex, specular),
                                          vertex_count) > 0;
     }
-    if (!g_draw_lit && mw4fx::Lighting() && s->depth &&
+    if (!g_draw_lit && !flat_2d && mw4fx::Lighting() && s->depth &&
         mw4fx::AnyMarked(static_cast<const BYTE*>(data), sizeof(Vertex), offsetof(Vertex, diffuse),
                          offsetof(Vertex, specular), vertex_count)) {
         // A draw keeping the game's light holds vertices given a normal
