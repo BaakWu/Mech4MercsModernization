@@ -176,6 +176,19 @@ void LoadConfig() {
     wchar_t backend[32] = {};
     GetPrivateProfileStringW(L"graphics", L"backend", L"d3d7", backend, 32, path);
     g_backend_d3d11 = _wcsicmp(backend, L"d3d11") == 0;
+    {
+        // Only the game itself gets the Direct3D 11 backend. Other programs
+        // in the game folder load this proxy too: autoconfig_MERCS.exe, which
+        // the game starts and waits for on a first launch, hung without a
+        // window on the backend (3.0.0, software-device probe), so the game
+        // never opened. They get the system DirectDraw unchanged.
+        wchar_t exe[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const wchar_t* base = (n > 0 && n < MAX_PATH) ? wcsrchr(exe, L'\\') : nullptr;
+        if (!base || _wcsicmp(base + 1, L"MW4Mercs.exe") != 0) {
+            g_backend_d3d11 = false;
+        }
+    }
     if (GetPrivateProfileIntW(L"log", L"enabled", 1, path) == 0) {
         return;
     }
