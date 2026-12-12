@@ -328,8 +328,11 @@ for the menus' loops, flags and static. When the game folder has an
 upscaled copy, `mw4patch-hd\<name>.mp4` (H.264, any size, same frame count
 and rate as the original), the menu present shows that copy instead, in the
 movie's place. The release installer ships the 21 copies as the optional
-*Upscaled movies* component (owner decision 2026-11-28; about 270 MB, made with
-`tools/hdmovies/`); without the folder nothing changes, so there is no ini
+*Upscaled movies* component, ticked by default (owner decision
+2026-11-28; about 270 MB, made with `tools/hdmovies/`): since 2026-12-11
+they are not embedded in the Setup exe but installed from the movies pack
+next to it or downloaded from the release host (`docs/PATCHER.md`,
+"HD packs"); without the folder nothing changes, so there is no ini
 setting.
 
 The game still plays the original: sound, timing, looping and click-to-skip

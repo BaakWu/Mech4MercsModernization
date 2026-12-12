@@ -88,6 +88,37 @@ $staging = Join-Path $artifacts ('reset-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 
 try {
+    # Pilot saves are player data (RESOURCE\Pilots): back them up before
+    # anything is deleted and restore them into the fresh install, so a
+    # reset can never eat them (the regression test has always done this;
+    # 2026-12-11: a reset run without it lost two pilot profiles).
+    $pilots = Join-Path $Destination 'Mechwarrior Mercenaries - Mektek Mekpak\RESOURCE\Pilots'
+    $restoreFrom = $null
+    if (Test-Path -LiteralPath $pilots -PathType Container) {
+        if (Get-ChildItem -LiteralPath $pilots -Directory -ErrorAction SilentlyContinue) {
+            $pilotBackup = Join-Path $artifacts ('reset-pilots-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            if (Test-Path -LiteralPath $pilotBackup) { throw "pilot backup already exists: $pilotBackup" }
+            Copy-Item -LiteralPath $pilots -Destination $pilotBackup -Recurse -Force
+            $restoreFrom = $pilotBackup
+            $n = @(Get-ChildItem -LiteralPath $pilotBackup -Recurse -File).Count
+            Write-Output "Pilot saves backed up ($n file(s)) -> $pilotBackup"
+        } else {
+            Write-Output 'Pilots folder holds no pilot profiles; nothing to back up.'
+        }
+    }
+    if (-not $restoreFrom) {
+        # A reset that failed after the wipe may have left an empty roster;
+        # its backup survives in artifacts\, so bring the newest one back
+        # instead of silently finishing with an empty roster.
+        $survivor = @(Get-ChildItem -LiteralPath $artifacts -Directory -Filter 'reset-pilots-*' -ErrorAction SilentlyContinue |
+            Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -Directory).Count -gt 0 } |
+            Sort-Object Name | Select-Object -Last 1)
+        if ($survivor) {
+            $restoreFrom = $survivor.FullName
+            Write-Output "Roster was empty; restoring the surviving pilot backup: $restoreFrom"
+        }
+    }
+
     if (Test-Path -LiteralPath $Destination) {
         Write-Output "Removing existing extracted install: $Destination"
         Remove-Item -LiteralPath $Destination -Recurse -Force
@@ -150,6 +181,22 @@ Actual:   $exeHash
 
     Write-Output ''
     Write-Output 'Pristine test install reset complete.'
+
+    # Restore the pilot saves into the verified fresh install. The backup
+    # survives in artifacts\ until three newer ones exist, and it is never
+    # pruned by a run that failed before restoring.
+    if ($restoreFrom) {
+        if (Test-Path -LiteralPath $pilots) { Remove-Item -LiteralPath $pilots -Recurse -Force }
+        Copy-Item -LiteralPath $restoreFrom -Destination $pilots -Recurse -Force
+        $n = @(Get-ChildItem -LiteralPath $pilots -Recurse -File).Count
+        Write-Output "Pilot saves restored ($n file(s)) into the fresh install"
+        Get-ChildItem -LiteralPath $artifacts -Directory -Filter 'reset-pilots-*' -ErrorAction SilentlyContinue |
+            Sort-Object Name | Select-Object -SkipLast 3 |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+    } else {
+        Write-Output 'No pilot saves to restore (the roster had none).'
+    }
+
     Write-Output "Archive  : $RarPath"
     Write-Output "Install  : $install"
     Write-Output "Archive  : unchanged ($afterHash)"

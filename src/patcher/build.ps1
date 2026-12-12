@@ -2,11 +2,7 @@
 # template embedded as resources.
 param(
     [string]$Configuration = 'Release',
-    [string]$OutDir = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'artifacts'),
-    # Upscaled movies (<name>.mp4, issue #52) to embed as the optional
-    # component. Never committed (gitignored); a build without the folder has
-    # no movies option.
-    [string]$HdMovies = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'hd-movies')
+    [string]$OutDir = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'artifacts')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,29 +67,9 @@ $rc = @(
     ('IDR_CORE_MANIFEST RCDATA "{0}"' -f (To-RcPath (Join-Path $payload 'core.sha256'))),
     ('IDR_OPTIONS_TEMPLATE RCDATA "{0}"' -f (To-RcPath (Join-Path $payload 'options.ini')))
 ) -join "`r`n"
-$movies = @()
-if ($HdMovies -and (Test-Path -LiteralPath $HdMovies -PathType Container)) {
-    $movies = @(Get-ChildItem -LiteralPath $HdMovies -Filter '*.mp4' -File | Sort-Object Name)
-}
-if ($movies.Count) {
-    # "<id> <name> <sha256>" per movie; the installer checks the files it
-    # finds in mw4patch-hd against these hashes.
-    $list = Join-Path $payload 'hd-movies.txt'
-    $lines = @()
-    $id = 1000
-    foreach ($m in $movies) {
-        if ($m.Name -match '\s') { throw "Movie names must not contain spaces: $($m.Name)" }
-        $lines += '{0} {1} {2}' -f $id, $m.Name, (Get-FileHash -LiteralPath $m.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        $rc += "`r`n" + ('{0} RCDATA "{1}"' -f $id, (To-RcPath $m.FullName))
-        $id++
-    }
-    Set-Content -LiteralPath $list -Value ($lines -join "`n") -Encoding ascii -NoNewline
-    $rc += "`r`n" + ('IDR_HD_LIST RCDATA "{0}"' -f (To-RcPath $list))
-    $mb = [math]::Round((($movies | Measure-Object Length -Sum).Sum) / 1MB)
-    Write-Output "Upscaled movies: $($movies.Count) ($mb MB) from $HdMovies"
-} else {
-    Write-Output "Upscaled movies: none (no $HdMovies); the installer has no movies option"
-}
+# The upscaled movies (issue #52) are no longer embedded: they ship as one
+# pack file next to the Setup exe or downloaded by it (owner decision
+# 2026-12-11), built by `mw4patch.exe moviespack` (tools/New-Mw4MoviesPack.ps1).
 Set-Content -LiteralPath $rcPath -Value $rc -Encoding ascii
 
 $objDir = Join-Path $OutDir 'patcher\obj'
@@ -118,7 +94,7 @@ $command = @(
     "`"$patcherSrc\main.cpp`""
     "`"$resFile`""
     "/Fe:`"$exe`""
-    '/link advapi32.lib ole32.lib uuid.lib shell32.lib user32.lib /SUBSYSTEM:CONSOLE'
+    '/link advapi32.lib ole32.lib uuid.lib shell32.lib user32.lib winhttp.lib /SUBSYSTEM:CONSOLE'
     # Embed a manifest that requests no elevation. Without one, Windows'
     # installer detection sees "patch" in the name and forces a UAC prompt.
     "/MANIFEST:EMBED /MANIFESTUAC:`"level='asInvoker' uiAccess='false'`""
@@ -147,7 +123,7 @@ $guiCommand = @(
     "`"$patcherSrc\main.cpp`""
     "`"$resFile`""
     "/Fe:`"$setup`""
-    '/link advapi32.lib ole32.lib uuid.lib shell32.lib user32.lib gdi32.lib comctl32.lib /SUBSYSTEM:WINDOWS'
+    '/link advapi32.lib ole32.lib uuid.lib shell32.lib user32.lib gdi32.lib comctl32.lib winhttp.lib /SUBSYSTEM:WINDOWS'
     "/MANIFEST:EMBED /MANIFESTUAC:`"level='asInvoker' uiAccess='false'`""
     "`"/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'`""
 ) -join ' '

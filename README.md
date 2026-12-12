@@ -13,9 +13,12 @@
 
 1. Open the [latest release](https://github.com/BaakWu/Mech4MercsModernization/releases/latest).
 2. Download `MW4Mercs-ModernizationPatch-Setup-<version>.exe` under **Assets**.
-   For the upscaled textures, also download **every**
-   `MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex` file
-   (about 9 GB in all) into the same folder as the Setup exe.
+    That one file (about 1.3 MB) is all you need: when the upscaled movies
+    or textures are ticked, the installer downloads them itself from the
+    patch's own host, checked by checksum — and an update only takes what
+    changed. Offline? Put the movies pack and the `textures\` folder (with
+    the manifest) next to the Setup exe and it uses those instead (links on
+    the release page).
 3. Run it, check that it found your game folder, and click **Install**. Then
    start the game as usual.
 
@@ -121,9 +124,9 @@ look, and on again:
   'Mech skins' normal maps and the terrain's shadow.
 - **upscaled textures** (issue #69): 'Mechs, camouflages, terrain,
   buildings and skies upscaled from the game's own art (no new or
-  replacement art), with anti-aliasing. They come as separate download
-  files (see
-  step 2 above); without them the patch installs everything else.
+  replacement art), with anti-aliasing. They are downloaded by the installer
+  itself (see step 2 above); untick the checkbox to skip them and keep the
+  original textures.
 
 The patch does **not** reimplement the engine or change the single-player
 campaign.
@@ -149,9 +152,11 @@ Run `MW4Mercs-ModernizationPatch-Setup-<version>.exe`:
    MechWarrior 4: Mercenaries 3.1c.
 2. Windowed mode and the display fixes are always installed, and so is the
    Throttle Decay setting (off until you switch it on in the game). Tick
-   **MechWarrior 5-style controls** if you want them. **Upscaled textures**
-   is ticked when the `.mw4tex` texture files are next to the installer
-   (installing them takes a few minutes and about 12 GB of disk space).
+   **MechWarrior 5-style controls** if you want them. **Upscaled movies**
+   and **Upscaled textures** are ticked by default; the installer downloads
+   them when they are not already there (the textures are about 8.5 GB and
+   need about 12 GB of disk space; a download can be resumed by running the
+   installer again). Untick either one to skip it.
 3. Click **Install**, then start the game as usual. It opens in a window; set
    the size and the Windowed option in Options > Video.
 
@@ -175,9 +180,16 @@ Build the installer with:
 
 ```powershell
 pwsh ./tools/New-Mw4Release.ps1     # dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe
-# with the texture bundles (the packs are built locally, tools/hdtextures):
+                                     # and dist\mw4patch-manifest.ini (the download manifest)
+# with the texture objects staged too (the packs are built locally, tools/hdtextures):
 pwsh ./tools/New-Mw4Release.ps1 -TexturePack <pack folder> -NormalMaps <normal maps folder>
 ```
+
+The movies pack is content-versioned (`-PackVersion`, a dated stamp):
+unchanged movies keep their file name, so re-uploading after a minor patch
+skips them. The texture objects are named by their content's hash, so only
+new or changed ones ever upload (`tools/Publish-Mw4Release.ps1`, rclone to
+the release host).
 
 ## Supported game
 

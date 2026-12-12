@@ -2710,13 +2710,55 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     // still look like one of our normals: with a translucent alpha in the
     // mark's range, "unmarking" made that triangle opaque (half the fade
     // quad black, cut along the screen's diagonal; 3.0.1, Eaton).
+    // 3.0.2 asked for exactly one depth and 1 / w, and the fade still went
+    // half black (owner, 3.0.2, Eaton; fixed with this, owner-tested
+    // 2026-12-11): the test now allows rounding, and a
+    // blended draw of a few vertices that covers the viewport (a full-screen
+    // veil, whatever its depths) counts too.
     bool flat_2d = vertex_count >= 3;
+    bool covers_screen = false;
     {
         const Vertex* fv = static_cast<const Vertex*>(data);
+        const float z_tol = 1e-5f + 1e-4f * std::fabs(fv[0].z);
+        const float w_tol = 1e-7f + 1e-4f * std::fabs(fv[0].rhw);
         for (DWORD i = 1; flat_2d && i < vertex_count; ++i) {
-            flat_2d = fv[i].z == fv[0].z && fv[i].rhw == fv[0].rhw;
+            flat_2d = std::fabs(fv[i].z - fv[0].z) <= z_tol && std::fabs(fv[i].rhw - fv[0].rhw) <= w_tol;
+        }
+        if (vertex_count >= 3 && vertex_count <= 12 && s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+            s->viewport.dwWidth > 0 && s->viewport.dwHeight > 0) {
+            float x0 = fv[0].x, x1 = fv[0].x, y0 = fv[0].y, y1 = fv[0].y;
+            for (DWORD i = 1; i < vertex_count; ++i) {
+                x0 = (std::min)(x0, fv[i].x);
+                x1 = (std::max)(x1, fv[i].x);
+                y0 = (std::min)(y0, fv[i].y);
+                y1 = (std::max)(y1, fv[i].y);
+            }
+            covers_screen = x1 - x0 >= 0.9f * s->viewport.dwWidth && y1 - y0 >= 0.9f * s->viewport.dwHeight;
+        }
+        if (covers_screen && mw4fx::LightLog() && mw4ddraw::ShellMode() == 0) {
+            // [debug] light_log: what the game's full-screen veils look like
+            // (first few only). Eaton's opening fade: 4 vertices, 6 indices,
+            // z 0.9, rhw 1, black with alpha FF falling, Z on, and stale
+            // specular such as 006FA007 that reads as a normal.
+            static int logged = 0;
+            if (logged < 8) {
+                ++logged;
+                Log("overlay: full-screen blended draw, type %d, %lu vertices, %lu indices, z %d, flat %d, "
+                    "marked %d\n",
+                    static_cast<int>(type), vertex_count, index_count,
+                    static_cast<int>(s->rs[D3DRENDERSTATE_ZENABLE]), flat_2d ? 1 : 0,
+                    mw4fx::AnyMarked(static_cast<const BYTE*>(data), sizeof(Vertex), offsetof(Vertex, diffuse),
+                                     offsetof(Vertex, specular), vertex_count)
+                        ? 1
+                        : 0);
+                for (DWORD i = 0; i < vertex_count && i < 6; ++i) {
+                    Log("overlay:   %.2f %.2f z %.7g rhw %.7g diffuse %08lX specular %08lX\n", fv[i].x, fv[i].y,
+                        fv[i].z, fv[i].rhw, fv[i].diffuse, fv[i].specular);
+                }
+            }
         }
     }
+    flat_2d = flat_2d || covers_screen;
     // Per-pixel lighting (issue #71): a mission draw of opaque models
     // (cut-outs such as foliage cards keep the game's light) whose vertices
     // carry normals (effects.cpp put them in the specular colour); checked

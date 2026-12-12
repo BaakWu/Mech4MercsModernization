@@ -31,15 +31,23 @@ One window:
   - *Upscaled movies* (optional, ticked by default; issue #52): the 21
     AI-upscaled movies (`tools/hdmovies/`, about 270 MB) into `mw4patch-hd\`,
     which the ddraw proxy shows in place of the game's movies
-    (`docs/HOOK.md`). A build without `hd-movies\` has no movies and the
-    checkbox is disabled.
-  - *Upscaled textures* (ticked when the texture bundles are next to the
-    installer; issue #69, owner decision 2026-12-11): installs the
-    `MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex` files
-    found next to the Setup exe into `mw4patch-hd-textures\` and
-    `mw4patch-hd-normals\` and writes `[graphics] hd_textures=1` (see
-    "Texture bundles" below). Without the bundles the checkbox is disabled
-    and says so; an update without them keeps installed textures.
+    (`docs/HOOK.md`). Since 2026-12-11 they are **not embedded in the Setup
+    exe** (owner decision: a minor patch must not carry 270 MB of unchanged
+    movies): the installer installs them from the
+    `MW4Mercs-ModernizationPatch-Movies-<pack>.mw4mov` next to it, or
+    downloads that pack from the release host when it is missing (see "The
+    download manifest"). A pack that cannot be obtained is a warning, not a
+    failed install; movies an earlier install put there stay as they are.
+  - *Upscaled textures* (ticked by default; issue #69, owner decisions
+    2026-12-11 and 2026-12-12): installs the files listed by the manifest —
+    from the `textures\` mirror next to the Setup exe, or fetched one by
+    one from the release host when they are missing — into
+    `mw4patch-hd-textures\` and `mw4patch-hd-normals\`, and writes
+    `[graphics] hd_textures=1` (see "HD content" and "The download
+    manifest" below). Only what is missing or changed is ever taken; an
+    update whose installed set is current downloads nothing; without any
+    manifest to check against the component is kept as installed or
+    skipped with a warning.
   - Since 3.0.0 the **Direct3D 11 renderer** and its per-pixel lighting are
     part of the required component, with no checkbox (owner decision
     2026-12-11): every install writes `[graphics] backend=d3d11` and the
@@ -54,8 +62,8 @@ One window:
 Install/uninstall run on a worker thread; the result is shown in a message
 box. If the folder is not writable (Program Files), the installer offers to
 restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
-`--full-company`, `--hd-movies` / `--no-hd-movies` and `--hd-textures` /
-`--no-hd-textures`).
+`--full-company`, `--hd-movies` / `--no-hd-movies`, `--hd-textures` /
+`--no-hd-textures`, and, when set, `--no-download` and `--manifest-url`).
 
 **Update** re-runs install over an existing install:
 
@@ -112,20 +120,28 @@ On install it:
    `imagehlp.dll.mw4patch-disabled` (issue #35: Windows finds it on the
    game's DLL search path and it stops NVIDIA's DirectDraw hardware path,
    giving the "Hardware Error"); a failure here is only a warning,
-9. with *Upscaled movies*: creates `mw4patch-hd\` if needed and writes each
-   movie (skipped when the file there already has the same hash; a file of
-   the same name the patch did not install is the player's own and is kept);
-   unticked on an update, removes the movies it installed,
-10. with *Upscaled textures* and a complete bundle whose id differs from the
-   installed one: installs every file of the bundle (each checked by its
-   SHA-256), removes files an older bundle installed that the new one does
-   not have, and writes the list of installed files to
-   `mw4patch-textures.txt`; the same bundle again is left as it is.
-   Unticked, removes the installed textures,
-11. writes `mw4patch-install.ini` with installed hashes, backup names,
-   `aside.imagehlp.dll`, `hd_movies=1|0`, `movie.<name>=<sha256>` per
-   installed movie, `hd_dir_created=1` when it made the folder,
-   `hd_textures=1|0` and `hd_textures_bundle=<id>`.
+ 9. with *Upscaled movies*: takes the movies pack from next to the installer
+    or downloads it, then creates `mw4patch-hd\` if needed and writes each
+    movie (skipped when the file there already has the same hash; a file of
+    the same name the patch did not install is the player's own and is kept);
+    unticked on an update, removes the movies it installed. The record notes
+    the pack's content id (`hd_movies_pack`), so an update with the same pack
+    downloads nothing and writes nothing,
+ 10. with *Upscaled textures* and a manifest to check against (from the
+     host, or the copy next to the installer): trusts the installed set
+     when the record's digest matches the manifest's (after a cheap
+     count-and-bytes check of the two folders, so damage is still found),
+     and otherwise takes only the files that are missing or changed —
+     each object from the `textures\` mirror, the cache of an unfinished
+     run, or the host, decompressed and checked against the manifest's
+     SHA-256 before it is written — then removes files an older set
+     installed that the manifest does not name, and writes the new file
+     list to `mw4patch-textures.txt`. Unticked, removes the installed
+     textures,
+ 11. writes `mw4patch-install.ini` with installed hashes, backup names,
+    `aside.imagehlp.dll`, `hd_movies=1|0`, `movie.<name>=<sha256>` per
+    installed movie, `hd_dir_created=1` when it made the folder,
+    `hd_textures=1|0` and `hd_textures_digest=<digest>`.
 
 Uninstall also deletes the movies the record lists (only when their hash
 still matches) and `mw4patch-hd\` when the patch created it and it is empty,
@@ -133,50 +149,114 @@ and every file `mw4patch-textures.txt` lists (only inside
 `mw4patch-hd-textures\` and `mw4patch-hd-normals\`), the folders that leaves
 empty, and the list.
 
-## Texture bundles
-
-The upscaled textures (issue #69) and the 'Mech skins' normal maps (#173),
-about 11.4 GB, are too large for the installer exe and for one GitHub
-release file (2 GB at most). The release carries them as separate files,
-`MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, each under
-2,000,000,000 bytes; the player puts all of them next to the Setup exe.
-
-Format (`src/patcher/main.cpp`, "Upscaled texture bundles"): a 64-byte
-header (`MW4TEX01`, part, parts, a 16-byte bundle id, entries in this part
-and in all parts, bytes installed, the part file's size), then entries of
-whole files: path (UTF-8, relative to the game folder, only under the two
-texture folders), kind (stored, LZMS, or a copy of an identical file listed
-before), size and SHA-256. Each file is compressed on its own with Windows'
-LZMS (`cabinet.dll`, the Compression API; Windows 8 and later), about 18%
-smaller than the BC7 textures (zip: 16%, 7-Zip LZMA: 26%, measured
-2026-12-11). The installer reads the parts in order, decompresses and checks
-the files on up to 8 threads, and refuses a bundle whose parts are missing,
-cut short, or hold a path outside the texture folders. The bundle id is a
-hash of every path and its content.
-
-Built by `tools/New-Mw4TextureBundles.ps1 -Pack <approved pack> -Normals
-<normal maps>` (or `tools/New-Mw4Release.ps1 -TexturePack ... -NormalMaps
-...`): `tools/hdtextures/bundle_list.py` lists what the hook reads (the
-pack's `index.txt`, `camo.txt`, `sigs.txt` and the files they name, each
-`compost\<map>\compost.txt` and its pictures, the normal maps' `.dds`;
-leftovers of earlier builds stay out, identical files are stored once), and
-`mw4patch.exe bundle <list> <out-dir>` compresses them on every core.
-
-The movies are embedded as RCDATA from `IDR_HD_MOVIE_BASE` (1000) with a
-`<id> <name> <sha256>` list (`IDR_HD_LIST`); `src/patcher/build.ps1 -HdMovies
-<folder>` (default `hd-movies\`) embeds them, `tools/New-Mw4Release.ps1`
-requires all 21 (`-NoHdMovies` builds without).
-
 Uninstall renames `imagehlp.dll.mw4patch-disabled` back to `imagehlp.dll`
 (the 3.1c original, SHA-256 `8b437274...`), so the folder matches the full
 manifest again. This is the only game file the patch touches (owner decision
-2026-11-19).
+2026-11-19). The game executable is never modified. The proxy makes the
+`-window` switch follow the Windowed setting: a raw `MW4Mercs.exe` launch is
+relaunched with `-window` while Windowed is on, and a shortcut's `-window`
+is dropped by the same relaunch when the player has turned Windowed off. The
+patched shortcuts pass the switch directly, which matches the default.
 
-The game executable is never modified. The proxy makes the `-window` switch
-follow the Windowed setting: a raw `MW4Mercs.exe` launch is relaunched with
-`-window` while Windowed is on, and a shortcut's `-window` is dropped by the
-same relaunch when the player has turned Windowed off. The patched shortcuts
-pass the switch directly, which matches the default.
+## HD content (texture objects, movies pack)
+
+The upscaled textures (issue #69, the 'Mech skins' normal maps #173; about
+11.4 GB installed) and the HD movies (issue #52, about 270 MB) are both too
+large for the installer exe, and neither belongs in a GitHub release asset.
+Since 3.0.3 (owner decision 2026-12-12) the textures ship as **one object
+per file**, named by the file's own SHA-256, and the installer takes only
+what is missing or changed; the movies remain one pack file:
+`MW4Mercs-ModernizationPatch-Movies-<pack>.mw4mov` (the `<pack>` stamp
+names the content, so unchanged movies keep their name and URL forever).
+
+**Texture objects.** `mw4patch.exe texfiles <list> <out-dir>` stages every
+file of the approved pack as `<out-dir>\textures\<sha256>` — the mirror
+that `tools\Publish-Mw4Release.ps1` copies to the host as
+`https://dl.baakwu.com/textures/<sha256>` — and writes the fragment
+`manifest-textures.ini` that `tools\New-Mw4Release.ps1` merges into the
+download manifest. Each object is the file whole in a 20-byte `MW4FIL01`
+container (magic, kind: 0 stored / 1 LZMS, original size), compressed on
+its own with Windows' LZMS (`cabinet.dll`; about 18% smaller than the BC7
+textures). Because the name is the content's hash, unchanged content keeps
+the same object forever: re-staging after a small texture change compresses
+only what changed, identical files share one object (the 2026.12 pack's
+12,290 files became 11,957 objects), and publishing uploads only new or
+changed objects.
+
+`tools\New-Mw4TextureFiles.ps1 -Pack <approved pack> -Normals <normal
+maps>` drives it: `tools/hdtextures/bundle_list.py` lists what the hook
+reads (the pack's `index.txt`, `camo.txt`, `sigs.txt` and the files they
+name, each `compost\<map>\compost.txt` and its pictures, the normal maps'
+`.dds`; leftovers of earlier builds stay out). An offline install works
+from the staged folder: the installer reads the copy of the manifest next
+to the Setup exe and takes every object from `textures\` without any
+network.
+
+The 3.0.2-era `.mw4tex` bundles (`MW4TEX01` part files under 2 GB — a
+GitHub asset limit that no longer applies) are deprecated: the host keeps
+the 2026.12 ones so 3.0.0-3.0.2 installers still work, `mw4patch.exe
+bundle` still writes them, and 3.0.3 updating over a bundle-era install
+re-downloads nothing (it hashes the installed files and finds them
+current).
+
+## The download manifest
+
+`mw4patch-manifest.ini` (schema=2) on the release host
+(`https://dl.baakwu.com/`) is written by `tools\New-Mw4Release.ps1` and
+uploaded by `tools\Publish-Mw4Release.ps1`. Its movies keys name the pack
+file with its size and SHA-256; its texture keys are the whole file list:
+`textures.count`, `textures.bytes`, `textures.download`,
+`textures.digest` (the hash of the sorted `path|size|sha` rows) and one
+`tex.N=<path>|<size>|<sha256>` row per file (about 1.5 MB in all). The
+installer:
+
+- trusts the record's `hd_textures_digest` when it matches the manifest's,
+  after a cheap count-and-bytes check of the two texture folders (so a
+  deleted or damaged file is still repaired; a same-size corruption in
+  place waits for the next content change),
+- otherwise hashes the destination of every entry (up to 16 threads) and
+  takes only what is missing or changed, object by object: from the
+  `textures\` mirror next to the Setup exe, the `mw4patch-texcache\`
+  folder of a run that did not finish, or `textures/<sha>` on the host —
+  fetched by up to 16 workers, each file checked against the manifest's
+  SHA-256 before it is written,
+- removes files an older set installed that the new manifest does not
+  name, and the cache folder after a successful install. An interrupted
+  run resumes: installed files are skipped by hash.
+
+While files are taken, the log shows the overall progress —
+`textures: N of M file(s) (A of B MB)` — once as files start landing and
+then about once per percent of the files taken. The small objects do not
+print their own download percentage (their sha names filled the log
+without saying how far the install had come); the movies pack, one large
+file, still prints its percentage as it downloads.
+
+`--no-download` (both builds; the regression test uses it) stops all
+fetching, and `--manifest-url <url>` overrides where the manifest comes
+from (a test helper). HD content that cannot be obtained is a warning,
+never a failed install.
+
+## Publishing to the release host
+
+`tools\Publish-Mw4Release.ps1` uploads to the Cloudflare R2 bucket that
+serves `dl.baakwu.com` with rclone, skipping what is already on the
+remote, so a re-run after a change uploads only that change:
+
+- `MW4Mercs-ModernizationPatch-Setup-<version>.exe` — every release,
+  about 1.3 MB, `Cache-Control: max-age=3600`,
+- `MW4Mercs-ModernizationPatch-Movies-<pack>.mw4mov` — when the movies
+  change; `Cache-Control: immutable`,
+- `textures\` — the objects; only new or changed ones go up,
+  `Cache-Control: immutable`,
+- `mw4patch-manifest.ini` — `Cache-Control: no-store` (it must never be
+  stale).
+
+Objects are never pruned (an older manifest may still name them);
+`-Prune` removes only the flat-named release objects that `dist\` no
+longer holds, such as the deprecated `.mw4tex` bundles — run it only once
+no released installer downloads those any more. This is the owner's own
+host only: the GitHub release (owner decision 2026-12-11) carries just the
+Setup exe and links the download URLs.
 
 ## Elevation
 
@@ -204,20 +284,28 @@ mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]
                        [--full-company | --no-full-company]
                        [--hd-movies | --no-hd-movies]
                        [--hd-textures | --no-hd-textures]
+                       [--no-download] [--manifest-url <url>]
 mw4patch.exe uninstall [install-dir] [--yes]
 mw4patch.exe verify    [install-dir]
 mw4patch.exe info      [install-dir]
-mw4patch.exe bundle    <list> <out-dir>
+mw4patch.exe texfiles  <list> <out-dir>          (stage texture objects + fragment)
+mw4patch.exe bundle     <list> <out-dir> [<pack version>]   (texture bundles, deprecated)
+mw4patch.exe moviespack <folder> <out-dir> [<pack version>]  (movies pack)
 ```
 
 If `install-dir` is omitted, the current directory is used. Without `--mw5` /
 `--no-mw5`, install keeps the installed MW5 setting (off on a first install);
-the same for `--full-company` / `--no-full-company`. Without
-`--hd-textures` / `--no-hd-textures`, the textures are installed when the
-bundles are next to `mw4patch.exe` or already installed. A new `--mw5` /
-`--no-mw5` also sets `[aim] track_pointer` to match; otherwise an existing
-`track_pointer` is kept, so an update never turns off the aim point on its
-own.
+the same for `--full-company` / `--no-full-company`. Without `--hd-movies` /
+`--no-hd-movies` and `--hd-textures` / `--no-hd-textures`, each HD component
+keeps the installed choice, on for a first install (owner decision
+2026-12-11): the installer takes what it needs from next to `mw4patch.exe`
+or downloads it from the release host; `--no-download` stops the fetching
+(the regression test uses it), and `--manifest-url` overrides where the
+manifest comes from (a test helper). A new `--mw5` / `--no-mw5` also sets
+`[aim] track_pointer` to match; otherwise an existing `track_pointer` is
+kept, so an update never turns off the aim point on its own. The pack
+version of `moviespack` names the movies pack's content (dated, e.g.
+`2026.12`), not the patch: unchanged movies keep their file name and URL.
 
 Examples:
 
@@ -275,7 +363,11 @@ The patcher build generates an RC file, compiles the resources with `rc.exe`,
 and links both executables (`/MT`, no VC++ redistributable; the GUI build
 embeds a Common Controls 6 manifest for visual styles, and both are
 `asInvoker`). Use `dist\mw4patch.exe` for command-line testing and
-`pwsh ./tools/New-Mw4Release.ps1` for the release installer.
+`pwsh ./tools/New-Mw4Release.ps1` for the release installer. Since 2026-12-11
+no HD content is embedded in either exe: the hook DLLs and `mw4hook.ini` are
+all that the resources carry, and the HD packs are built separately
+(`tools/New-Mw4MoviesPack.ps1`, `tools/New-Mw4TextureBundles.ps1`) into
+`dist\`, where `tools/New-Mw4Release.ps1` finds them.
 
 Tested 2026-11-16 from a fresh `MekTek.rar` extraction: GUI install with MW5
 ticked (`mw5=1`, `decay=0`), Update with MW5 unticked after setting
@@ -283,6 +375,52 @@ ticked (`mw5=1`, `decay=0`), Update with MW5 unticked after setting
 uninstall (full manifest: 0 missing, 0 mismatched, no leftovers), then a
 command-line install, game launch to the hook-ready log, uninstall and a
 clean full-manifest check.
+
+Tested 2026-12-11 from a fresh `MekTek.rar` extraction, with the movies out
+of the exe (owner decision 2026-12-11): a real movies pack
+(`MW4Mercs-ModernizationPatch-Movies-2026.12.mw4mov`, 21 movies, 266 MB)
+installed all 21 movies hash-verified; an update with the same pack wrote
+nothing ("21 already up to date"); uninstall removed them and left the full
+manifest at 1716/1716. The download path was tested with a local HTTP
+server and `--manifest-url`: manifest fetch, pack download with resume
+support, SHA-256 check, install, and the downloaded file removed again
+afterwards (that test found and fixed an unconditional `WINHTTP_FLAG_SECURE`
+that broke plain-HTTP manifests, and added the WinHTTP proxy-mode
+fallback). `tools/New-Mw4Release.ps1` was run end to end with a stand-in
+one-part bundle: it read both pack headers, hashed the files, and wrote a
+correct `mw4patch-manifest.ini`. A GUI smoke test confirmed the movies
+checkbox finds the pack next to the Setup exe and both HD components
+default to ticked.
+
+Tested 2026-12-12, the per-file textures of 3.0.3 (owner decision
+2026-12-12) against disposable copies of the game, with the staged mirror
+(`mw4patch.exe texfiles` of the approved `hd-textures-doneg01c` +
+`hd-normals` pack: 12,290 files, 11,957 objects, 8.1 GB): a fresh install
+wrote all 12,290 files from the mirror (10 of 10 spot-checked against the
+manifest); an update over a bundle-era 3.0.2 install hashed everything and
+wrote nothing; the record-digest fast path confirmed the folders with a
+count-and-bytes check; deleting three files and corrupting one led to
+exactly "4 changed or missing ... 4 written, 12286 already up to date",
+repaired from the mirror; uninstall removed all 12,290 and the folder
+matched the full manifest at 1716/1716. Two real bugs were found and fixed
+on the way: the fast path first trusted the record's digest blindly (damage
+after an install was never repaired), and identical files could race two
+workers onto the same object path (staging now dedupes by hash; the
+installer claims shared objects and the other workers wait). The
+per-object HTTP fetch was not covered by an automated local test — the
+owner tests 3.0.3 against the live host instead; the code path is the
+proven `HttpFetchFile` worker fetch with a claim-and-wait for shared
+objects. The progress display was then changed (the owner asked for an
+overall "how many of how many" line instead of the per-object
+`downloading <sha>: NN%` lines): tested against a local HTTP server with
+a 400-file stand-in pack, a fresh install wrote all 400 hash-verified
+with `textures: N of 400 file(s)` lines and no per-file lines, a second
+run was a no-op, and deleting three files and corrupting one repaired
+exactly those four. A live install then hung near the end of the file list
+(12212 of 12290): a worker waiting for a shared object slept on
+"something failed" only, so it never woke when the owner finished the
+object successfully. The wait now wakes on that object's own state, and a
+40-file test with every object shared by two files installs all 40.
 
 ## Current limitations
 

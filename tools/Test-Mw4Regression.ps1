@@ -637,14 +637,14 @@ function Invoke-Installer([ValidateSet('install', 'uninstall')][string]$Action, 
     Assert ($now -eq $installerHash) "the installer changed during the run ($installerHash -> $now)"
     if ($Cli) {
         $exe = Join-Path $repo 'dist\mw4patch.exe'
-        $cliArgs = if ($Action -eq 'install') { @('install', $install, '--yes', '--mw5', '--full-company', '--hd-movies', '--hd-textures') } else { @('uninstall', $install, '--yes') }
+        $cliArgs = if ($Action -eq 'install') { @('install', $install, '--yes', '--mw5', '--full-company', '--hd-movies', '--hd-textures', '--no-download') } else { @('uninstall', $install, '--yes') }
         $out = & $exe @cliArgs 2>&1
         $code = $LASTEXITCODE
         $out | Set-Content -LiteralPath $logFile
         Assert ($code -eq 0) "mw4patch.exe $Action exited $code (see $logFile)"
         return
     }
-    $proc = Start-Process -FilePath $Installer -ArgumentList "--dir `"$install`" --mw5 --full-company" -PassThru
+    $proc = Start-Process -FilePath $Installer -ArgumentList "--dir `"$install`" --mw5 --full-company --no-download" -PassThru
     try {
         $main = [IntPtr]::Zero
         $deadline = (Get-Date).AddSeconds(30)
@@ -663,13 +663,13 @@ function Invoke-Installer([ValidateSet('install', 'uninstall')][string]$Action, 
             Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 105))) 'installer: MW5 controls not ticked'
             Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 106))) 'installer: full company not ticked'
             Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 111))) 'installer: upscaled movies not ticked'
-            Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 113))) 'installer: upscaled textures not ticked (texture bundles next to the installer?)'
+            Assert ([Mw4Test.Win]::Checked([Mw4Test.Win]::GetDlgItem($main, 113))) 'installer: upscaled textures not ticked (the textures mirror or its manifest are not next to the installer?)'
         }
         [Mw4Test.Win]::Click($button)
         # Uninstall asks first; then a result box ("Installed", "Installation
         # failed" or "Uninstall").
         $message = ''
-        # Installing the texture bundles (about 11 GB) takes minutes.
+        # Installing the textures (about 11 GB) takes minutes.
         $deadline = (Get-Date).AddSeconds(1200)
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 400
@@ -1371,7 +1371,7 @@ try {
                 Assert ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -eq $sha) "movie hash differs: mw4patch-hd\$name"
             }
             Assert ($movies.Count -eq 21) "$($movies.Count) upscaled movies installed (expected 21)"
-            # Upscaled textures (#69): installed from the bundles next to the
+            # Upscaled textures (#69): installed from the objects next to the
             # installer; every file the list names is there.
             Assert ((Get-IniValue $record '' 'hd_textures') -eq '1') "install record: hd_textures=$(Get-IniValue $record '' 'hd_textures') (expected 1)"
             $texList = Join-Path $install 'mw4patch-textures.txt'
@@ -1822,7 +1822,7 @@ try {
             } | Out-Null
         }
         Test-Scenario 'MOV-1' {
-            if (-not (Test-Path -LiteralPath (Join-Path $install 'mw4patch-hd'))) { return 'SKIP: the installer has no upscaled movies (built with -NoHdMovies)' }
+            if (-not (Test-Path -LiteralPath (Join-Path $install 'mw4patch-hd'))) { return 'SKIP: the upscaled movies were not installed (no MW4Mercs-ModernizationPatch-Movies-*.mw4mov next to the installer)' }
             Assert ($hookLog | Where-Object { $_ -match '^movie: hooks installed' }) 'movie hooks not installed'
             $bad = $ddrawLog | Where-Object { $_ -match '^hd movie: .*(failed|refused|not available)' }
             Assert (-not $bad) "HD movie error: $($bad | Select-Object -First 1)"

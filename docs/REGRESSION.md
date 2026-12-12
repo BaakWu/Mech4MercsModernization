@@ -3,14 +3,23 @@
 Issue #45. Run it before every release:
 
 ```powershell
-pwsh ./tools/New-Mw4Release.ps1          # builds dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe
+pwsh ./tools/New-Mw4Release.ps1   # builds dist\...Setup-<version>.exe and mw4patch-manifest.ini
 pwsh ./tools/Test-Mw4Regression.ps1      # ~25-45 min, mostly the full-company mission
 ```
+
+`dist\` must also hold the HD content the installer installs (since
+2026-12-11 the movies are not embedded in the exe; since 3.0.3 the
+textures are one object per file):
+`MW4Mercs-ModernizationPatch-Movies-<pack>.mw4mov`
+(`tools\New-Mw4MoviesPack.ps1`), and the `textures\` mirror with its
+`mw4patch-manifest.ini` copy (`tools\New-Mw4TextureFiles.ps1`). The test
+installs with `--no-download` (both the GUI and the CLI), so it never
+touches the network; missing HD content is a skip, not a failure.
 
 The release may be published only when the summary says **0 failed**.
 Skipped is allowed only for the controller scenario when no controller is
 plugged in (and say so in the release notes of a controller change), and
-for MOV-1 when the installer was built with `-NoHdMovies`.
+for MOV-1 when no movies pack was next to the installer.
 
 ## What it does
 
@@ -23,7 +32,9 @@ unless `-Force` closes it).
 
 1. Backs up `RESOURCE\Pilots` (the test install holds real pilot saves) to
    the output folder, resets the test install from `MekTek.rar`
-   (`Reset-Mw4TestInstall.ps1`, core manifest verified) and installs the
+   (`Reset-Mw4TestInstall.ps1`, core manifest verified — the reset tool
+   itself also backs up and restores the pilot saves since 2026-12-11)
+   and installs the
    release candidate with the GUI installer (MW5 controls and full company
    ticked), clicking it through window messages.
 2. Adds `[debug] automation=1` and the intro skip (test only), starts the game
@@ -88,7 +99,7 @@ The hook writes the test traces only with `[debug] automation=1`
 | COMP-1 | full company (#21) | fresh mission: the start heading is recorded, Numpad 0 (pressed again until the throttle shows full) for 40 s, X (a drive that was not full or straight is noted in the detail, not failed); the 7 lancemates must win (result screen `shell: 88` with result > 0) within 15 min; a timeout or a lost mission is retried (3 attempts); the full-company hook must log `lancemates 3 -> 7` |
 | THR-2 | decay on (#13) | after the drive: S and W tapped -> each eases back to 0; Numpad 5 = 0.5 holds; X holds 0 |
 | DISP-4 | 32-bit | every `gos_SetScreenMode` is 32-bit; no 16-bit depth buffer in the ddraw log |
-| MOV-1 | upscaled movies (#52) | installed by the installer (INST-1 checks all 21 against the record's hashes; INST-3 that `mw4patch-hd\` is gone after uninstall): `movie: hooks installed`; the ddraw log shows the first intro (`mektek_mekpak31_logo`, played as the 1-second placeholder of the intro skip) and the main menu's loop (`MP3Loop`) opened from their HD copies at the size they are drawn, and no HD movie error; **skipped** for an installer built with `-NoHdMovies` |
+| MOV-1 | upscaled movies (#52) | installed by the installer from the pack next to it (INST-1 checks all 21 against the record's hashes; INST-3 that `mw4patch-hd\` is gone after uninstall): `movie: hooks installed`; the ddraw log shows the first intro (`mektek_mekpak31_logo`, played as the 1-second placeholder of the intro skip) and the main menu's loop (`MP3Loop`) opened from their HD copies at the size they are drawn, and no HD movie error; **skipped** when no movies pack was next to the installer |
 | CRASH-1 | crashes (#44) | no dialog in the game process, no Windows Error Reporting window, no unexpected exit, no `00667FA4` / `DSERR_BUFFERLOST` / `SoundPause` / exception in the logs; any of these stops the session. The hook's own `sound:` lines are left out: a lost DirectSound buffer it recovered from (#46) is counted in the result, not failed |
 | INST-2 | update | installer again: `decay` and `gyro` keep the player's values (both 1: from OPT-1, or set in `mw4hook.ini` by the test when the last session stopped before OPT-1), `mw5`/`track_pointer` stay 1 |
 | INST-3 | uninstall | `imagehlp.dll` back, no patch file or log left, full manifest matches |

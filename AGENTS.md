@@ -25,12 +25,43 @@ Rebirth. The product is a runtime patch that:
   (`mw4patch-hd\`, about 270 MB; the originals are untouched and still
   played for sound and timing). The copies are built locally
   (`tools/hdmovies/`, into the gitignored `hd-movies\`) and never committed.
+  Amended 2026-12-11: the movies are no longer embedded in the Setup exe.
+  They ship as one pack file, `MW4Mercs-ModernizationPatch-Movies-<pack>
+  .mw4mov` (owner decision below), which the installer installs from next
+  to the exe or downloads; the Setup exe is about 1.3 MB.
   Third owner decision (2026-12-11, release 3.0.0): the upscaled textures
   and the 'Mech skins' normal maps (issues #69, #173; about 11.4 GB, the
-  approved pack) ship as separate release files, the texture bundles,
-  installed by the installer into `mw4patch-hd-textures\` and
-  `mw4patch-hd-normals\` and removed on uninstall. Built locally
-  (`tools/New-Mw4TextureBundles.ps1`), never committed.
+  approved pack) ship as separate release files, installed by the installer
+  into `mw4patch-hd-textures\` and `mw4patch-hd-normals\` and removed on
+  uninstall. Built locally, never committed.
+  Fourth owner decision (2026-12-11, the download scheme, which applies to
+  both HD packs): the packs are named by their own **content version** (a
+  dated stamp like `2026.12`, set at build time), not by the patch version,
+  so unchanged content keeps the same file name and the same URL forever
+  and a minor patch release ships only the ~1.3 MB Setup exe. The installer
+  takes each pack from next to the Setup exe (that still wins, for offline
+  installs) or, when it is missing, downloads it from the owner's release
+  host, `https://dl.baakwu.com` (a Cloudflare R2 bucket), guided by
+  `mw4patch-manifest.ini`: every download is checked by SHA-256 and size,
+  resumes from a partial file, and is never fetched again when the install
+  record's content id matches. A pack that cannot be obtained is a warning,
+  never a failed install. `tools/Publish-Mw4Release.ps1` uploads with
+  rclone (packs immutable-cached, the manifest `no-store`); the old
+  one-download Full zip is retired (`tools/New-Mw4FullZip.ps1` deleted),
+  and the GitHub release carries only the Setup exe and links the pack
+  URLs.
+  Fifth owner decision (2026-12-12, 3.0.3, the textures): the texture
+  bundles are replaced by **one object per file**, named by the file's own
+  SHA-256 (`textures/<sha>` on the host, the `textures\` mirror next to the
+  Setup exe for offline installs). The manifest lists every file
+  (`tex.N=path|size|sha`, schema=2) with a digest of the whole set, and the
+  installer takes only what is missing or changed — a texture revision
+  costs the owner an upload of just the changed objects and the player a
+  download of just the changed files, instead of 8 GB of new bundle parts.
+  Unchanged content keeps its object and URL forever, and objects are never
+  pruned. The 2026.12 `.mw4tex` bundles stay on the host until no released
+  installer downloads them; 3.0.3 updating over a bundle-era install
+  re-downloads nothing.
 - only acts on the supported build (every patch site is found by a unique
   byte pattern; anything else leaves the game untouched)
 
@@ -47,18 +78,22 @@ or asks for the game folder, verifies 3.1c, and installs:
 - optionally the full company in campaign missions (`[campaign]
   full_company`, issue #21, experimental): 7 lancemates where a mission
   allows any.
-- optionally (ticked by default) the upscaled movies (issue #52).
+- optionally (ticked by default) the upscaled movies (issue #52): installed
+  from the movies pack (`...Movies-<pack>.mw4mov`) next to the Setup exe or
+  downloaded from the release host (`docs/PATCHER.md`, "HD packs").
 - the Direct3D 11 renderer with per-pixel lighting, always (owner decision
   2026-12-11, release 3.0.0: `[graphics] backend=d3d11`, `lighting=1`, no
   installer option; Ctrl+F10 in a mission switches the new look off;
   `docs/D3D11.md`). Until 3.0.0 it was an unticked experimental option.
-- the upscaled textures (issue #69, ticked when found): installed from the
-  release's separate texture bundles,
-  `MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, which
-  the player puts next to the Setup exe (owner decision 2026-12-11: the
-  textures ship with the release, on by default; Ctrl+F10 switches back to
-  the original look). They are too large for the exe and for one
-  GitHub release file (`docs/PATCHER.md`, "Texture bundles").
+- the upscaled textures (issue #69, ticked by default with the file count
+  and size shown): the files the manifest lists, taken one by one from the
+  `textures\` mirror next to the Setup exe or fetched from the release host
+  when missing, into `mw4patch-hd-textures\` and `mw4patch-hd-normals\`
+  (owner decisions 2026-12-11 and 2026-12-12: the textures ship with the
+  release, on by default; one object per file, only what is missing or
+  changed is taken; Ctrl+F10 switches back to the original look). They are
+  too large for the exe and for a GitHub release file
+  (`docs/PATCHER.md`, "HD content").
 
 Its **Play** button starts the game through the patch's windowed shortcut.
 
@@ -122,8 +157,16 @@ pwsh ./tools/Reset-Mw4TestInstall.ps1 -Force
 ```
 
 This deletes the extracted `MekTek/` folder, re-extracts it from `MekTek.rar`,
-and verifies the core hash manifest. It never writes to the RAR. A clean
-extraction was verified against the 32-file core manifest with 32/32 matches.
+and verifies the core hash manifest. It never writes to the RAR. Since
+2026-12-11 it also backs up `RESOURCE\Pilots` (the player's pilot saves,
+which the archive's own `Fooby` demo pilot does not cover) to
+`artifacts\reset-pilots-<time>` before the wipe and restores them into the
+fresh install afterwards, keeping the newest three backups; a roster found
+empty pulls the newest surviving backup back (resets run before 2026-12-11
+had no protection, and two real pilot profiles were lost that way; both
+still survive in the HD-test backups, `Pilots.orig`, and `Bubblewhip` was
+restored from the newest of them). A clean extraction was verified
+against the 32-file core manifest with 32/32 matches.
 
 ## 3. First release scope
 
@@ -403,9 +446,11 @@ dinput.dll / ddraw.dll          native runtime hook
 | `templates/options.ini` | Known-good configuration template |
 | `src/hook/` | Native dinput proxy and window/resolution hooks |
 | `src/patcher/` | Installer: GUI release build and command-line `mw4patch.exe` |
-| `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`); with `-TexturePack`/`-NormalMaps` also the texture bundles |
-| `tools/New-Mw4TextureBundles.ps1` | Builds the release's texture bundles (`dist\MW4Mercs-ModernizationPatch-Textures-<version>-<k>of<n>.mw4tex`, each under 2 GB) from the approved pack (`tools/hdtextures/bundle_list.py`, `mw4patch.exe bundle`) |
-| `tools/Test-Mw4Regression.ps1` | Release regression test: fresh extraction, installer, every feature in the real game, uninstall (issue #45) |
+| `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`, about 1.3 MB: no HD content is embedded) and writes `dist\mw4patch-manifest.ini` from the packs it finds in `dist\` |
+| `tools/New-Mw4MoviesPack.ps1` | Builds the movies pack (`dist\MW4Mercs-ModernizationPatch-Movies-<pack>.mw4mov`, about 266 MB) from `hd-movies\` (`mw4patch.exe moviespack`); the installer installs it from next to the Setup exe or downloads it (issue #52) |
+| `tools/New-Mw4TextureFiles.ps1` | Stages the release's texture objects (one per file, named by its SHA-256: `dist\textures\<sha>` + the `dist\manifest-textures.ini` fragment; re-staging compresses only what changed) from the approved pack (`tools/hdtextures/bundle_list.py`, `mw4patch.exe texfiles`) |
+| `tools/Publish-Mw4Release.ps1` | Uploads `dist\` to the Cloudflare R2 bucket that serves `dl.baakwu.com` with rclone (Setup exe, movies pack, `textures\` objects — only new or changed ones — immutable-cached, the manifest `no-store`; objects are never pruned; `-Prune` removes only flat-named files `dist\` no longer has, such as the old bundles) |
+| `tools/Test-Mw4Regression.ps1` | Release regression test: fresh extraction, installer, every feature in the real game, uninstall (issue #45); installs with `--no-download` |
 | `tools/Invoke-Mw4D3DCensus.ps1` | Development: DirectDraw / Direct3D 7 API census through menus, MechLab and two missions (issue #70) |
 | `tools/Invoke-Mw4D3D11Compare.ps1` | Development: the same menu route on the Direct3D 7 path and the Direct3D 11 backend, raw frames compared (issue #70) |
 | `tools/hdtextures/` | Upscaled texture pack: extract, upscale, pack (issue #69; README) |
@@ -472,8 +517,10 @@ High-value files:
    own `README.txt`), and the shipped `mw4hook.ini` must not enable debug or
    opt-in features (the build checks). Since 3.0.0 it must turn on Direct3D
    11 and the lighting (owner decision 2026-12-11; the build checks that
-   too). A release also uploads the texture bundles
-   (`dist\MW4Mercs-ModernizationPatch-Textures-<version>-*.mw4tex`).
+   too). A release also uploads the movies pack, the `dist\textures\`
+   objects and `mw4patch-manifest.ini` to the release host
+   (`tools/Publish-Mw4Release.ps1`); unchanged objects are skipped, so a
+   texture revision uploads only what changed.
 10. **Document every binary change** with:
     - target file name and SHA-256
     - version
@@ -508,7 +555,8 @@ High-value files:
 
    Do not test against a hand-modified or partially patched install. The reset
    tool deletes only the extracted `MekTek/` folder, re-extracts from the
-   immutable `MekTek.rar`, and verifies the core manifest.
+   immutable `MekTek.rar`, and verifies the core manifest; it preserves the
+   pilot saves (`RESOURCE\Pilots`) across the wipe.
 
 4. Reproduce the issue before changing anything.
 5. For binary work, record the exact target hash and use REA/x64dbg.
@@ -647,6 +695,59 @@ High-value files:
   `tools/Test-Mw4HdMechs.ps1` (one pilot per run, a report of anything not
   recognised) is committed but its 'Mech-list walk is off by one and the
   MechLab close is flaky; the manual test covered the check.
+- Small downloads, content-versioned packs (2026-12-11, owner decision): the
+  Setup exe no longer embeds the movies (280 MB -> 1.26 MB); the movies ship
+  as `MW4Mercs-ModernizationPatch-Movies-2026.12.mw4mov` (MW4MOV01 format,
+  built by `tools/New-Mw4MoviesPack.ps1`), the textures as the
+  content-versioned `.mw4tex` bundles. The installer takes a pack from next
+  to the exe or downloads it from `dl.baakwu.com` guided by
+  `mw4patch-manifest.ini` (WinHTTP: SHA-256/size checked, Range-resumable,
+  `.mw4patch-part`); the pack id in the install record stops any re-download
+  of unchanged content. Tested from a fresh extraction: pack-based movie
+  install (21/21 hash-verified), update no-op, uninstall 1716/1716, and the
+  download path end to end against a local HTTP server (found and fixed an
+  unconditional `WINHTTP_FLAG_SECURE` and the WinHTTP proxy-mode fallback).
+  `tools/New-Mw4FullZip.ps1` deleted; `tools/Publish-Mw4Release.ps1`
+  uploads to R2 (packs immutable, manifest no-store). The `2026.12` texture
+  bundles were built 2026-12-11 from `hd-textures-doneg01c` plus
+  `hd-normals` (owner decision: that pack is the approved content;
+  12,290 files, 10,833 MB installed, 8.1 GB in 5 parts, bundle id
+  `434ebb13895f2bbc7a753c1f7a51deac`), and `dist\mw4patch-manifest.ini`
+  lists both packs. Remaining: the owner's manual test of the new Setup exe
+  (they chose to test it themselves instead of the automated regression),
+  then their explicit go-ahead before `Publish-Mw4Release.ps1`, the tag or
+  the GitHub release (rule 12).
+- Pilot-save protection in the reset tool (2026-12-11): the owner found two
+  pilot profiles (`Bubblewhip`, `cvb`) gone from the roster; they were lost
+  before that day's install test, by resets run before this fix (the reset
+  tool wiped `MekTek\` without preserving pilots; only the regression script
+  backed them up). Both still survive in the HD-test tooling's `Pilots.orig`
+  backups (`artifacts\hdtextures\20261209-102830` is the newest);
+  `Bubblewhip` (55 files, the campaign through Tharkad) was restored from
+  it. `Reset-Mw4TestInstall.ps1` now backs up `RESOURCE\Pilots` before the
+  wipe and restores it afterwards (`artifacts\reset-pilots-<time>`, newest
+  three kept, never pruned by a run that failed before restoring), and a
+  reset that finds an empty roster pulls the newest surviving backup back.
+  Tested end to end against a throwaway destination: a profile survived a
+  reset, and an emptied roster was resurrected from the surviving backup;
+  the owner's real roster (`Bubblewhip`, `Fooby`) untouched.
+- Per-file textures (2026-12-12, 3.0.3, owner decision, the fifth above):
+  the `.mw4tex` bundles are replaced by one object per file named by its
+  SHA-256 (MW4FIL01, per-file LZMS; 12,290 files -> 11,957 objects, 8.1
+  GB, digest `0185e558...` from the approved `hd-textures-doneg01c` +
+  `hd-normals`), the manifest is schema=2 with one `tex.N=path|size|sha`
+  row per file, and the installer takes only what is missing or changed
+  (mirror next to the exe, unfinished-run cache, or the host; every file
+  hash-checked; a count-and-bytes check keeps the digest fast path honest;
+  shared objects are claimed, not raced). `mw4patch.exe texfiles` +
+  `tools/New-Mw4TextureFiles.ps1` stage them; `tools/New-Mw4Release.ps1`
+  merges the fragment; `tools/Publish-Mw4Release.ps1` rclone-copies only
+  new objects. `tools/New-Mw4TextureBundles.ps1` deleted; the `bundle`
+  command is deprecated. Tested against disposable copies: fresh install
+  12,290/12,290 (10/10 spot-hash), update over a bundle-era install with
+  zero downloads, fast no-op, delta repair of 4 damaged files, uninstall
+  1716/1716. The per-object HTTP fetch is the owner's live test (not
+  covered by an automated local run).
 
 ### Open
 
