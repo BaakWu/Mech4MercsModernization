@@ -63,6 +63,7 @@ HRESULT CreateDirectDrawV1(GUID* guid, IDirectDraw** out);
 // ---------------------------------------------------------------------------
 
 enum class GpuKind { Texture, RenderTarget, Depth, Upload };
+enum class FireSheet { None, Fx3, Fx45, Blast, Mushroom };
 
 struct GpuTexture {
     ID3D11Texture2D* tex = nullptr;
@@ -78,7 +79,12 @@ struct GpuTexture {
     ID3D11ShaderResourceView* hd = nullptr;
     unsigned long long hd_key = 0;
     bool hd_alpha = false;
+    bool hd_skin = false;  // composited 'Mech skin: alpha stores fixed detail coverage
     bool hd_terrain = false;  // a composited terrain tile blended again (hd_terrain_lod_bias)
+    bool hd_page = false;     // baked terrain page in the same map's recipe
+    bool hd_headlamp = false; // native projected beam, including tone-matched copies
+    bool hd_point_projection = false; // additive terrain light from an effect
+    FireSheet fire_sheet = FireSheet::None;
     // A cut-out sprite whose copy keeps a smooth alpha on every level: drawn
     // with linear mips and the alpha test at one half (index flag 'c').
     bool hd_cutout = false;
@@ -257,6 +263,9 @@ bool Lighting();
 // [graphics] lighting_strength). False when none was captured.
 struct FrameLight {
     float to_sun[3];
+    float up[3];  // world +Y in view space
+    float east[3];  // world +X, stable basis for a vertical sun
+    float origin[3];  // world origin in view space, for shadow texel snapping
     float sun[3];
     float shadow;
     float ambient[3];
@@ -276,7 +285,7 @@ bool GetFrameLight(FrameLight* out);
 // Draw time: keeps a vertex's normal (in its specular colour) only where
 // its colour is what the game's lighting gives for that normal; the others
 // get white (no normal). Returns the normals kept.
-DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
+DWORD CheckNormals(BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count, bool* projected);
 // Marked vertices (diffuse alpha 0x80..0xFE: given a normal) in a draw that
 // keeps the game's light get the game's alpha back.
 bool AnyMarked(const BYTE* vertices, UINT stride, UINT diffuse_at, UINT spec_at, DWORD count);
@@ -291,16 +300,36 @@ struct PointLight {
     float inner;
     float k;
     const void* id;
+    float axis[3];  // cone direction, or glow radius and fade for a sprite source
+    float cutoff;   // cone cosine, -1 omnidirectional, -2 reactor blast, -3 fire
+    bool projector; // the game already draws the projected image on terrain
 };
 constexpr int kMaxPointLights = 8;
-int GetPointLights(PointLight* out);
+constexpr int kMaxLocalLights = kMaxPointLights + 4;
+int GetPointLights(PointLight* out, bool ground);
+// Lights in the same view as FrameCasters, including native projectors.
+int ShadowLights(const PointLight** out);
+bool Comparison();
+// Last complete main-camera geometry. Each vertex supplies either a mesh position
+// (w = 0) and mesh-to-view rows, or the clipped GameOS XYZRHW fallback.
+struct CasterVertex { float pos[4], view[3][4]; };
+struct Casters {
+    const CasterVertex* vertices;
+    const UINT* indices;
+    UINT vertex_count, index_count;
+};
+Casters FrameCasters(FrameLight* camera);
+// Other opaque lit meshes (including buildings) cast into searchlights only.
+Casters FrameStructures();
+bool IdentifyCasters(const BYTE* vertices, UINT stride, DWORD count, bool structure);
 // [graphics] lighting_relief: strength of the skins' normal maps (0 off;
 // negative turns them over).
 float Relief();
+float Specular();
 // The terrain shadow map texture (R8, 1 = in the sun), or null.
 ID3D11ShaderResourceView* ShadowMapView();
 void ShadowMapSize(UINT* width, UINT* height);
-// [debug] light_views: the view Ctrl+F9 picked (0 the lighting itself).
+// [debug] light_views: the view Ctrl+Shift+F9 picked (0 the lighting itself).
 int DebugView();
 // Mission draws: the specular colours of |count| vertices |stride| apart.
 void NoteVertices(const DWORD* specular, UINT stride, DWORD count);

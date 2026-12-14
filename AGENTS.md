@@ -243,6 +243,15 @@ Ctrl+F9 (owner decision 2026-12-11).
 Reforged (MW4Engine, #64) is tabled: its look clashed with
 the original art.
 
+The owner accepted the lighting and shadow work (#177) as complete on
+2026-12-14 after play review on Eaton – Bandit Hideaway. Ctrl+F9 toggles
+skin highlights, terrain lighting, per-pixel spot and projector lights,
+firelight and shadows together. Ctrl+F10 remains the master switch.
+The single directional shadow map includes 'Mechs, vehicles and foliage.
+Opaque buildings also cast shadows in the separate local-light atlas
+used for searchlights, explosions and weapon flashes. Smoke sprites can
+receive firelight. No cascades or volumetric effects.
+
 Owner decision (2026-12-04, issue #69): **upscaled textures** are allowed as
 an exception to the texture-replacement rule above, on these conditions:
 

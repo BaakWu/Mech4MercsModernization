@@ -23,7 +23,9 @@
 
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
+#include <wrl/client.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -41,6 +43,10 @@ bool g_ready = false;
 
 ID3D11VertexShader* g_vs_main = nullptr;
 ID3D11VertexShader* g_vs_quad = nullptr;
+ID3D11VertexShader* g_vs_caster = nullptr;
+ID3D11VertexShader* g_vs_lights = nullptr;
+ID3D11PixelShader* g_ps_foliage = nullptr;
+ID3D11InputLayout* g_caster_layout = nullptr;
 ID3D11PixelShader* g_ps_gouraud = nullptr;
 ID3D11PixelShader* g_ps_flat = nullptr;
 ID3D11PixelShader* g_ps_blt = nullptr;
@@ -113,10 +119,10 @@ struct Bound {
     D3D11_RECT scissor;
     D3D11_PRIMITIVE_TOPOLOGY topology;
     bool main_pipeline;
-    float frame[8];
+    float frame[20];
     ID3D11ShaderResourceView* normal;  // t2 (per-pixel lighting relief)
     ID3D11ShaderResourceView* shadow_map;  // t3 (the terrain shadow map)
-    unsigned char stages[528];  // the Stages constants last sent (size checked where they are built)
+    unsigned char stages[61 * 16];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -128,7 +134,7 @@ void Invalidate() {
 // ---------------------------------------------------------------------------
 
 const char kShaders[] = R"HLSL(
-cbuffer Frame : register(b0) { float4 rt_size; float4 focal; };
+cbuffer Frame : register(b0) { float4 rt_size; float4 focal; float4 shadowView[3]; };
 cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color; float4 quad_depth;
                               float4 quad_extra; };
 
@@ -139,6 +145,9 @@ SamplerState smp0 : register(s0);
 SamplerState smp1 : register(s1);
 Texture2D tex3 : register(t3);      // the game's terrain shadow map (issue #173)
 SamplerState smp2 : register(s2);   // linear, clamped
+Texture2D<float> localDepth : register(t4);
+Texture2D<float> lightDepth : register(t5);
+SamplerComparisonState depthSampler : register(s3);
 
 struct VSIn {
     float4 pos : POSITION;
@@ -158,6 +167,7 @@ struct VSOut {
                               // per-pixel lighting does not model, also on flat-shaded draws; alpha:
                               // the terrain shadow)
     float ours : TEXCOORD4;   // 1: the vertex carries a normal (decided per vertex)
+    float3 shadowPos : TEXCOORD5; // same point in the last complete camera
 };
 
 VSOut vs_main(VSIn i) {
@@ -179,6 +189,8 @@ VSOut vs_main(VSIn i) {
     o.fog = o.spec.a;
     o.vpos = focal.x != 0.0 ? float3((i.pos.x - focal.z) * w / focal.x, (i.pos.y - focal.w) * w / focal.y, w)
                             : float3(0.0, 0.0, w);
+    float4 p = float4(o.vpos, 1);
+    o.shadowPos = float3(dot(shadowView[0], p), dot(shadowView[1], p), dot(shadowView[2], p));
     return o;
 }
 
@@ -191,19 +203,24 @@ cbuffer Stages : register(b0) {
     float4 fog_color;
     int4 misc;  // alpha test func (0 = off), alpha ref, fog on, specular on
     float4 tone;  // upscaled copies (issue #69): stage 0 gain, gamma; stage 1 gain, gamma
-    int4 misc2;   // x: alpha to coverage (anti-aliasing, issue #71)
+    int4 misc2;   // x: alpha to coverage, y/z: skin mask, w: ground (1), old shadow (2), shadowed beam (3),
+                  // foliage (4), amplified (5), continuous beam without a shadow map (6)
     // Per-pixel lighting (issue #71, effects.cpp): view-space direction to
     // the sun (w = on for this draw), sun colour (w = its strength in the
     // game's terrain shadow), ambient colour.
     float4 lsun;
     float4 lcol;
-    float4 lamb;
+    float4 lamb; // w: residual includes MLRShadowLight
     float4 lrelief;  // x: normal-map strength, y: a map is bound (t2), z: point lights
-    float4 lpt[16];  // point lights: [2i] view position, outer; [2i+1] colour, inner
+    float4 lpt[24];  // local lights: [2i] view position, outer; [2i+1] colour, inner
     float4 lsm0;     // terrain shadow map: u = (x0 - world x) * kx, v = (z0 - world z) * kz
     float4 lsm1;     // view to world x
     float4 lsm2;     // view to world z
     float4 lsm3;     // x on, y one cell (world units), z / w one texel in u / v
+    float4 lskin;    // xyz: world up in view space, w: skin highlight strength
+    float4 cone[12]; // view-space axis and cosine (-1 point, -2 blast, -3 fire)
+    float4 sunMap[4]; // view to shadow UV and depth, then enabled, bias
+    int4 lightTile[3]; // one-based tile for each light, zero when unshadowed
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -253,9 +270,215 @@ float4 Stage(int4 c, int4 a, float4 diff, float4 cur, float4 tex, float4 spec) {
     return float4(rgb, alpha);
 }
 
+)HLSL" R"HLSL(
+// Four adaptive cones in 1024-square slots above eight columns of six 256-square
+// point-light faces. Both projection and lookup use these same axes.
+struct LightView {
+    float4 origin;  // xyz position, w range
+    float4 axis;    // xyz forward, w cotangent of cone half angle
+    float4 right;   // w = the game draws this projector on terrain
+    float4 up;     // w = cone tile size or point source clearance
+};
+cbuffer LightViews : register(b2) {
+    LightView lamps[12];
+    int4 lightCounts; // cones, points
+};
+static const float2 atlasSize = float2(2048, 3584);
+static const float nearLight = 0.15;
+float3 LightProjection(int slot, int face, float3 d) {
+    float3 projected = d;
+    if (slot < 4) {
+        float2 p = float2(dot(d, lamps[slot].right.xyz), dot(d, lamps[slot].up.xyz));
+        projected = float3(p * lamps[slot].axis.w, dot(d, lamps[slot].axis.xyz));
+    } else {
+        if (face < 2) projected = d.yzx;
+        else if (face < 4) projected = d.zxy;
+        if (face & 1) projected.z = -projected.z;
+    }
+    return projected;
+}
+float3 Tile(int slot, int face) {
+    float size = lamps[slot].up.w;
+    return slot < 4 ? float3((slot & 1) * 1024, (slot >> 1) * 1024, size)
+                    : float3((slot - 4) * 256, 2048 + face * 256, 256);
+}
+
+// A trunk close to the lamp can project across most of the ground.
+// Estimate the penumbra of a finite lamp from the blocker/receiver gap.
+// The atlas stores 1 - nearLight / depth, so their depth difference
+// already gives the difference in reciprocal distances times nearLight.
+float BeamPenumbra(int slot, float3 tile, float2 pixel, float z) {
+    float gap = 0;
+    [unroll] for (int j = 0; j < 5; ++j) {
+        float2 offset = j == 0 ? 0 : j == 1 ? float2(5, 0) : j == 2 ? float2(-5, 0)
+                                              : j == 3 ? float2(0, 5) : float2(0, -5);
+        int2 at = int2(tile.xy + clamp(pixel + offset, 0.5, tile.z - 0.5));
+        gap = max(gap, z - lightDepth.Load(int3(at, 0)));
+    }
+    return min(9.0, gap * (0.35 / nearLight) * (0.5 * tile.z) * lamps[slot].axis.w);
+}
+
+float LightVisibility(int slot, float3 pos) {
+    float3 d = pos - lamps[slot].origin.xyz;
+    float3 extent = abs(d);
+    int face = extent.x >= max(extent.y, extent.z) ? 0 : extent.y >= extent.z ? 2 : 4;
+    if (d[face >> 1] < 0) ++face;
+    float3 p = LightProjection(slot, face, d);
+    if (p.z <= nearLight || max(abs(p.x),abs(p.y)) > p.z) return 1;
+    float3 tile = Tile(slot, face);
+    float2 pixel = (0.5 + 0.5 * p.xy / p.z) * tile.z;
+    float z = 1 - nearLight / max(nearLight, p.z - 0.08 - p.z / tile.z);
+    // Keep contact shadows tight and clamp each footprint to its own tile.
+    float r = slot < 4 ? 1.2 : 0.65;
+    [branch] if (misc2.w == 3) r = max(r, BeamPenumbra(slot, tile, pixel, z));
+    // A finite fire source casts softer shadows as the receiver recedes
+    // from the blocker. Keep the contact edge and the cone path intact.
+    [branch] if (slot >= 4 && lamps[slot].origin.w >= 10) {
+        float blocker = lightDepth.Load(int3(tile.xy + min(pixel, tile.z - 1), 0));
+        float gap = max(0, z - blocker) / nearLight;
+        r += min(3.0, gap * 12.0);
+    }
+    float2 a = float2(r, r * 0.4), b = float2(-a.y, a.x);
+    float visibility = 0;
+    [unroll] for (int tap = 0; tap < 4; ++tap) {
+        float2 offset = tap == 0 ? a : tap == 1 ? -a : tap == 2 ? b : -b;
+        float2 uv = (tile.xy + clamp(pixel + offset, 0.5, tile.z - 0.5)) / atlasSize;
+        visibility += lightDepth.SampleCmpLevelZero(depthSampler, uv, z);
+    }
+    visibility *= 0.25;
+    [branch] if (r > 1.2) {
+        // Fill the wider footprint with two smaller, rotated rings.
+        float2 c = float2(r * 0.28, r * 0.69);
+        float2 e = float2(r * 0.36, -r * 0.1);
+        float extra = 0;
+        [unroll] for (int j = 0; j < 4; ++j) {
+            float2 u = (tile.xy + clamp(pixel + c, 0.5, tile.z - 0.5)) / atlasSize;
+            float2 v = (tile.xy + clamp(pixel + e, 0.5, tile.z - 0.5)) / atlasSize;
+            extra += lightDepth.SampleCmpLevelZero(depthSampler, u, z);
+            extra += lightDepth.SampleCmpLevelZero(depthSampler, v, z);
+            c = float2(-c.y, c.x);
+            e = float2(-e.y, e.x);
+        }
+        visibility = lerp(visibility, extra * 0.125, (2.0 / 3.0) * saturate(r - 1.2));
+    }
+    if (misc2.w == 3) {
+        // The native ground image can extend beyond our perspective view.
+        // Ease out the shadow before the last usable samples.
+        float edge = max(abs(p.x), abs(p.y)) / p.z;
+        float range = length(d) / lamps[slot].origin.w;
+        visibility = lerp(visibility, 1, smoothstep(0.94, 1, max(edge, range)));
+    }
+    return visibility;
+}
+
+// Blinn-Phong in the game's colour space. Blend two lobes by coverage so
+// distant mips average the response of paint and fixed mechanical detail.
+float SkinHighlight(float3 n, float3 v, float3 l, float detail) {
+    float3 h = v + l;
+    float nh = saturate(dot(n, h) * rsqrt(max(dot(h, h), 1e-8)));
+    float nh4 = nh * nh * nh * nh;
+    float nh16 = nh4 * nh4 * nh4 * nh4;
+    return saturate(dot(n, l)) * lerp(0.25 * nh4 * nh4, 0.48 * nh16 * nh16, detail);
+}
+
+// Keep contrast in the baked light without blacking out a whole sector
+// behind debris. Preserve the illumination from every other source.
+float PointShadow(float occlusion) {
+    return 1.0 - 0.58 * saturate(occlusion);
+}
+
+float3 LocalLights(float3 pos, float3 shadowPos, float3 n, float3 v, float detail, inout float3 highlight,
+                   out float occlusion) {
+    float3 sum = 0;
+    float3 fire = 0;
+    occlusion = 0;
+    [loop] for (int q = 0; q < (int)lrelief.z; ++q) {
+        float3 dl = lpt[2*q].xyz - pos;
+        float dist = length(dl);
+        float outer = lpt[2*q].w, inner = lpt[2*q+1].w;
+        if (dist >= outer || dist <= 1e-6) continue;
+        float3 l = dl / dist;
+        float fall = saturate((outer - dist) / max(outer - inner, 1e-6));
+        if (cone[q].w > -1.0) {
+            float cutoff = cone[q].w;
+            // Distance from the beam axis in units of the cone radius.
+            // Blend the bright core into a faint halo and fade that to zero.
+            float cosine = saturate(dot(-l, cone[q].xyz));
+            float r = sqrt(max(0, 1 - cosine*cosine) / max(1e-6, 1 - cutoff*cutoff))
+                      * cutoff / max(cosine, 1e-5);
+            fall *= (1 - 0.85 * smoothstep(0.28, 0.74, r)) * (1 - smoothstep(0.60, 1, r));
+        }
+        // A leaf card's normal follows the camera. Treat it as two-sided
+        // diffuse foliage so rotating the view doesn't change the light.
+        const bool blast = cone[q].w < -1.5 && cone[q].w > -2.5;
+        const bool effect = cone[q].w < -1.5 || (misc2.w == 1 && cone[q].w == -1 && outer >= 30);
+        // Grazing lights used to jump from zero to 80% across adjacent
+        // terrain triangles. Blend toward world up on uneven ground and
+        // let a broad source illuminate shallow slopes continuously.
+        float ndl = misc2.w == 4 ? 0.55 : saturate(dot(n, l));
+        if (effect && misc2.w == 1) {
+            float cosine = lerp(dot(n, l), dot(lskin.xyz, l), 0.65);
+            ndl = saturate((cosine + 0.22) / 1.22);
+        }
+        float shadow_ndl = ndl;
+        float lit_fall = fall;
+        if (blast) {
+            const float glow = cone[q].x > 0.01 ? cone[q].x : min(outer, 65.0);
+            lit_fall = saturate((glow - dist) / max(glow * 0.88, 1e-6));
+            float reach = 1 - smoothstep(glow, 5 * glow, dist);
+            shadow_ndl = lerp(0.18, 1.0, reach) * saturate(ndl * 1.5 + 0.12);
+        }
+        int tile = lightTile[q >> 2][q & 3];
+        if (tile && fall > 0) {
+            float visible = LightVisibility(tile - 1, shadowPos);
+            if (cone[q].w <= -1.0) {
+                const float strength = blast ? saturate(cone[q].y)
+                    : saturate(max(lpt[2*q+1].r, max(lpt[2*q+1].g, lpt[2*q+1].b)));
+                occlusion = max(occlusion, (1.0 - visible) * fall * shadow_ndl * strength);
+            }
+            lit_fall *= visible;
+        }
+        float3 light = lpt[2*q+1].rgb * lit_fall;
+        if (effect) fire += light * ndl;
+        else sum += light * ndl;
+        if (lskin.w > 0.0) highlight += light * SkinHighlight(n, v, l, detail);
+    }
+    // Limit overlapping fireballs together, keeping their colour ratios.
+    // The additive sprites and unrelated searchlights remain unchanged.
+    return sum + fire / (1 + 0.43 * fire.r);
+}
+
+// x = amount blocked, y = weight of the local map at this receiver.
+float2 Blocked(float3 pos, float cosine) {
+    if (sunMap[3].x == 0) return 0;
+    float4 p = float4(pos, 1);
+    float3 uvz = float3(dot(sunMap[0], p), dot(sunMap[1], p), dot(sunMap[2], p));
+    float3 edge = min(uvz, 1 - uvz);
+    float weight = saturate(min(edge.x, min(edge.y, edge.z)) * 16);
+    if (weight <= 0.0) return 0;
+    float z = uvz.z - sunMap[3].y * (1 + 2 * (1 - cosine));
+    float lit = localDepth.SampleCmpLevelZero(depthSampler, uvz.xy, z);
+    if (misc2.w == 1) {
+        float2 a = float2(0.8, 0.3) / 2048.0;
+        float2 b = float2(-a.y, a.x);
+        lit = (lit * 2 + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy + a, z)
+                       + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy - a, z)
+                       + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy + b, z)
+                       + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy - b, z)) / 6;
+    }
+    return float2(weight * (1 - lit), weight);
+}
+
+)HLSL" R"HLSL(
 float4 ps_main(VSOut i) : SV_Target {
     float4 t0 = tex0.Sample(smp0, i.uv);
     float4 t1 = tex1.Sample(smp1, i.uv);
+    // ps_camo stores a mask in otherwise opaque alpha. Both fixed-function
+    // stages must still see opaque skins, including on unlit draws.
+    float detail = t0.a;
+    if (misc2.y != 0) t0.a = 1.0;
+    if (misc2.z != 0) t1.a = 1.0;
+    float3 highlight = 0.0;
     // The game's tone of the texture, when it changed it (issue #69)
     if (tone.x != 1.0 || tone.y != 1.0) t0.rgb = saturate(tone.x * pow(t0.rgb, tone.y));
     if (tone.z != 1.0 || tone.w != 1.0) t1.rgb = saturate(tone.z * pow(t1.rgb, tone.w));
@@ -314,24 +537,36 @@ float4 ps_main(VSOut i) : SV_Target {
             }
             diff.a = 1.0;
             float d = saturate(dot(n, lsun.xyz));
-            // The frame's point lights at this pixel (the game's falloff).
-            float3 pointl = 0.0;
-            int np = (int)lrelief.z;
-            for (int q = 0; q < 8; ++q) {
-                if (q >= np) break;
-                float3 dl = lpt[2 * q].xyz - i.vpos;
-                float dist = length(dl);
-                float outer = lpt[2 * q].w, inner = lpt[2 * q + 1].w;
-                if (dist < outer && dist > 1e-6) {
-                    float fall = dist <= inner ? 1.0 : saturate((outer - dist) / max(outer - inner, 1e-6));
-                    pointl += lpt[2 * q + 1].rgb * (fall * saturate(dot(n, dl / dist)));
-                }
+            float2 shadow = Blocked(i.shadowPos, d);
+            float direct = 1 - shadow.x;
+            float3 v = -normalize(i.vpos);
+            if (lskin.w > 0.0) {
+                // A backlit plate can still reflect the bright sky. Approximate
+                // the environment with a soft horizon fixed in world space.
+                // The game's ambient supplies both colour and time of day.
+                float sky = dot(reflect(-v, n), lskin.xyz);
+                float width = lerp(0.72, 0.35, detail);
+                float coverage = smoothstep(-width, width, sky);
+                float grazing = 1.0 - saturate(dot(n, v));
+                float sheen = lerp(0.13, 0.22, detail) + 0.35 * grazing * grazing;
+                highlight = 0.70 * lamb.rgb * coverage * sheen;
+                highlight += lcol.rgb * vis * direct * SkinHighlight(n, v, lsun.xyz, detail);
             }
+            // The frame's point lights at this pixel (the game's falloff).
+            float pointShadow;
+            float3 pointl = LocalLights(i.vpos, i.shadowPos, n, v, detail, highlight, pointShadow);
+            // Fade at grazing angles where the relief can turn away from
+            // the eye. Limit overlapping flashes to preserve the skin art.
+            highlight = min(highlight * lskin.w * saturate(4.0 * dot(n, v)), 0.4);
             // The vertex colour holds the light the shading does not model
             // (the game's colour minus its sun and ambient), 0.5 + d / 2.
-            diff.rgb = saturate(lamb.rgb + lcol.rgb * (d * lerp(lcol.w, 1.0, vis)) + pointl +
-                                (i.rest.rgb * 2.0 - 1.0));
-            // [debug] light_views (Ctrl+F9): 1 the normal, 2 the sun term,
+            float3 other = i.rest.rgb * 2.0 - 1.0;
+            // Replace negative projected shadow in the covered area. Keep
+            // the positive residual (e.g. a second sun) and local lights.
+            other -= min(other, 0) * (shadow.y * lamb.w);
+            float3 base = lamb.rgb + lcol.rgb * (direct * d * lerp(lcol.w, 1.0, vis)) + other;
+            diff.rgb = saturate(base * PointShadow(pointShadow) + pointl);
+            // [debug] light_views (Ctrl+Shift+F9): 1 the normal, 2 the sun term,
             // 3 the other light (grey = none), 4 the terrain shadow.
             if (lrelief.w > 0.5) {
                 int view = (int)lrelief.w;
@@ -351,6 +586,59 @@ float4 ps_main(VSOut i) : SV_Target {
         if (s1c.x != 1) {
             cur = Stage(s1c, s1a, diff, cur, t1, i.spec);
         }
+    }
+    if (misc2.w == 1) {
+        // Keep the game's baked terrain colour. Only the added local
+        // light depends on the triangle normal. Fog still applies below.
+        float3 normal = cross(ddx(i.vpos), ddy(i.vpos));
+        normal *= rsqrt(max(dot(normal, normal), 1e-20));
+        if (dot(normal, i.vpos) > 0) normal = -normal;
+        float shade = Blocked(i.shadowPos, saturate(dot(normal, lsun.xyz))).x;
+        float pointShadow;
+        float3 local = LocalLights(i.vpos, i.shadowPos, normal, 0, 0, highlight, pointShadow);
+        cur.rgb = saturate(cur.rgb * (1 - 0.48 * shade) * PointShadow(pointShadow) + t0.rgb * local);
+    } else if (misc2.w == 2) {
+        cur.a *= 1 - Blocked(i.shadowPos, 1).y;
+    } else if (misc2.w == 3 || misc2.w == 6) {
+        // Only attenuate this additive beam. The underlying ground
+        // already contains the directional light and its own shadows.
+        if (any(i.uv < 0) || any(i.uv > 1)) discard;
+        // The game's projected texture already supplies the bright core.
+        // Feather its perimeter without moving the pool or adding a second cone.
+        cur.rgb *= 1 - smoothstep(0.78, 1, length(2 * i.uv - 1));
+        if (misc2.w == 3) cur.rgb *= LightVisibility(lightTile[0].x - 1, i.shadowPos);
+    } else if (misc2.w == 4) {
+        // Preserve the game's vertex light, transparency and fog. Limit
+        // added light where the original foliage is already bright.
+        float pointShadow;
+        float3 local = LocalLights(i.shadowPos, i.shadowPos, 0, 0, 0, highlight, pointShadow);
+        cur.rgb *= PointShadow(pointShadow);
+        cur.rgb += (1 - saturate(cur.rgb)) * t0.rgb * clamp(local, 0, 0.45);
+    } else if (misc2.w == 7) {
+        // FX3 packs smoke beside debris and other sprites. Warm only the
+        // soft puffs, preserving the game's opacity, fog and blend mode.
+        if (i.uv.x >= .75 && i.uv.x <= 1 && i.uv.y >= 0 && i.uv.y < .5 && cur.a > 0) {
+            float3 glow = 0;
+            [loop] for (int q = 0; q < (int)lrelief.z; ++q) {
+                if (cone[q].w >= -1.5) continue;
+                float range = min(cone[q].x * .65, 18);
+                float d = length(lpt[2*q].xyz - i.shadowPos);
+                float fade = saturate(1 - d / max(range, .01));
+                glow += lpt[2*q+1].rgb * fade * fade;
+            }
+            cur.rgb += (1 - saturate(cur.rgb)) * glow * (.42 / (1 + glow.r));
+        }
+    } else if (misc2.w == 5) {
+        // Keep amplified armour readable even where it shadows itself.
+        cur.rgb *= 1 - 0.32 * Blocked(i.shadowPos, 0).x;
+    }
+    // Reflected light keeps the light's colour, independent of the paint.
+    if (lskin.w > 0.0) {
+        // Dark seams and vents are baked into the skin. Estimate their
+        // occlusion from the unlit texel so shadows don't dull bright paint.
+        float value = dot(t0.rgb, float3(0.299, 0.587, 0.114));
+        float exposure = lerp(0.10, 1.0, smoothstep(0.05, 0.30, value));
+        cur.rgb = saturate(cur.rgb + exposure * highlight);
     }
     if (misc.w != 0) {
         cur.rgb = saturate(cur.rgb + i.spec.rgb);
@@ -389,6 +677,68 @@ struct QuadOut {
     float2 uv : TEXCOORD0;
 };
 
+// Positive w is GameOS RHW. Retained off-screen foliage (negative w)
+// already has a view position, including vertices behind the eye.
+float3 FoliagePosition(float4 p) {
+    if (p.w < 0) return p.xyz;
+    return float3((p.xy - quad_depth.zw) / quad_depth.xy, 1) / max(p.w, 1e-8);
+}
+
+float3 CasterPosition(float4 p, float4 a, float4 b, float4 c) {
+    if (p.w != 0) return FoliagePosition(p);
+    float4 v = float4(p.xyz, 1);
+    return float3(dot(a,v), dot(b,v), dot(c,v));
+}
+
+// The depth-only pass uses its own b1 (same slot as the quad constants).
+QuadOut vs_caster(float4 p : POSITION, float4 a : TEXCOORD0, float4 b : TEXCOORD1,
+                  float4 c : TEXCOORD2) {
+    float4 v = float4(CasterPosition(p, a, b, c), 1);
+    QuadOut o;
+    o.pos = float4(dot(quad_pos,v) * 2 - 1, 1 - dot(quad_uv,v) * 2, dot(quad_color,v), 1);
+    o.uv = a.xy; // screen-space cutouts have no mesh-to-view rows
+    return o;
+}
+
+void ps_foliage(QuadOut i) {
+    clip(tex0.Sample(smp0, i.uv).a - 0.5);
+}
+
+struct LightCaster {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+    float4 edges : SV_ClipDistance0;
+    float3 range : SV_ClipDistance1;
+};
+LightCaster vs_lights(float4 p : POSITION, float4 a : TEXCOORD0, float4 b : TEXCOORD1,
+                      float4 c : TEXCOORD2, uint id : SV_InstanceID) {
+    uint side = id - min(id, uint(lightCounts.x));
+    int slot = int(id) < lightCounts.x ? int(id) : 4 + int(side / 6u);
+    int face = int(side % 6u);
+    float3 d = CasterPosition(p, a, b, c) - lamps[slot].origin.xyz;
+    float3 h = LightProjection(slot, face, d);
+    float3 tile = Tile(slot, face);
+    // Clip each triangle against its own frustum before packing into
+    // the atlas, including cards crossing a face boundary or near plane.
+    LightCaster o;
+    o.edges = float4(h.z + h.xy, h.z - h.xy);
+    // A projector originates inside its host. Ignore the column of
+    // armour beneath it, including the legs, only on the moving-unit draw.
+    float3 horizontal = d - quad_color.xyz * dot(quad_color.xyz, d);
+    float clearance = quad_color.w * lamps[slot].right.w;
+    // An impact's light can start just inside the surface it hit.
+    // Keep a small near plane for solid blockers, never the searchlight
+    // host exclusion. Leaves continue to use the original near plane.
+    float start = slot >= 4 && quad_extra.x > 0 ? lamps[slot].up.w : nearLight;
+    o.range = float3(h.z - start, lamps[slot].origin.w - h.z,
+                     clearance > 0 ? length(horizontal) - clearance : 1);
+    float2 center = (2 * tile.xy + tile.z) / atlasSize - 1;
+    float2 xy = center * h.z + h.xy * (tile.z / atlasSize);
+    o.pos = float4(xy.x, -xy.y, h.z - nearLight, h.z);
+    o.uv = a.xy;
+    return o;
+}
+
 QuadOut vs_quad(uint id : SV_VertexID) {
     float2 t = float2(id & 1, id >> 1);
     QuadOut o;
@@ -409,6 +759,7 @@ float4 ps_fill(QuadOut i) : SV_Target { return quad_color; }
 float4 ps_camo(QuadOut i) : SV_Target {
     float4 c = tex0.Sample(smp0, i.uv);
     float4 b = tex1.Sample(smp1, i.uv);
+    float detail = b.a;
     float3 hd = saturate(lerp(c.rgb, b.rgb, b.a) + quad_depth.yzw);
     if (quad_color.w > 0.5) {
         float4 cl = tex0.SampleLevel(smp0, i.uv, quad_color.x);
@@ -418,8 +769,9 @@ float4 ps_camo(QuadOut i) : SV_Target {
         float3 d = abs(g - lo);
         float m = smoothstep(quad_color.y, quad_color.z, max(d.r, max(d.g, d.b)));
         hd = lerp(hd, g, m);
+        detail *= 1.0 - m;  // painted insignia have the paint finish
     }
-    return float4(hd, 1.0);
+    return float4(hd, detail);
 }
 // A composited terrain tile on the game's own colours (issue #69, owner
 // 2026-12-09: Jungle Recon's gravel bank grey-green against Classic's beige):
@@ -525,7 +877,26 @@ bool CreateShaders() {
         return false;
     }
     ID3DBlob* vs = Compile(compile, "vs_main", "vs_4_0", false);
+    if (ID3DBlob* shadow = Compile(compile, "vs_caster", "vs_4_0", false)) {
+        const D3D11_INPUT_ELEMENT_DESC fields[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        g_device->CreateVertexShader(shadow->GetBufferPointer(), shadow->GetBufferSize(), nullptr, &g_vs_caster);
+        g_device->CreateInputLayout(fields, 4, shadow->GetBufferPointer(), shadow->GetBufferSize(), &g_caster_layout);
+        shadow->Release();
+    }
     ID3DBlob* vsq = Compile(compile, "vs_quad", "vs_4_0", false);
+    if (ID3DBlob* lights = Compile(compile, "vs_lights", "vs_4_0", false)) {
+        g_device->CreateVertexShader(lights->GetBufferPointer(), lights->GetBufferSize(), nullptr, &g_vs_lights);
+        lights->Release();
+    }
+    if (ID3DBlob* leaves = Compile(compile, "ps_foliage", "ps_4_0", false)) {
+        g_device->CreatePixelShader(leaves->GetBufferPointer(), leaves->GetBufferSize(), nullptr, &g_ps_foliage);
+        leaves->Release();
+    }
     ID3DBlob* psg = Compile(compile, "ps_main", "ps_4_0", false);
     ID3DBlob* psf = Compile(compile, "ps_main", "ps_4_0", true);
     ID3DBlob* psb = Compile(compile, "ps_blt", "ps_4_0", false);
@@ -1552,6 +1923,7 @@ UINT FvfLayout(DWORD fvf, UINT* diffuse, UINT* specular, UINT* tex) {
 std::vector<Vertex> g_convert;
 std::vector<WORD> g_fan;
 bool g_draw_lit = false;  // this draw is lit per pixel (issue #71)
+bool g_projected_shadow = false;
 
 const void* GameVertices(DWORD fvf, const void* vertices, DWORD count) {
     if (fvf == kGameFvf) {
@@ -1594,13 +1966,995 @@ void LogOnce(const char* what, DWORD value) {
     Log("d3d11: %s %lu (0x%lX)\n", what, value, value);
 }
 
+// Vegetation arrives as screen-space cards outside the lit mesh hooks.
+// Keep the actual clipped triangles, UVs and a reference to each alpha
+// texture until the next frame's sun pass, even if the game frees it.
+struct Foliage {
+    struct Draw {
+        // Solid trunk batches share a foliage texture with alpha-tested
+        // fronds, but need no texture or pixel shader in the depth pass.
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> texture;
+        Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
+        UINT first, count;
+    };
+    std::vector<Draw> draws;
+    std::vector<mw4fx::CasterVertex> vertices;
+    mw4fx::FrameLight camera{};
+    UINT width = 0, height = 0;
+
+    void AppendDraw(ID3D11ShaderResourceView* texture, ID3D11SamplerState* sampler, UINT first) {
+        const UINT count = static_cast<UINT>(vertices.size()) - first;
+        if (!count) return;
+        if (!draws.empty() && draws.back().texture.Get() == texture && draws.back().sampler.Get() == sampler)
+            draws.back().count += count;
+        else
+            draws.push_back({texture, sampler, first, count});
+    }
+};
+Foliage g_foliage, g_next_foliage;
+
+void CaptureFoliage(ID3D11ShaderResourceView* texture, ID3D11SamplerState* sampler, const Vertex* v, DWORD nv,
+                    const WORD* indices, DWORD ni, D3D11_PRIMITIVE_TOPOLOGY topology) {
+    const DWORD n = indices ? ni : nv;
+    const bool strip = topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    if ((texture && (!g_ps_foliage || !sampler)) || n < 3 || n > 65536 ||
+        (!strip && (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || n % 3))) return;
+    auto& batch = g_next_foliage;
+    const UINT first = static_cast<UINT>(batch.vertices.size());
+    for (DWORD i = 0; i + 2 < n && batch.vertices.size() < 65535; i += strip ? 1 : 3) {
+        DWORD a = indices ? indices[i] : i, b = indices ? indices[i+1] : i+1, c = indices ? indices[i+2] : i+2;
+        if (a >= nv || b >= nv || c >= nv || a == b || a == c || b == c) continue;
+        // Keep distant foliage so a reactor blast can cast its shadow far
+        // across the map, not just from the closest trees.
+        if (!(v[a].rhw > 0 && v[b].rhw > 0 && v[c].rhw > 0) ||
+            (std::max)({v[a].rhw, v[b].rhw, v[c].rhw}) < 1.0f / 1600) continue;
+        for (DWORD j : {a,b,c}) {
+            mw4fx::CasterVertex out{};
+            memcpy(out.pos, &v[j].x, sizeof(out.pos));
+            out.view[0][0] = v[j].u;
+            out.view[0][1] = v[j].v;
+            batch.vertices.push_back(out);
+        }
+    }
+    const UINT count = static_cast<UINT>(batch.vertices.size()) - first;
+    if (!count) return;
+    batch.AppendDraw(texture, sampler, first);
+    static bool reported[2]{};
+    const int masked = texture ? 1 : 0;
+    if (!reported[masked]) {
+        Log("light: first %s foliage caster, %u triangles\n", masked ? "masked" : "solid", count / 3);
+        reported[masked] = true;
+    }
+}
+
+// GameOS clips foliage to the camera before submitting it. Looking down
+// at a tree's shadow can therefore cut the crown off both depth maps.
+// Keep a whole triangle as it crosses the viewport, never the succession
+// of clipped fragments along the edge. Live geometry takes over again
+// as soon as the triangle is back inside.
+bool InsideFoliageView(const Foliage& batch, float x, float y, float w) {
+    // Exclude the clipping plane itself, allowing for pixel rounding.
+    return w > 0 && x > 2 * w && y > 2 * w &&
+           x < (batch.width - 2.0f) * w && y < (batch.height - 2.0f) * w;
+}
+
+void RetainFoliage(const Foliage& old, Foliage& next) {
+    const auto& from = old.camera;
+    const auto& to = next.camera;
+    if (!from.fx || !from.fy || !to.fx || !to.fy ||
+        old.width != next.width || old.height != next.height) return;
+    const float* axes[] = {from.east, from.up, from.v2w[1]};
+    const size_t limit = (std::min)(size_t{65535}, next.vertices.size() + 3 * 4096);
+    const size_t live = next.vertices.size();
+    for (const auto& draw : old.draws) {
+        const UINT first = static_cast<UINT>(next.vertices.size());
+        for (UINT i = draw.first; i < draw.first + draw.count && next.vertices.size() < limit; i += 3) {
+            const auto* tri = old.vertices.data() + i;
+            const bool retained = tri[0].pos[3] < 0;
+            if (!retained) {
+                bool whole = true;
+                for (int k = 0; k < 3; ++k)
+                    whole &= InsideFoliageView(old, tri[k].pos[0], tri[k].pos[1], 1);
+                if (!whole) continue;
+            }
+            mw4fx::CasterVertex copy[3];
+            bool outside = false, nearby = false;
+            for (int k = 0; k < 3; ++k) {
+                auto& v = copy[k];
+                v = tri[k];
+                float* p = v.pos;
+                // Preserve the original world position in an unused mesh
+                // row. Repeated camera turns must not accumulate drift.
+                float* world = v.view[1];
+                if (!retained) {
+                    const float z = 1 / p[3];
+                    const float x = (p[0] - from.cx) * z / from.fx - from.origin[0];
+                    const float y = (p[1] - from.cy) * z / from.fy - from.origin[1];
+                    for (int j = 0; j < 3; ++j)
+                        world[j] = axes[j][0]*x + axes[j][1]*y + axes[j][2]*(z - from.origin[2]);
+                }
+                for (int j = 0; j < 3; ++j)
+                    p[j] = to.origin[j] + to.east[j]*world[0] + to.up[j]*world[1] + to.v2w[1][j]*world[2];
+                p[3] = -1;
+                nearby |= p[0]*p[0] + p[1]*p[1] + p[2]*p[2] < 80*80;
+                outside |= !InsideFoliageView(next, to.fx*p[0] + to.cx*p[2], to.fy*p[1] + to.cy*p[2], p[2]);
+            }
+            if (outside && nearby) next.vertices.insert(next.vertices.end(), copy, copy + 3);
+        }
+        next.AppendDraw(draw.texture.Get(), draw.sampler.Get(), first);
+        if (next.vertices.size() >= limit) break;
+    }
+    static bool reported = false;
+    if (!reported && next.vertices.size() > live) {
+        Log("light: retained %u off-screen foliage triangles\n", static_cast<UINT>((next.vertices.size() - live) / 3));
+        reported = true;
+    }
+}
+
+// The additive FX sheets also contain smoke, lens flares, glints and
+// coloured streaks. Identify the fire cells by their UV bounds, never
+// by screen brightness. FX4/5 use both inset and rounded coordinates.
+enum class Emission { None, Flame, Burst, Blast };
+Emission FireCell(FireSheet sheet, float u, float v, float w, float h) {
+    if (!(w >= .09f && w <= .27f && h >= .14f && h <= .39f)) return Emission::None;
+    switch (sheet) {
+    case FireSheet::Fx45:
+        if (fabsf(u-.616f) < .03f && fabsf(v-.516f) < .03f) return Emission::Burst;
+        if (fabsf(v-.82f) < .04f && h > .27f &&
+            (fabsf(u-.105f) < .04f || fabsf(u-.31f) < .04f || fabsf(u-.71f) < .04f))
+            return Emission::Flame;
+        break;
+    case FireSheet::Fx3:
+        if (fabsf(u-.125f) < .03f && fabsf(v-.72f) < .03f) return Emission::Burst;
+        break;
+    case FireSheet::Blast:
+        if (fabsf(u-.125f) < .03f && fabsf(v-.125f) < .03f) return Emission::Blast;
+        if (u > 0 && u < .24f && fabsf(v-.375f) < .03f) return Emission::Flame;
+        break;
+    case FireSheet::Mushroom:
+        if (u > 0 && u < 1 && v > 0 && v < 1 && w > .2f && h > .2f) return Emission::Blast;
+        break;
+    default: break;
+    }
+    return Emission::None;
+}
+
+struct FireLights {
+    // Keep just the opposite corners of a sprite until the matching
+    // camera is complete. A batch can contain many separate quads.
+    struct Sample { Vertex a, b; Emission kind; };
+    std::vector<Sample> samples;
+    struct Source {
+        float world[3], power, radius, glow;
+        bool blast;
+        DWORD seen;
+        DWORD Lifetime() const { return blast ? 900u : 450u; }
+    };
+    Source sources[24]{};
+    mw4fx::PointLight lights[mw4fx::kMaxLocalLights]{};
+    int count = 0;
+
+    void Capture(FireSheet sheet, const Vertex* v, DWORD nv, const WORD* indices, DWORD ni) {
+        const DWORD n = indices ? ni : nv;
+        for (DWORD i = 0; i + 2 < n && samples.size() < 512; i += 3) {
+            const DWORD a = indices ? indices[i] : i, b = indices ? indices[i+1] : i+1,
+                        c = indices ? indices[i+2] : i+2;
+            if (a >= nv || b >= nv || c >= nv) continue;
+            const Vertex* p[] = {v+a, v+b, v+c};
+            // Take only the rising U diagonal, shared in reverse by
+            // the other triangle. Clipped slivers have no full diagonal.
+            for (int k = 0; k < 3; ++k) {
+                const auto& l = *p[k];
+                const auto& r = *p[(k+1)%3];
+                if (!(r.u > l.u && l.rhw > .0025f && r.rhw > .0025f && l.rhw < 1 && r.rhw < 1)) continue;
+                const auto kind = FireCell(sheet, (l.u+r.u)*.5f, (l.v+r.v)*.5f, r.u-l.u, fabsf(r.v-l.v));
+                if (kind != Emission::None) {
+                    samples.push_back({l, r, kind});
+                    break;
+                }
+            }
+        }
+    }
+
+    static float Distance2(const float* a, const float* b) {
+        const float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
+        return x*x + y*y + z*z;
+    }
+
+    void Finish(const mw4fx::FrameLight& cam, DWORD now) {
+        count = 0;
+        if (!cam.fx || !cam.fy) {
+            samples.clear();
+            for (auto& s : sources) s = {};
+            return;
+        }
+        for (auto& s : sources)
+            if (now - s.seen >= s.Lifetime()) s = {};
+
+        // Group neighbouring particles around the strongest core. Keep
+        // the origin in world space while the plume rises or the view turns.
+        Source hits[_countof(sources)]{};
+        const float* axes[] = {cam.east, cam.up, cam.v2w[1]};
+        for (const auto& sample : samples) {
+            const auto& a = sample.a;
+            const auto& b = sample.b;
+            const float az = 1/a.rhw, bz = 1/b.rhw;
+            const float p[] = {(a.x-cam.cx)*az/cam.fx, (a.y-cam.cy)*az/cam.fy, az};
+            const float q[] = {(b.x-cam.cx)*bz/cam.fx, (b.y-cam.cy)*bz/cam.fy, bz};
+            const float size = sqrtf(Distance2(p, q));
+            const float energy = (((a.diffuse>>16)&255) + .5f*((a.diffuse>>8)&255)) / 382.5f;
+            if (!(size > .65f && size < 100 && energy > .09f)) continue;
+            Source hit{};
+            for (int k = 0; k < 3; ++k)
+                for (int j = 0; j < 3; ++j)
+                    hit.world[k] += axes[k][j] * ((p[j]+q[j])*.5f - cam.origin[j]);
+            hit.blast = sample.kind == Emission::Blast || (sample.kind == Emission::Burst && size > 6);
+            hit.world[1] += hit.blast ? (std::min)(size*.18f, 2.5f) : (std::min)(1.f + size*.23f, 3.f);
+            // A light's range should not grow as the camera pulls back.
+            // Keep long shadows separate from the visible glow and slot priority.
+            hit.glow = hit.blast ? (std::min)(65.f, 18 + 2*size) : (std::min)(29.f, 11 + 2.5f*size);
+            hit.radius = hit.blast ? 1600.f : hit.glow;
+            hit.power = energy * (std::min)(1.f, size*.35f) * (hit.blast ? 1.75f : 1.6f);
+            hit.seen = now;
+            int slot = -1;
+            float nearest = 1;
+            for (int i = 0; i < static_cast<int>(_countof(sources)); ++i) {
+                const auto& old = sources[i].power ? sources[i] : hits[i];
+                if (!old.power) {
+                    if (slot < 0) slot = i;
+                    continue;
+                }
+                // Keep a blast and the fire it leaves behind on separate
+                // tracks so later flame cells cannot replace the blast's
+                // long shadow with a tiny fire light in one frame.
+                if (old.blast != hit.blast) continue;
+                const float reach = old.blast || hit.blast ? 16.f : 7.f;
+                const float d = Distance2(old.world, hit.world) / (reach*reach);
+                if (d < nearest) { nearest = d; slot = i; }
+            }
+            if (slot >= 0 && hit.power*hit.glow > hits[slot].power*hits[slot].glow) hits[slot] = hit;
+        }
+        samples.clear();
+        const mw4fx::PointLight* native;
+        const int n = mw4fx::ShadowLights(&native);
+        int points = 0;
+        for (int i = 0; i < n; ++i) {
+            lights[count++] = native[i];
+            if (native[i].cutoff <= -1) ++points;
+        }
+        bool merged = false;
+        float priority[mw4fx::kMaxLocalLights]{};
+        for (int i = 0; i < static_cast<int>(_countof(sources)); ++i) {
+            auto& s = sources[i];
+            const auto& h = hits[i];
+            if (h.power) {
+                if (!s.power || s.blast != h.blast) s = h;
+                else {
+                    s.power += .18f * (h.power - s.power);
+                    s.radius += .12f * (h.radius - s.radius);
+                    s.glow += .12f * (h.glow - s.glow);
+                    s.seen = now;
+                }
+            }
+            if (!s.power) continue;
+            mw4fx::PointLight light{};
+            for (int j = 0; j < 3; ++j)
+                light.pos[j] = cam.origin[j] + cam.east[j]*s.world[0] + cam.up[j]*s.world[1] +
+                               cam.v2w[1][j]*s.world[2];
+            const float fade = 1.f - float(now - s.seen) / s.Lifetime();
+            // A reactor's wide native flash and the sprite burst are
+            // one source. Match against the local glow, never against
+            // the much longer shadow range. Keep the native position,
+            // colour and slot while it lasts. Ignore small nearby flashes.
+            bool duplicate = false;
+            for (int j = 0; j < n; ++j) {
+                const auto& other = native[j];
+                if (other.cutoff > -1) continue;
+                const float reach = (std::max)(4.f, other.outer*.32f);
+                if (Distance2(light.pos, other.pos) >= reach*reach) continue;
+                if (s.blast) {
+                    if (other.outer < 30.f || other.outer < s.glow*.75f) continue;
+                    auto& parent = lights[j];
+                    if (parent.cutoff == -1.f) {
+                        parent.cutoff = -2.f;
+                        parent.axis[0] = other.outer;
+                        parent.axis[1] = fade;
+                        parent.outer = s.radius;
+                        parent.inner = s.radius*.12f;
+                        parent.k = 1/(parent.outer-parent.inner);
+                        merged = true;
+                    }
+                    // The sprite can outlive its native point light.
+                    for (int k = 0; k < 3; ++k) {
+                        s.world[k] = 0;
+                        for (int t = 0; t < 3; ++t)
+                            s.world[k] += axes[k][t] * (other.pos[t] - cam.origin[t]);
+                    }
+                }
+                duplicate = true;
+                break;
+            }
+            if (duplicate) continue;
+            light.outer = s.radius;
+            light.inner = s.radius*.12f;
+            light.k = 1/(light.outer-light.inner);
+            light.cutoff = s.blast ? -2.f : -3.f;
+            light.axis[0] = s.glow;
+            light.axis[1] = fade;
+            light.id = &s;
+            light.color[0] = s.power * fade;
+            light.color[1] = light.color[0] * (s.blast ? .61f : .42f);
+            light.color[2] = light.color[0] * (s.blast ? .24f : .09f);
+            // Preserve native lights. If the cube budget fills, rank
+            // the remaining effects by intensity and apparent radius.
+            const float eye[3]{};
+            const float score = light.color[0] * s.glow / sqrtf(100 + Distance2(light.pos, eye));
+            int slot = count;
+            if (points == mw4fx::kMaxPointLights) {
+                if (count == n) continue;
+                slot = static_cast<int>(std::min_element(priority+n, priority+count) - priority);
+                if (score <= priority[slot]) continue;
+            } else {
+                ++count;
+                ++points;
+            }
+            lights[slot] = light;
+            priority[slot] = score;
+            static bool reported[2]{};
+            if (!reported[s.blast]) {
+                Log("light: sprite %s source at %.1f %.1f %.1f, shadow radius %.1f, glow %.1f\n",
+                    s.blast ? "explosion" : "fire", light.pos[0], light.pos[1], light.pos[2],
+                    light.outer, s.glow);
+                reported[s.blast] = true;
+            }
+        }
+        if (!merged && count == n) count = 0;
+    }
+};
+FireLights g_fire;
+
+int SceneLights(const mw4fx::PointLight** out) {
+    if (!g_fire.count) return mw4fx::ShadowLights(out);
+    *out = g_fire.lights;
+    return g_fire.count;
+}
+
+void DrawFoliageDepth(UINT instances) {
+    for (const auto& draw : g_foliage.draws) {
+        g_ctx->PSSetShader(draw.texture ? g_ps_foliage : nullptr, nullptr, 0);
+        if (draw.texture) {
+            // Match the visible draw's wrapping and mip filtering. A
+            // clamped level-zero lookup loses tiled bark and shimmers.
+            g_ctx->PSSetSamplers(0, 1, draw.sampler.GetAddressOf());
+            g_ctx->PSSetShaderResources(0, 1, draw.texture.GetAddressOf());
+        }
+        g_ctx->DrawInstanced(draw.count, instances, draw.first, 0);
+    }
+    ID3D11ShaderResourceView* none = nullptr;
+    g_ctx->PSSetShaderResources(0, 1, &none);
+}
+
+// #177: one sun depth pass from the last complete main-camera transforms.
+// Both caster and receiver use view coordinates. The sun basis and texel
+// grid stay fixed in the world when the camera turns or translates.
+struct ShadowTarget {
+    ID3D11DepthStencilView* depth = nullptr;
+    ID3D11ShaderResourceView* view = nullptr;
+    ID3D11SamplerState* sampler = nullptr;
+    bool tried = false, ready = false;
+};
+struct LocalShadow : ShadowTarget {
+    static constexpr UINT size = 2048;
+    ID3D11Buffer *vb = nullptr, *ib = nullptr;
+    UINT vb_size = 0, ib_size = 0;
+    unsigned frame = ~0u;
+    bool active = false, models = false, foliage = false;
+    float rows[4][4] = {};
+};
+LocalShadow g_local;
+
+bool InitShadowTarget(ShadowTarget& m, UINT width, UINT height) {
+    if (!g_vs_caster || !g_caster_layout) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, &tex))) return false;
+    D3D11_DEPTH_STENCIL_VIEW_DESC ds{};
+    ds.Format = DXGI_FORMAT_D32_FLOAT;
+    ds.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sr{};
+    sr.Format = DXGI_FORMAT_R32_FLOAT;
+    sr.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sr.Texture2D.MipLevels = 1;
+    const bool views = SUCCEEDED(g_device->CreateDepthStencilView(tex, &ds, &m.depth)) &&
+                       SUCCEEDED(g_device->CreateShaderResourceView(tex, &sr, &m.view));
+    tex->Release();
+    D3D11_SAMPLER_DESC sm{};
+    sm.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sm.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+    sm.MaxAnisotropy = 1;
+    return views && SUCCEEDED(g_device->CreateSamplerState(&sm, &m.sampler));
+}
+
+bool UploadCasters(ID3D11Buffer** buffer, UINT* capacity, UINT bind, const void* data, UINT bytes) {
+    if (bytes > *capacity && !MakeRing(bind, (bytes + 65535u) & ~65535u, buffer, capacity)) return false;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(g_ctx->Map(*buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+    memcpy(mapped.pData, data, bytes);
+    g_ctx->Unmap(*buffer, 0);
+    return true;
+}
+
+bool BuildLocalShadow() {
+    LocalShadow& m = g_local;
+    if (m.frame == g_frame) return m.active;
+    mw4fx::FrameLight light;
+    const auto batch = mw4fx::FrameCasters(&light);
+    if ((!batch.index_count && g_foliage.draws.empty()) || light.fx == 0 || light.fy == 0) return false;
+    m.frame = g_frame;
+    m.active = false;
+    m.foliage = false;
+    if (!m.tried) {
+        m.tried = true;
+        m.ready = InitShadowTarget(m, m.size, m.size);
+        Log("light: local shadow map %ux%u %s\n", m.size, m.size, m.ready ? "ready" : "unavailable");
+    }
+    if (!m.ready) return false;
+    auto dot = [](const float* a, const float* b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
+    const float* sun = light.to_sun;
+    if (dot(light.up, sun) <= 0.01f || dot(light.sun, light.sun) < 0.0001f) return false;
+    const float* axis = dot(light.up, sun) > 0.98f ? light.east : light.up;
+    float x[3], y[3];
+    auto cross = [](const float* a, const float* b, float* out) {
+        for (int i = 0; i < 3; ++i)
+            out[i] = a[(i+1)%3] * b[(i+2)%3] - a[(i+2)%3] * b[(i+1)%3];
+    };
+    cross(axis, sun, x);
+    const float len = sqrtf(dot(x,x));
+    if (!(len > 1e-5f)) return false;
+    for (float& a : x) a /= len;
+    cross(sun, x, y);
+    for (int j = 0; j < 3; ++j) {
+        m.rows[0][j] = x[j] / 160.0f;
+        m.rows[1][j] = y[j] / 160.0f;
+        m.rows[2][j] = -sun[j] / 480.0f;
+    }
+    for (int i = 0; i < 3; ++i) {
+        float* row = m.rows[i];
+        row[3] = 0.5f;
+        if (i != 2) {
+            const float texels = dot(row, light.origin) * m.size;
+            row[3] += (roundf(texels) - texels) / m.size;
+        }
+    }
+    m.rows[3][0] = 1;
+    m.rows[3][1] = 0.07f / 480.0f;
+    static_assert(sizeof(mw4fx::CasterVertex) == 64, "caster input layout");
+    m.models = batch.index_count != 0;
+    if (m.models && (!UploadCasters(&m.vb, &m.vb_size, D3D11_BIND_VERTEX_BUFFER, batch.vertices,
+                       batch.vertex_count * sizeof(mw4fx::CasterVertex)) ||
+        !UploadCasters(&m.ib, &m.ib_size, D3D11_BIND_INDEX_BUFFER, batch.indices,
+                       batch.index_count * sizeof(UINT)))) return false;
+    QuadConstants q{};
+    memcpy(q.pos, m.rows[0], sizeof(q.pos));
+    memcpy(q.uv, m.rows[1], sizeof(q.uv));
+    memcpy(q.color, m.rows[2], sizeof(q.color));
+    q.depth[0] = light.fx; q.depth[1] = light.fy;
+    q.depth[2] = light.cx; q.depth[3] = light.cy;
+    g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    g_ctx->PSSetShaderResources(4, 1, &none);
+    g_ctx->OMSetRenderTargets(0, nullptr, m.depth);
+    g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    g_ctx->OMSetDepthStencilState(nullptr, 0); // D3D11 default: LESS, write all
+    g_ctx->ClearDepthStencilView(m.depth, D3D11_CLEAR_DEPTH, 1, 0);
+    g_ctx->RSSetState(g_raster_quad);
+    SetViewport(m.size, m.size);
+    g_ctx->IASetInputLayout(g_caster_layout);
+    UINT stride = sizeof(mw4fx::CasterVertex), offset = 0;
+    g_ctx->IASetVertexBuffers(0, 1, &m.vb, &stride, &offset);
+    g_ctx->IASetIndexBuffer(m.ib, DXGI_FORMAT_R32_UINT, 0);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->VSSetConstantBuffers(1, 1, &g_cb_quad);
+    g_ctx->VSSetShader(g_vs_caster, nullptr, 0);
+    g_ctx->PSSetShader(nullptr, nullptr, 0);
+    if (m.models) g_ctx->DrawIndexed(batch.index_count, 0, 0);
+    if (!g_foliage.draws.empty() && UploadCasters(&m.vb, &m.vb_size, D3D11_BIND_VERTEX_BUFFER,
+            g_foliage.vertices.data(), static_cast<UINT>(g_foliage.vertices.size()) * stride)) {
+        m.foliage = true;
+        g_ctx->IASetVertexBuffers(0, 1, &m.vb, &stride, &offset);
+        DrawFoliageDepth(1);
+        static bool reported = false;
+        if (!reported) {
+            Log("light: foliage shadow pass %u triangles\n", static_cast<UINT>(g_foliage.vertices.size() / 3));
+            reported = true;
+        }
+    }
+    g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    g_ctx->PSSetShaderResources(4, 1, &m.view);
+    g_ctx->PSSetSamplers(3, 1, &m.sampler);
+    Invalidate();
+    m.active = true;
+    static bool logged = false;
+    if (!logged && m.models) {
+        Log("light: local shadow pass %u vertices, %u triangles\n", batch.vertex_count, batch.index_count / 3);
+        logged = true;
+    }
+    return true;
+}
+
+// One instanced draw per solid batch or foliage texture for all local
+// light directions. Each instance clips to its own face and range.
+// Point lights occupy six faces each. Cone lights use one perspective
+// view each. Match by engine light identity, never by draw order.
+struct LightViews {
+    struct View { float origin[4], axis[4], right[4], up[4]; } lamps[mw4fx::kMaxLocalLights];
+    int cones, points, pad[2];
+};
+static_assert(mw4fx::kMaxPointLights == 8 && sizeof(LightViews) == 49 * 16, "LightViews shader layout");
+struct LightAtlas : ShadowTarget {
+    ID3D11Buffer* constants = nullptr;
+    LightViews views{};
+    float up[3] = {};
+    unsigned frame = ~0u;
+    const void* ids[mw4fx::kMaxLocalLights] = {};
+    int cones = 0;
+    bool active = false;
+};
+LightAtlas g_lights;
+
+// Estimate the screen diameter of the useful part of a searchlight.
+// A long, dim tail should not force every distant lamp to full resolution.
+// Keep the last size near a threshold, even if the light order changes.
+float ConeResolution(const mw4fx::FrameLight& camera, const mw4fx::PointLight& light, float previous) {
+    const float* p = light.pos;
+    const float distance = sqrtf(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]);
+    const float focal = (std::max)(fabsf(camera.fx), fabsf(camera.fy));
+    const float pixels = (std::min)(light.outer, 42.0f) * focal / (std::max)(1.0f, distance);
+    if (previous > 0 && pixels > 0.42f * previous && pixels < 1.15f * previous) return previous;
+    return pixels > 512 ? 1024.0f : pixels > 256 ? 512.0f : pixels > 128 ? 256.0f : 128.0f;
+}
+
+bool BuildLightShadows() {
+    LightAtlas& m = g_lights;
+    if (m.frame == g_frame) return m.active;
+    m.frame = g_frame;
+    m.active = false;
+    if (!g_vs_lights) return false;
+    const mw4fx::PointLight* lights;
+    const int count = SceneLights(&lights);
+    if (!count) return false;
+    mw4fx::FrameLight camera;
+    const auto units = mw4fx::FrameCasters(&camera);
+    const auto structures = mw4fx::FrameStructures();
+    const bool foliage = !g_foliage.draws.empty();
+    if (!foliage && !units.index_count && !structures.index_count) return false;
+    if (!camera.fx || !camera.fy) return false;
+    float previous[4]{};
+    const void* ids[4]{};
+    for (int j = 0; j < m.cones; ++j) {
+        ids[j] = m.ids[j];
+        previous[j] = m.views.lamps[j].up[3];
+    }
+    LightViews& views = m.views;
+    views = {};
+    memcpy(m.up, camera.up, sizeof(m.up));
+    memset(m.ids, 0, sizeof(m.ids));
+    for (int i = 0; i < count; ++i) {
+        const auto& light = lights[i];
+        if (!(light.outer > 0.15f)) continue;
+        const bool cone = light.cutoff > -1;
+        if (cone ? views.cones >= 4 : views.points >= mw4fx::kMaxPointLights) continue;
+        const int slot = cone ? views.cones++ : 4 + views.points++;
+        auto& v = views.lamps[slot];
+        m.ids[slot] = light.id;
+        memcpy(v.origin, light.pos, sizeof(light.pos));
+        v.origin[3] = light.outer;
+        if (!cone) {
+            // A large explosion can originate inside a wreck. Let its
+            // luminous core clear the hull before testing solid blockers.
+            const float impact = (std::max)(.15f, (std::min)(1.f, light.inner * .08f));
+            v.up[3] = light.cutoff == -3.f ? 1.25f :
+                      (std::max)(impact, (std::min)(4.f, (light.outer - 20.f) * .075f));
+            continue;
+        }
+        memcpy(v.axis, light.axis, sizeof(light.axis));
+        const float c = (std::max)(0.01f, light.cutoff);
+        v.axis[3] = c / sqrtf(1 - c*c);
+        auto cross = [](const float* a, const float* b, float* r) {
+            for (int k = 0; k < 3; ++k)
+                r[k] = a[(k+1)%3]*b[(k+2)%3] - a[(k+2)%3]*b[(k+1)%3];
+        };
+        cross(camera.up, v.axis, v.right);
+        auto length = [](float* r) { return sqrtf(r[0]*r[0]+r[1]*r[1]+r[2]*r[2]); };
+        if (length(v.right) < 0.01f) cross(camera.east, v.axis, v.right);
+        const float len = length(v.right);
+        if (!(len > 1e-6f)) return false;
+        for (int k = 0; k < 3; ++k) v.right[k] /= len;
+        v.right[3] = light.projector ? 1.0f : 0.0f;
+        cross(v.axis, v.right, v.up);
+        float last = 0;
+        for (int j = 0; j < 4; ++j)
+            if (ids[j] == light.id) last = previous[j];
+        v.up[3] = ConeResolution(camera, light, last);
+        static unsigned reported = 0;
+        const unsigned size = static_cast<unsigned>(v.up[3]);
+        if (!(reported & size)) {
+            Log("light: searchlight tile %u square\n", size);
+            reported |= size;
+        }
+    }
+    const UINT instances = views.cones + 6 * views.points;
+    if (!instances) return false;
+    constexpr UINT width = 2048, height = 3584;
+    if (!m.tried) {
+        m.tried = true;
+        m.constants = MakeConstantBuffer(sizeof(views));
+        m.ready = m.constants && InitShadowTarget(m, width, height);
+        Log("light: local light atlas %ux%u %s\n", width, height, m.ready ? "ready" : "unavailable");
+    }
+    if (!m.ready) return false;
+    UINT stride = sizeof(mw4fx::CasterVertex), offset = 0;
+    // The sun pass leaves the foliage in the dynamic buffer. When the
+    // mission has no directional light we still need local shadows.
+    if (foliage && (!g_local.active || !g_local.foliage || g_local.frame != g_frame) &&
+        !UploadCasters(&g_local.vb, &g_local.vb_size, D3D11_BIND_VERTEX_BUFFER,
+            g_foliage.vertices.data(), static_cast<UINT>(g_foliage.vertices.size()) * stride)) return false;
+    QuadConstants q{};
+    q.depth[0] = camera.fx; q.depth[1] = camera.fy;
+    q.depth[2] = camera.cx; q.depth[3] = camera.cy;
+    g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
+    g_ctx->UpdateSubresource(m.constants, 0, nullptr, &views, 0, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    g_ctx->PSSetShaderResources(5, 1, &none);
+    g_ctx->OMSetRenderTargets(0, nullptr, m.depth);
+    g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    g_ctx->OMSetDepthStencilState(nullptr, 0);
+    g_ctx->ClearDepthStencilView(m.depth, D3D11_CLEAR_DEPTH, 1, 0);
+    g_ctx->RSSetState(g_raster_quad);
+    SetViewport(width, height);
+    g_ctx->IASetInputLayout(g_caster_layout);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->VSSetConstantBuffers(1, 1, &g_cb_quad);
+    g_ctx->VSSetConstantBuffers(2, 1, &m.constants);
+    g_ctx->VSSetShader(g_vs_lights, nullptr, 0);
+    if (foliage) {
+        g_ctx->IASetVertexBuffers(0, 1, &g_local.vb, &stride, &offset);
+        DrawFoliageDepth(instances);
+    }
+    // Reuse the sun pass's streaming buffers after the last foliage draw.
+    // A discard leaves earlier draws intact. No textures or alpha test
+    // are needed for the opaque, indexed model batches.
+    auto drawSolid = [&](const mw4fx::Casters& batch, bool unit) {
+        if (!batch.index_count) return;
+        if (!UploadCasters(&g_local.vb, &g_local.vb_size, D3D11_BIND_VERTEX_BUFFER,
+                           batch.vertices, batch.vertex_count * stride) ||
+            !UploadCasters(&g_local.ib, &g_local.ib_size, D3D11_BIND_INDEX_BUFFER,
+                           batch.indices, batch.index_count * sizeof(UINT))) return;
+        memcpy(q.color, camera.up, sizeof(camera.up));
+        q.color[3] = unit ? 7.0f : 0.0f;
+        q.extra[0] = 1.0f; // solid model pass
+        g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
+        g_ctx->IASetVertexBuffers(0, 1, &g_local.vb, &stride, &offset);
+        g_ctx->IASetIndexBuffer(g_local.ib, DXGI_FORMAT_R32_UINT, 0);
+        g_ctx->PSSetShader(nullptr, nullptr, 0);
+        g_ctx->DrawIndexedInstanced(batch.index_count, instances, 0, 0, 0);
+        static bool reported[2][2]{};
+        bool& logged = reported[unit][views.points != 0];
+        if (!logged) {
+            Log("light: %s casting into %d cones and %d point lights, %u triangles\n",
+                unit ? "units" : "other opaque models", views.cones, views.points, batch.index_count / 3);
+            logged = true;
+        }
+    };
+    drawSolid(units, true);
+    drawSolid(structures, false);
+    g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    g_ctx->PSSetShaderResources(5, 1, &m.view);
+    g_ctx->PSSetConstantBuffers(2, 1, &m.constants);
+    g_ctx->PSSetSamplers(3, 1, &m.sampler);
+    Invalidate();
+    m.active = true;
+    m.cones = views.cones;
+    static int max_cones = 0, max_points = 0;
+    if (views.cones > max_cones || views.points > max_points) {
+        max_cones = (std::max)(max_cones, views.cones);
+        max_points = (std::max)(max_points, views.points);
+        Log("light: local shadow views: cones %d, point lights %d\n", views.cones, views.points);
+    }
+    return true;
+}
+
+// Both depth passes use the last complete view. Transform today's receiver
+// into that same view: oldOrigin + oldRotation * transpose(newRotation)
+// * (position - newOrigin). No history blending or trails on moving lights.
+void ShadowView(const mw4fx::FrameLight& current, float* rows) {
+    mw4fx::FrameLight previous;
+    mw4fx::FrameCasters(&previous);
+    for (int i = 0; i < 3; ++i) {
+        float* row = rows + 4 * i;
+        row[3] = previous.origin[i];
+        for (int j = 0; j < 3; ++j) {
+            row[j] = previous.east[i] * current.east[j] + previous.up[i] * current.up[j] +
+                     previous.v2w[1][i] * current.v2w[1][j];
+            row[3] -= row[j] * current.origin[j];
+        }
+    }
+}
+
+// A one-frame flash can be gone (or its ID reused) by the time we
+// sample its cube. Use the complete frame's points on every receiver.
+// Keep current cones. Invert ShadowView's rigid transform so diffuse
+// and specular directions still use today's camera and normals.
+int MatchEffectLights(mw4fx::PointLight* current, int count, const float* rows) {
+    int used = 0;
+    for (int i = 0; i < count; ++i)
+        if (current[i].cutoff > -1) current[used++] = current[i];
+    const mw4fx::PointLight* saved;
+    const int n = SceneLights(&saved);
+    for (int i = 0; i < n && used < mw4fx::kMaxLocalLights; ++i) {
+        if (saved[i].cutoff > -1) continue;
+        auto& point = current[used++];
+        point = saved[i];
+        for (int axis = 0; axis < 3; ++axis) {
+            point.pos[axis] = 0;
+            for (int j = 0; j < 3; ++j)
+                point.pos[axis] += rows[4*j + axis] * (saved[i].pos[j] - rows[4*j + 3]);
+        }
+    }
+    return used;
+}
+
+// The game can omit a headlamp from one terrain patch while drawing it
+// at full strength on its neighbour. Keep the main view's opaque ground
+// for the subsequent additive pass. Never keep a game vertex pointer.
+struct BeamProjection {
+    float u[4], v[4];
+    size_t covered = 0;
+    Vertex samples[2]{};
+    DrawState state{};
+
+    void Map(Vertex& p, const mw4fx::FrameLight& camera) const {
+        const float x = (p.x - camera.cx) / camera.fx, y = (p.y - camera.cy) / camera.fy;
+        p.u = (u[0]*x + u[1]*y + u[2]) / p.rhw + u[3];
+        p.v = (v[0]*x + v[1]*y + v[2]) / p.rhw + v[3];
+    }
+    bool Matches(Vertex p, const mw4fx::FrameLight& camera) const {
+        const float x = p.u, y = p.v;
+        Map(p, camera);
+        return fabsf(p.u - x) < 0.01f && fabsf(p.v - y) < 0.01f;
+    }
+};
+
+struct BeamGround {
+    GpuTexture* target = nullptr;
+    GpuTexture* depth = nullptr;
+    std::vector<Vertex> triangles, projected;
+    BeamProjection beams[4]{};
+    int beam_count = 0;
+    bool pending = false;
+    bool overflow = false;
+
+    void Reset() {
+        target = depth = nullptr;
+        triangles.clear();
+        beam_count = 0;
+        pending = false;
+        overflow = false;
+    }
+    void Capture(const DrawState& s, const Vertex* v, DWORD nv, const WORD* indices, DWORD ni,
+                 D3D11_PRIMITIVE_TOPOLOGY topology) {
+        if (overflow || (target && (target != s.target || depth != s.depth))) return;
+        target = s.target;
+        depth = s.depth;
+        pending = beam_count > 0;
+        const DWORD count = indices ? ni : nv;
+        const bool strip = topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+        if (count < 3 || (!strip && (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || count % 3))) return;
+        if (count > 131072 || triangles.size() + (strip ? 3 * (count - 2) : count) > 131072) {
+            overflow = true;
+            return;
+        }
+        for (DWORD i = 0; i + 2 < count; i += strip ? 1 : 3) {
+            DWORD a = indices ? indices[i] : i, b = indices ? indices[i+1] : i+1, c = indices ? indices[i+2] : i+2;
+            if (a >= nv || b >= nv || c >= nv || a == b || b == c || a == c) continue;
+            if (!(v[a].rhw > 0 && v[b].rhw > 0 && v[c].rhw > 0)) continue;
+            if (strip && (i & 1)) std::swap(a, b);
+            for (DWORD j : {a,b,c}) triangles.push_back(v[j]);
+        }
+    }
+};
+BeamGround g_beam_ground;
+
+// Storm Patrol: the 40/80 flash also paints an unshadowed, additive
+// image on selected terrain triangles. Its tint follows the point light
+// (1, .90, .76) through the fade. Other hits share the same texture.
+bool BlastOverlay(const DrawState& s, DWORD colour) {
+    if (!s.texture[0] || !s.texture[0]->hd_point_projection ||
+        s.target != g_beam_ground.target || s.depth != g_beam_ground.depth ||
+        g_beam_ground.triangles.empty() || s.rs[D3DRENDERSTATE_ZWRITEENABLE] ||
+        !s.rs[D3DRENDERSTATE_ALPHABLENDENABLE] ||
+        s.rs[D3DRENDERSTATE_SRCBLEND] != D3DBLEND_ONE || s.rs[D3DRENDERSTATE_DESTBLEND] != D3DBLEND_ONE)
+        return false;
+    const int r = (colour >> 16) & 255, g = (colour >> 8) & 255, b = colour & 255;
+    return r > 0 && abs(100*g - 90*r) <= 150 && abs(100*b - 76*r) <= 150;
+}
+
+bool BeamEndpoints(const Vertex* v, DWORD nv, const WORD* indices, DWORD ni, DWORD* pair) {
+    const DWORD count = indices ? ni : nv;
+    if (count < 2) return false;
+    const DWORD a = indices ? indices[0] : 0;
+    if (a >= nv) return false;
+    DWORD b = a;
+    float span = 0;
+    for (DWORD i = 1; i < count; ++i) {
+        const DWORD j = indices ? indices[i] : i;
+        if (j >= nv) return false;
+        const float u = v[j].u - v[a].u, t = v[j].v - v[a].v;
+        const float dist = u*u + t*t;
+        if (dist > span) { b = j; span = dist; }
+    }
+    if (!(span > 1e-8f && v[a].rhw > 0 && v[b].rhw > 0)) return false;
+    pair[0] = a;
+    pair[1] = b;
+    return true;
+}
+
+// The game's headlamp is a rotated, scaled ground decal, one projector
+// per draw. On trop01 its source lies near UV (0.5, 0.07), independent of
+// the terrain slope. Compare two separated samples in the horizontal
+// plane of each candidate. A per-pixel radius match switches lights in
+// the middle of an overlap, cutting curved bands through both shadows.
+int BeamTile(const Vertex& a, const Vertex& b, const mw4fx::FrameLight& camera, const float* rows) {
+    const float du = b.u - a.u, dv = b.v - a.v, span = du*du + dv*dv;
+    float pos[2][3];
+    for (int k = 0; k < 2; ++k) {
+        const Vertex& p = k ? b : a;
+        const float x = (p.x - camera.cx) / camera.fx, y = (p.y - camera.cy) / camera.fy;
+        for (int j = 0; j < 3; ++j) {
+            const float* r = rows + j * 4;
+            pos[k][j] = (r[0]*x + r[1]*y + r[2]) / p.rhw + r[3];
+        }
+    }
+    const float* up = g_lights.up;
+    float length2 = 0, height = 0;
+    for (int j = 0; j < 3; ++j) {
+        const float d = pos[1][j] - pos[0][j];
+        length2 += d*d;
+        height += d * up[j];
+    }
+    const float width = sqrtf((std::max)(0.0f, length2 - height*height) / span);
+    if (!(width > 0)) return 0;
+    // Allow small pose changes since the completed shadow frame. If the
+    // projector was culled, keep the original beam instead of borrowing one.
+    const float tolerance = 2.0f + 0.05f * width;
+    float best = tolerance * tolerance;
+    int tile = 0;
+    for (int i = 0; i < g_lights.cones; ++i) {
+        const auto& lamp = g_lights.views.lamps[i];
+        if (!lamp.right[3]) continue;
+        const float* right = lamp.right;
+        float error = 0;
+        for (int k = 0; k < 2; ++k) {
+            const Vertex& p = k ? b : a;
+            float x = 0, z = 0;
+            for (int j = 0; j < 3; ++j) {
+                const int s = (j+1)%3, t = (j+2)%3;
+                const float d = pos[k][j] - lamp.origin[j];
+                x += d * right[j];
+                z += d * (right[s]*up[t] - right[t]*up[s]);
+            }
+            x -= (p.u - 0.5f) * width;
+            z -= (p.v - 0.07f) * width;
+            error = (std::max)(error, x*x + z*z);
+        }
+        if (error < best) { best = error; tile = i + 1; }
+    }
+    return tile;
+}
+
+// Fit the game's actual UVs, including the beam's rotation and size. The
+// two horizontal axes are perpendicular and have the same scale. A height
+// change across a ridge must not change the scale on the neighbouring tile.
+bool FitBeam(BeamProjection& beam, const Vertex& a, const Vertex& b, const mw4fx::FrameLight& camera) {
+    auto position = [&](const Vertex& p, float* q) {
+        q[2] = 1 / p.rhw;
+        q[0] = (p.x - camera.cx) * q[2] / camera.fx;
+        q[1] = (p.y - camera.cy) * q[2] / camera.fy;
+    };
+    float origin[3], delta[3];
+    position(a, origin);
+    position(b, delta);
+    float height = 0;
+    for (int i = 0; i < 3; ++i) {
+        delta[i] -= origin[i];
+        height += delta[i] * camera.up[i];
+    }
+    float length2 = 0;
+    for (int i = 0; i < 3; ++i) {
+        delta[i] -= height * camera.up[i];
+        length2 += delta[i]*delta[i];
+    }
+    if (!(length2 > 1e-6f)) return false;
+    beam.u[3] = a.u;
+    beam.v[3] = a.v;
+    const float du = b.u - a.u, dv = b.v - a.v;
+    for (int i = 0; i < 3; ++i) {
+        const int j = (i+1)%3, k = (i+2)%3;
+        const float side = camera.up[j]*delta[k] - camera.up[k]*delta[j];
+        beam.u[i] = (delta[i]*du + side*dv) / length2;
+        beam.v[i] = (delta[i]*dv - side*du) / length2;
+        beam.u[3] -= beam.u[i]*origin[i];
+        beam.v[3] -= beam.v[i]*origin[i];
+    }
+    return true;
+}
+
+// A later patch can supply the same light again. Only add it to triangles
+// that have arrived since its last draw. Identity here is the decal itself,
+// so a missing shadow tile cannot make the lamp disappear or double up.
+// Positive = one-based beam, zero = native draw, negative = already drawn.
+int ProjectGround(BeamGround& ground, const Vertex& a, const Vertex& b, const mw4fx::FrameLight& camera) {
+    if (ground.triangles.empty() || ground.overflow) return 0;
+    int index = 0;
+    for (; index < ground.beam_count; ++index) {
+        auto& prev = ground.beams[index];
+        if (prev.Matches(a, camera) && prev.Matches(b, camera)) break;
+    }
+    if (index == 4) return 0;
+    auto& beam = ground.beams[index];
+    if (index == ground.beam_count) {
+        beam = {};
+        if (!FitBeam(beam, a, b, camera)) return 0;
+        ++ground.beam_count;
+    }
+    if (beam.covered == ground.triangles.size()) return -1;
+    auto& out = ground.projected;
+    out.clear();
+    out.reserve(ground.triangles.size() - beam.covered);
+    for (size_t i = beam.covered; i < ground.triangles.size(); i += 3) {
+        Vertex tri[3];
+        int outside = 15;
+        for (int j = 0; j < 3; ++j) {
+            Vertex& p = tri[j];
+            p = ground.triangles[i+j];
+            beam.Map(p, camera);
+            p.diffuse = a.diffuse;
+            p.specular = (p.specular & 0xff000000u) | (a.specular & 0xffffffu);
+            outside &= (p.u < 0) | ((p.u > 1) << 1) | ((p.v < 0) << 2) | ((p.v > 1) << 3);
+        }
+        if (!outside) out.insert(out.end(), tri, tri + 3);
+    }
+    return out.empty() ? (beam.covered ? -1 : 0) : index + 1;
+}
+
 // Binds the device's pipeline for a draw. Returns false when it cannot draw.
-bool ApplyState(DrawState* s, bool* into_twin) {
+bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool headlamp, bool foliage, bool amplified,
+                const Vertex* vertices, DWORD vertex_count, const WORD* indices, DWORD index_count, int& coverage) {
     GpuTexture* rt = s->target;
     *into_twin = false;
     if (!rt || !rt->rtv) {
         return false;
     }
+    mw4fx::FrameLight light{};
+    const bool smoke = g_fire.count && !g_draw_lit && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
+                       s->texture[0] && s->texture[0]->fire_sheet == FireSheet::Fx3 &&
+                       s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_SRCALPHA &&
+                       s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_INVSRCALPHA && mw4ddraw::ShellMode() == 0 &&
+                       std::any_of(vertices, vertices + vertex_count, [](const Vertex& v) {
+                           return v.u >= .75f && v.u <= 1 && v.v >= 0 && v.v < .5f;
+                       });
+    const bool lit = (g_draw_lit || ground || blob || headlamp || foliage || amplified || smoke) && mw4fx::GetFrameLight(&light);
+    const bool projected = lit && light.fx != 0 && light.fy != 0;
+    const bool compare = projected && mw4fx::Comparison() && mw4hdtex::Enhanced() &&
+                         (!s->viewport.dwWidth || s->viewport.dwWidth >= rt->width / 2);
+    const bool shadows = compare && BuildLocalShadow();
+    const bool local = compare && BuildLightShadows();
     // A render target sampled as a texture: its twin's drawing first.
     for (int stage = 0; stage < 2; ++stage) {
         if (s->texture[stage] && s->texture[stage] != rt) {
@@ -1644,15 +2998,13 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         g_bound.depth = nullptr;
         g_bound.raster = nullptr;
     }
-    float frame[8] = {static_cast<float>(rt->width), static_cast<float>(rt->height), 0, 0, 0, 0, 0, 0};
-    {
-        mw4fx::FrameLight fl;
-        if (g_draw_lit && mw4fx::GetFrameLight(&fl) && fl.fx != 0.0f && fl.fy != 0.0f) {
-            frame[4] = fl.fx;
-            frame[5] = fl.fy;
-            frame[6] = fl.cx;
-            frame[7] = fl.cy;
-        }
+    float frame[20] = {static_cast<float>(rt->width), static_cast<float>(rt->height)};
+    if (projected) {
+        frame[4] = light.fx;
+        frame[5] = light.fy;
+        frame[6] = light.cx;
+        frame[7] = light.cy;
+        if (compare) ShadowView(light, frame + 8);
     }
     if (memcmp(frame, g_bound.frame, sizeof(frame)) != 0) {
         g_ctx->UpdateSubresource(g_cb_frame, 0, nullptr, frame, 0, 0);
@@ -1700,10 +3052,13 @@ bool ApplyState(DrawState* s, bool* into_twin) {
         float lcol[4];
         float lamb[4];
         float lrelief[4];
-        float lpt[16][4];
+        float lpt[2 * mw4fx::kMaxLocalLights][4];
         float lsm[4][4];
+        float lskin[4];
+        float cone[mw4fx::kMaxLocalLights][4];
+        float sun_map[4][4];
+        int light_tile[3][4];
     } c{};
-    static_assert(sizeof(c) == 528, "stage constants");
     static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
     const DWORD* t1 = s->tss[1];
@@ -1740,6 +3095,7 @@ bool ApplyState(DrawState* s, bool* into_twin) {
     for (int stage = 0; stage < 2; ++stage) {
         const GpuTexture* tx = s->texture[stage];
         const bool toned = tx && tx->hd && mw4hdtex::Enhanced() && !g_flat_icon;
+        c.misc2[stage + 1] = toned && tx->hd_skin && tx != s->target && (stage != 0 || !g_shadow_srv);
         c.tone[stage * 2] = toned ? tx->hd_gain : 1.0f;
         c.tone[stage * 2 + 1] = toned ? tx->hd_gamma : 1.0f;
     }
@@ -1768,17 +3124,115 @@ bool ApplyState(DrawState* s, bool* into_twin) {
     if (a2c_mask) {
         c.misc[1] = 128;
     }
-    if (g_draw_lit) {
-        mw4fx::FrameLight light;
-        if (mw4fx::GetFrameLight(&light)) {
+    static unsigned ground_frame = ~1u;
+    if (ground && projected) {
+        if (ground_frame == ~1u) Log("light: local terrain receiver recognised\n");
+        ground_frame = g_frame;
+    }
+    if (shadows) {
+        memcpy(c.sun_map, g_local.rows, sizeof(c.sun_map));
+        // Preserve stock ground shadows on maps with no recognised tiles.
+        if (blob && g_local.models && g_frame - ground_frame <= 1) c.misc2[3] = 2;
+        if (amplified) c.misc2[3] = 5;
+    }
+    DWORD pair[2];
+    if (compare && headlamp && BeamEndpoints(vertices, vertex_count, indices, index_count, pair)) {
+        const Vertex& a = vertices[pair[0]];
+        const Vertex& b = vertices[pair[1]];
+        auto& batch = g_beam_ground;
+        if (batch.target == rt && batch.depth == s->depth && s->rs[D3DRENDERSTATE_ZFUNC] == D3DCMP_LESSEQUAL) {
+            coverage = ProjectGround(batch, a, b, light);
+            if (coverage < 0) return false;
+            if (coverage) {
+                c.misc2[3] = 6;
+                auto& beam = batch.beams[coverage-1];
+                if (!beam.covered) {
+                    beam.state = *s;
+                    beam.samples[0] = a;
+                    beam.samples[1] = b;
+                }
+            }
+        }
+        const int tile = local && g_lights.cones ? BeamTile(a, b, light, frame + 8) : 0;
+        if (tile) {
+            c.misc2[3] = 3;
+            c.light_tile[0][0] = tile;
+            static unsigned reported = 0;
+            const unsigned bit = 1u << (tile - 1);
+            if (!(reported & bit)) {
+                Log("light: headlamp receiving shadows from projector tile %d\n", tile);
+                reported |= bit;
+            }
+        }
+    }
+    // Cards may precede the first light-bearing mesh, or come between
+    // meshes that supply different lights. Use one complete set for all
+    // of them, in the same camera as the atlas. Meshes with normals
+    // already get local lighting through the model shader.
+    const bool light_cards = (foliage && !g_draw_lit && local) || (smoke && compare);
+    if (lit && (g_draw_lit || (ground && projected) || light_cards)) {
+        mw4fx::PointLight current[mw4fx::kMaxLocalLights];
+        const mw4fx::PointLight* pts = current;
+        int np = light_cards ? SceneLights(&pts) : mw4fx::GetPointLights(current, ground);
+        // Include frames with an empty atlas. Otherwise a flash starting
+        // in darkness is drawn once unshadowed and again with its cube.
+        if (compare && !light_cards) np = MatchEffectLights(current, np, frame + 8);
+        c.lrelief[2] = static_cast<float>(np);
+        for (int q = 0; q < np; ++q) {
+            memcpy(c.lpt[2 * q], pts[q].pos, sizeof(float) * 3);
+            c.lpt[2 * q][3] = pts[q].outer;
+            memcpy(c.lpt[2 * q + 1], pts[q].color, sizeof(float) * 3);
+            c.lpt[2 * q + 1][3] = pts[q].inner;
+            memcpy(c.cone[q], pts[q].axis, sizeof(float) * 3);
+            c.cone[q][3] = pts[q].cutoff;
+            if (local) {
+                for (int j = 0; j < mw4fx::kMaxLocalLights; ++j)
+                    if (g_lights.ids[j] == pts[q].id) c.light_tile[q / 4][q % 4] = j + 1;
+            }
+        }
+        if (smoke && compare) {
+            c.misc2[3] = 7;
+            static bool logged = false;
+            if (!logged) {
+                Log("light: FX3 smoke receiving firelight\n");
+                logged = true;
+            }
+        } else if (light_cards) {
+            c.misc2[3] = 4;
+            static bool logged = false;
+            if (!logged) {
+                Log("light: foliage receiving %d local light(s)\n", np);
+                logged = true;
+            }
+        } else if (ground) {
+            c.misc2[3] = (np || shadows) ? 1 : 0;
+            memcpy(c.lsun, light.to_sun, sizeof(float) * 3);
+            memcpy(c.lskin, light.up, sizeof(float) * 3);
+            static bool logged = false;
+            if (np && !logged) {
+                Log("light: terrain receiving %d local light(s)\n", np);
+                logged = true;
+            }
+        } else {
             memcpy(c.lsun, light.to_sun, sizeof(float) * 3);
             c.lsun[3] = 1.0f;
             memcpy(c.lcol, light.sun, sizeof(float) * 3);
             c.lcol[3] = light.shadow;
             memcpy(c.lamb, light.ambient, sizeof(float) * 3);
-            mw4fx::PointLight pts[mw4fx::kMaxPointLights];
-            const int np = mw4fx::GetPointLights(pts);
-            c.lrelief[2] = static_cast<float>(np);
+            c.lamb[3] = g_projected_shadow && shadows && g_local.models ? 1.0f : 0.0f;
+            if (c.misc2[1]) {
+                memcpy(c.lskin, light.up, sizeof(float) * 3);
+                c.lskin[3] = mw4fx::Specular();
+                // Confirm the toggle reached a lit skin draw, separately
+                // from the keypress logged at present time.
+                static float last_strength = -1.0f;
+                if (last_strength != c.lskin[3]) {
+                    last_strength = c.lskin[3];
+                    Log("light: specular %.2f on HD skin %ux%u, ambient %.2f %.2f %.2f\n",
+                        last_strength, s->texture[0]->width, s->texture[0]->height,
+                        light.ambient[0], light.ambient[1], light.ambient[2]);
+                }
+            }
             if (light.shm_on) {
                 ID3D11ShaderResourceView* sv = mw4fx::ShadowMapView();
                 UINT sw = 0, sh = 0;
@@ -1799,12 +3253,6 @@ bool ApplyState(DrawState* s, bool* into_twin) {
                 }
             }
             c.lrelief[3] = static_cast<float>(mw4fx::DebugView());
-            for (int q = 0; q < np; ++q) {
-                memcpy(c.lpt[2 * q], pts[q].pos, sizeof(float) * 3);
-                c.lpt[2 * q][3] = pts[q].outer;
-                memcpy(c.lpt[2 * q + 1], pts[q].color, sizeof(float) * 3);
-                c.lpt[2 * q + 1][3] = pts[q].inner;
-            }
             GpuTexture* t0n = s->texture[0];
             const float relief = mw4fx::Relief();
             if (t0n && t0n->hd && !t0n->hd_normal && !t0n->hd_normal_tried && relief != 0.0f) {
@@ -1936,8 +3384,8 @@ bool RenderInit() {
     if (!CreateShaders()) {
         return false;
     }
-    g_cb_frame = MakeConstantBuffer(32);
-    g_cb_stages = MakeConstantBuffer(528);
+    g_cb_frame = MakeConstantBuffer(sizeof(g_bound.frame));
+    g_cb_stages = MakeConstantBuffer(sizeof(g_bound.stages));
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
     if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||
@@ -2059,6 +3507,12 @@ void ForgetBound(ID3D11ShaderResourceView* srv) {
 }
 
 void ReleaseGpuTexture(GpuTexture* t) {
+    auto& batch = g_beam_ground;
+    if (batch.target == t || batch.depth == t) batch.Reset();
+    for (int i = 0; i < batch.beam_count; ++i) {
+        const auto& state = batch.beams[i].state;
+        if (state.texture[0] == t || state.texture[1] == t) batch.Reset();
+    }
     mw4hdtex::OnRelease(t);
     if (g_ctx) {
         ReleaseTwin(t);
@@ -2219,7 +3673,7 @@ ID3D11ShaderResourceView* ComposeCamo(ID3D11ShaderResourceView* camo,
     g_ctx->ClearRenderTargetView(rtv, opaque);
     g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
     SetViewport(size, size);
-    g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
     g_ctx->OMSetDepthStencilState(g_depth_off, 0);
     g_ctx->PSSetShader(g_ps_camo, nullptr, 0);
     ID3D11ShaderResourceView* views[3] = {camo, base, game};
@@ -2665,11 +4119,85 @@ ID3D11ShaderResourceView* SmoothShadow(GpuTexture* src) {
     return c->srv;
 }
 
+static bool SubmitVertices(const void* data, DWORD vertex_count, const WORD* indices, DWORD index_count,
+                           D3D11_PRIMITIVE_TOPOLOGY topology) {
+    const UINT voffset = RingWrite(D3D11_BIND_VERTEX_BUFFER, &g_vb, &g_vb_size, &g_vb_pos, data,
+                                   vertex_count * sizeof(Vertex));
+    if (voffset == ~0u) {
+        return false;
+    }
+    if (g_bound.topology != topology) {
+        g_ctx->IASetPrimitiveTopology(topology);
+        g_bound.topology = topology;
+    }
+    // The ring may have been re-created at a larger size.
+    static ID3D11Buffer* bound_vb = nullptr;
+    static ID3D11Buffer* bound_ib = nullptr;
+    if (bound_vb != g_vb) {
+        UINT stride = sizeof(Vertex);
+        UINT zero = 0;
+        g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &zero);
+        bound_vb = g_vb;
+    }
+    const UINT base = voffset / sizeof(Vertex);
+    if (indices) {
+        if (index_count == 0) {
+            return false;
+        }
+        const UINT ioffset = RingWrite(D3D11_BIND_INDEX_BUFFER, &g_ib, &g_ib_size, &g_ib_pos,
+                                       indices, index_count * sizeof(WORD));
+        if (ioffset == ~0u) {
+            return false;
+        }
+        if (bound_ib != g_ib) {
+            g_ctx->IASetIndexBuffer(g_ib, DXGI_FORMAT_R16_UINT, 0);
+            bound_ib = g_ib;
+        }
+        g_ctx->DrawIndexed(index_count, ioffset / sizeof(WORD), static_cast<INT>(base));
+    } else {
+        g_ctx->Draw(vertex_count, base);
+    }
+    return true;
+}
+
+// MW4 interleaves ground and lamps. Far pages and even some nearby
+// triangles can arrive after the last draw of a particular projector.
+// Finish those before drawing other objects over the terrain.
+static void FinishTerrainLights() {
+    auto& batch = g_beam_ground;
+    batch.pending = false;
+    if (batch.overflow) return;
+    g_draw_lit = false;
+    for (int i = 0; i < batch.beam_count; ++i) {
+        auto& beam = batch.beams[i];
+        if (!beam.covered || beam.covered >= batch.triangles.size()) continue;
+        bool twin = false;
+        int coverage = 0;
+        if (ApplyState(&beam.state, &twin, false, false, true, false, false,
+                       beam.samples, 2, nullptr, 0, coverage) && coverage == i + 1 &&
+            SubmitVertices(batch.projected.data(), static_cast<DWORD>(batch.projected.size()),
+                           nullptr, 0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)) {
+            if (twin) batch.target->ms_newer = true;
+            else Touched(batch.target);
+            static bool logged = false;
+            if (!logged) {
+                Log("light: extended headlamp to %lu late terrain triangles\n",
+                    static_cast<DWORD>(batch.projected.size() / 3));
+                logged = true;
+            }
+        }
+        beam.covered = batch.triangles.size();
+    }
+}
+
 HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertices,
              DWORD vertex_count, const WORD* indices, DWORD index_count) {
     if (!g_ready || !vertices || vertex_count == 0) {
         return D3D_OK;
     }
+    const auto* texture = s->texture[0];
+    if (g_beam_ground.pending && (!texture || !(texture->hd_terrain || texture->hd_page || texture->hd_headlamp)))
+        FinishTerrainLights();
     const void* data = GameVertices(fvf, vertices, vertex_count);
     if (!data) {
         LogOnce("draw with an unsupported vertex format", fvf);
@@ -2774,7 +4302,7 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
         }
         g_draw_lit = mw4fx::CheckNormals(reinterpret_cast<BYTE*>(g_convert.data()), sizeof(Vertex),
                                          offsetof(Vertex, diffuse), offsetof(Vertex, specular),
-                                         vertex_count) > 0;
+                                         vertex_count, &g_projected_shadow) > 0;
     }
     if (!g_draw_lit && !flat_2d && mw4fx::Lighting() && s->depth &&
         mw4fx::AnyMarked(static_cast<const BYTE*>(data), sizeof(Vertex), offsetof(Vertex, diffuse),
@@ -2923,12 +4451,62 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
         }
     }
     bool into_twin = false;
-    const bool applied = ApplyState(s, &into_twin);
+    const GpuTexture* surface = s->texture[0];
+    const bool compare = mw4fx::Comparison() && mw4hdtex::Enhanced() &&
+                         s->depth && s->rs[D3DRENDERSTATE_ZENABLE] && mw4ddraw::ShellMode() == 0;
+    const bool ground = compare && !flat_2d && !g_draw_lit && surface && (surface->hd_terrain || surface->hd_page) &&
+                        !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && !s->rs[D3DRENDERSTATE_ALPHATESTENABLE];
+    const bool blob = compare && IsMechShadow(s, tv[0]);
+    if (compare && indices && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+        BlastOverlay(*s, tv[0].diffuse)) {
+        static bool reported = false;
+        if (!reported) {
+            Log("light: replaced additive blast overlay on terrain\n");
+            reported = true;
+        }
+        g_flat_icon = false;
+        g_shadow_srv = nullptr;
+        return D3D_OK;
+    }
+    // Bandit Hideaway: 64-square headlamp projected onto the terrain.
+    // Require the pack file and draw state so other additive effects stay intact.
+    const bool headlamp = compare && surface && surface->hd_headlamp && surface->width == 64 && surface->height == 64 &&
+                          s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && !s->rs[D3DRENDERSTATE_ZWRITEENABLE] &&
+                          s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_ONE &&
+                          s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_ONE;
+    const bool masked = (s->rs[D3DRENDERSTATE_ALPHATESTENABLE] && s->rs[D3DRENDERSTATE_ALPHAFUNC] != D3DCMP_ALWAYS) ||
+                        (s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+                         s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_SRCALPHA &&
+                         s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_INVSRCALPHA);
+    const bool solid = !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && s->rs[D3DRENDERSTATE_ZWRITEENABLE];
+    // Camera-facing cards can have constant depth, so flat_2d is not a
+    // reliable way to reject overlays here.
+    const bool foliage = compare && s->target && surface && surface->hd && surface->hd_cutout &&
+                         (masked || solid) && (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2);
+    // Only accept main-camera mesh transforms. Buildings have no skin
+    // or vehicle normal map. Exclude terrain, masks and blended effects.
+    const bool unit = surface && (surface->hd_skin || (surface->hd_file && surface->hd_normal));
+    const bool model = compare && !flat_2d && solid && !foliage && !ground &&
+                       !s->rs[D3DRENDERSTATE_ALPHATESTENABLE] && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+                       s->target && (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2) &&
+                       (unit || g_draw_lit || (surface && surface->hd_file)) &&
+                       mw4fx::IdentifyCasters(static_cast<const BYTE*>(data), sizeof(Vertex), vertex_count, !unit);
+    int coverage = 0;
+    const bool applied = ApplyState(s, &into_twin, ground, blob, headlamp, foliage, model && unit && !g_draw_lit,
+                                    tv, vertex_count, indices, index_count, coverage);
     g_shadow_srv = nullptr;
     g_flat_icon = false;
     if (!applied) {
         return D3D_OK;
     }
+    if (compare && surface && surface->fire_sheet != FireSheet::None && s->target &&
+        (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2) &&
+        topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+        s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_ONE && s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_ONE)
+        g_fire.Capture(surface->fire_sheet, tv, vertex_count, indices, index_count);
+    if (foliage)
+        CaptureFoliage(masked ? surface->hd : nullptr, masked ? g_bound.smp[0] : nullptr,
+                       tv, vertex_count, indices, index_count, topology);
     if (into_twin) {
         s->target->ms_newer = true;
     } else {
@@ -2971,41 +4549,22 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
             }
         }
     }
-    const UINT voffset = RingWrite(D3D11_BIND_VERTEX_BUFFER, &g_vb, &g_vb_size, &g_vb_pos, data,
-                                   vertex_count * sizeof(Vertex));
-    if (voffset == ~0u) {
-        return D3D_OK;
+    if (coverage) {
+        data = g_beam_ground.projected.data();
+        vertex_count = static_cast<DWORD>(g_beam_ground.projected.size());
+        indices = nullptr;
+        topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
-    if (g_bound.topology != topology) {
-        g_ctx->IASetPrimitiveTopology(topology);
-        g_bound.topology = topology;
-    }
-    // The ring may have been re-created at a larger size.
-    static ID3D11Buffer* bound_vb = nullptr;
-    static ID3D11Buffer* bound_ib = nullptr;
-    if (bound_vb != g_vb) {
-        UINT stride = sizeof(Vertex);
-        UINT zero = 0;
-        g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &zero);
-        bound_vb = g_vb;
-    }
-    const UINT base = voffset / sizeof(Vertex);
-    if (indices) {
-        if (index_count == 0) {
-            return D3D_OK;
+    if (!SubmitVertices(data, vertex_count, indices, index_count, topology)) return D3D_OK;
+    if (ground && solid && s->target && (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2))
+        g_beam_ground.Capture(*s, tv, vertex_count, indices, index_count, topology);
+    if (coverage) {
+        g_beam_ground.beams[coverage-1].covered = g_beam_ground.triangles.size();
+        static bool logged = false;
+        if (!logged) {
+            Log("light: continuous headlamp across %lu terrain triangles\n", vertex_count / 3);
+            logged = true;
         }
-        const UINT ioffset = RingWrite(D3D11_BIND_INDEX_BUFFER, &g_ib, &g_ib_size, &g_ib_pos,
-                                       indices, index_count * sizeof(WORD));
-        if (ioffset == ~0u) {
-            return D3D_OK;
-        }
-        if (bound_ib != g_ib) {
-            g_ctx->IASetIndexBuffer(g_ib, DXGI_FORMAT_R16_UINT, 0);
-            bound_ib = g_ib;
-        }
-        g_ctx->DrawIndexed(index_count, ioffset / sizeof(WORD), static_cast<INT>(base));
-    } else {
-        g_ctx->Draw(vertex_count, base);
     }
     return D3D_OK;
 }
@@ -3015,6 +4574,8 @@ HRESULT Clear(DrawState* s, DWORD count, const D3DRECT* rects, DWORD flags, DWOR
     if (!g_ready || !s->target) {
         return D3D_OK;
     }
+    if (s->target == g_beam_ground.target && !count && (flags & D3DCLEAR_ZBUFFER) &&
+        (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2)) g_beam_ground.Reset();
     RECT vp = {static_cast<LONG>(s->viewport.dwX), static_cast<LONG>(s->viewport.dwY),
                static_cast<LONG>(s->viewport.dwX + s->viewport.dwWidth),
                static_cast<LONG>(s->viewport.dwY + s->viewport.dwHeight)};
@@ -3181,6 +4742,22 @@ void DrawLine(GpuTexture* dst, const RECT& clip, float x0, float y0, float x1, f
 
 HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     ++g_frame;
+    g_beam_ground.Reset();
+    // OnPresent has just completed the camera for the captured draws.
+    if (src && mw4ddraw::ShellMode() == 0 && mw4fx::Comparison() && mw4hdtex::Enhanced()) {
+        mw4fx::FrameCasters(&g_next_foliage.camera);
+        g_next_foliage.width = src->width;
+        g_next_foliage.height = src->height;
+        RetainFoliage(g_foliage, g_next_foliage);
+    } else {
+        g_next_foliage.camera = {};
+        g_next_foliage.draws.clear();
+        g_next_foliage.vertices.clear();
+    }
+    g_fire.Finish(g_next_foliage.camera, GetTickCount());
+    std::swap(g_foliage, g_next_foliage);
+    g_next_foliage.draws.clear();
+    g_next_foliage.vertices.clear();
     if (!g_ready || !hwnd || !src || !src->srv) {
         return DD_OK;
     }

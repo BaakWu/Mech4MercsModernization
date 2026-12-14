@@ -128,6 +128,20 @@ look, and on again:
   itself (see step 2 above); untick the checkbox to skip them and keep the
   original textures.
 
+**Ctrl+F9** toggles enhanced lighting and shadows in missions. They start on.
+**F9 ON** adds armor highlights, light from flashes on the ground,
+per-pixel spot and projector lights, and nearby shadows from 'Mechs,
+vehicles and foliage. 'Mechs, vehicles, opaque buildings and trees
+can block searchlights, including other 'Mechs' beams. The beams have
+a bright centre and soft edges. These objects also cast shadows from
+explosions and laser flashes. Reactor shadows soften and lose contrast
+with distance, then fade as the blast ends. Visible flames and fireballs
+can light the ground, nearby objects and smoke even when MW4 supplies
+no light for the effect.
+**F9 OFF** keeps the existing per-pixel lighting, HD textures and anti-aliasing.
+Ctrl+F10 preserves this choice for the session. Use the HD texture pack
+to see the terrain, skin and shadow changes.
+
 The patch does **not** reimplement the engine or change the single-player
 campaign.
 

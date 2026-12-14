@@ -729,7 +729,12 @@ void Unuse(GpuTexture* t) {
     t->hd_normal_tried = false;
     t->hd_key = 0;
     t->hd_alpha = false;
+    t->hd_skin = false;
     t->hd_terrain = false;
+    t->hd_page = false;
+    t->hd_headlamp = false;
+    t->hd_point_projection = false;
+    t->fire_sheet = FireSheet::None;
     t->hd_cutout = false;
     t->hd_gain = 1.0f;
     t->hd_gamma = 1.0f;
@@ -818,6 +823,40 @@ uint64_t NameKey(const std::wstring& s) {
     return h;
 }
 
+// Pack filenames of the five original detail levels of each effects
+// sheet. Only specific UV cells emit light (see FireLights in the renderer).
+FireSheet IdentifyFireSheet(uint64_t key) {
+    static const std::unordered_map<uint64_t, FireSheet> sheets = {
+        {NameKey(L"a370ac431d645e62.dds"), FireSheet::Fx3},
+        {NameKey(L"eda48aeb610a4d5e.dds"), FireSheet::Fx3},
+        {NameKey(L"2d7e4a6779309654.dds"), FireSheet::Fx3},
+        {NameKey(L"028180ebf105e8fc.dds"), FireSheet::Fx3},
+        {NameKey(L"fa3dd43f17723349.dds"), FireSheet::Fx3},
+        {NameKey(L"0b36cc642dd8ea4b.dds"), FireSheet::Fx45},
+        {NameKey(L"4cb819fc1569ba15.dds"), FireSheet::Fx45},
+        {NameKey(L"b8ff6e3d3a8124ab.dds"), FireSheet::Fx45},
+        {NameKey(L"893644aded01d5a7.dds"), FireSheet::Fx45},
+        {NameKey(L"a4fc1417e1c9e1a8.dds"), FireSheet::Fx45},
+        {NameKey(L"33d4ed2483320ce8.dds"), FireSheet::Fx45},
+        {NameKey(L"6675065a89ce1e38.dds"), FireSheet::Fx45},
+        {NameKey(L"e5f73a7c5dc826e7.dds"), FireSheet::Fx45},
+        {NameKey(L"d8735358282f0bd0.dds"), FireSheet::Fx45},
+        {NameKey(L"e9ac02a9eeacc140.dds"), FireSheet::Fx45},
+        {NameKey(L"3aa96665b85cdafc.dds"), FireSheet::Blast},
+        {NameKey(L"1dcb535c22e33fa3.dds"), FireSheet::Blast},
+        {NameKey(L"77344c9e50fcc9d1.dds"), FireSheet::Blast},
+        {NameKey(L"4d0a8941c5fd7f2f.dds"), FireSheet::Blast},
+        {NameKey(L"256a1c32a7f80615.dds"), FireSheet::Blast},
+        {NameKey(L"091ae5ddf629ca0e.dds"), FireSheet::Mushroom},
+        {NameKey(L"bd7b30da40c4a9b9.dds"), FireSheet::Mushroom},
+        {NameKey(L"d9a99efdd77e65cc.dds"), FireSheet::Mushroom},
+        {NameKey(L"320cf90a287bf56d.dds"), FireSheet::Mushroom},
+        {NameKey(L"3fa9cb5a0ba1f297.dds"), FireSheet::Mushroom},
+    };
+    const auto it = sheets.find(key);
+    return it == sheets.end() ? FireSheet::None : it->second;
+}
+
 // Shares the cached copy |key| with |t|, making it with |make| first.
 template <class Make>
 bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* what, bool cutout = false) {
@@ -841,6 +880,11 @@ bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* w
     ++it->second.users;
     t->hd = it->second.srv;
     t->hd_key = key;
+    static const uint64_t headlamp = NameKey(L"c9249d6f314034a1.dds");
+    t->hd_headlamp = key == headlamp;
+    static const uint64_t point_projection = NameKey(L"937d89645993ca85.dds");
+    t->hd_point_projection = key == point_projection;
+    t->fire_sheet = IdentifyFireSheet(key);
     t->hd_alpha = it->second.alpha;
     t->hd_cutout = it->second.cutout;
     return true;
@@ -1570,6 +1614,7 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
             return;
         }
         t->hd_file = found->file.c_str();  // the index keeps the string
+        t->hd_page = g_page_map.count(file_key) != 0;
         ++g_hits;
         if (g_dump && !g_dumped.count(key)) {
             g_dumped[key] = true;
@@ -1594,6 +1639,7 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
                     both.c_str())) {
             return;
         }
+        t->hd_skin = true;
         t->hd_normal = NormalFor(skin.base->name);
         ++g_hits;
         if (!g_dumped.count(file_key)) {
@@ -1695,6 +1741,7 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
                 if (Attach(t, file_key, sm.entry->kind != 'o', [&](uint64_t* bytes) { return LoadDds(g_dir + file, bytes); },
                            file.c_str(), sm.entry->kind == 'c')) {
                     t->hd_gain = sm.gain;
+                    t->hd_page = g_page_map.count(file_key) != 0;
                     t->hd_gamma = sm.gamma;
                     ++g_hits;
                 }
