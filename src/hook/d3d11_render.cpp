@@ -122,12 +122,179 @@ struct Bound {
     float frame[20];
     ID3D11ShaderResourceView* normal;  // t2 (per-pixel lighting relief)
     ID3D11ShaderResourceView* shadow_map;  // t3 (the terrain shadow map)
-    unsigned char stages[61 * 16];  // the Stages constants last sent (size checked where they are built)
+    unsigned char stages[64 * 16];  // the Stages constants last sent (size checked where they are built)
+    ID3D11ShaderResourceView* reflection;  // t6 (water reflection target)
 } g_bound;
 
 void Invalidate() {
     memset(&g_bound, 0, sizeof(g_bound));
 }
+
+// --- Water reflection scene and target (water.cpp, docs/D3D11.md) -----------
+struct ReflVertex {
+    float pos[4];     // world xyz, w = 1 for marked vertices (with a normal)
+    float normal[4];  // world normal for marked vertices
+    DWORD diffuse;
+    DWORD specular;
+    float u, v;
+};
+struct ReflDraw {
+    UINT first_vertex, vertex_count, first_index, index_count;
+    unsigned char stages[64 * 16];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv[4];  // t0..t3
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> smp[2];        // s0, s1
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11BlendState* blend = nullptr;
+    ID3D11DepthStencilState* depth = nullptr;
+    unsigned char cull = 0, fill = 0;
+};
+struct ReflScene {
+    std::vector<ReflVertex> vertices;
+    std::vector<WORD> indices;
+    std::vector<ReflDraw> draws;
+    float fog[4] = {0, 0, 0, 1};
+    bool has_fog = false;
+    // Keep the vector storage between frames; only the contents are dropped.
+    void Clear() {
+        vertices.clear();
+        indices.clear();
+        draws.clear();
+        fog[0] = fog[1] = fog[2] = 0.0f;
+        fog[3] = 1.0f;
+        has_fog = false;
+    }
+};
+ReflScene g_refl_capturing, g_refl_complete;
+bool g_water_seen = false;      // a water tile was drawn in this frame
+bool g_refl_prev_water = false; // water was visible in the previous frame
+
+// Development profiling ([debug] water_profile=1): CPU capture/reflection
+// time, frame interval, and the reflection pass's GPU time from timestamp
+// queries. Off by default; the query objects are only created when enabled.
+LARGE_INTEGER g_prof_freq{};
+double g_prof_last_ms = 0.0, g_prof_window_ms = 0.0;
+double g_prof_capture_ms = 0.0, g_prof_reflect_ms = 0.0;
+unsigned g_prof_frames = 0, g_prof_water_frames = 0;
+bool g_prof_gpu_pending = false, g_prof_gpu_active = false;
+double g_prof_gpu_ms = 0.0;
+unsigned g_prof_gpu_samples = 0;
+ID3D11Query* g_prof_disjoint = nullptr;
+ID3D11Query* g_prof_begin = nullptr;
+ID3D11Query* g_prof_end = nullptr;
+
+double ProfNowMs() {
+    if (!g_prof_freq.QuadPart) {
+        QueryPerformanceFrequency(&g_prof_freq);
+    }
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(g_prof_freq.QuadPart);
+}
+
+void ProfileGpuResolve() {
+    if (!g_prof_gpu_pending || !g_ctx || !g_prof_disjoint) return;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+    if (g_ctx->GetData(g_prof_disjoint, &dj, sizeof(dj), 0) != S_OK) return;
+    if (!dj.Disjoint && dj.Frequency) {
+        UINT64 b = 0, e = 0;
+        if (g_ctx->GetData(g_prof_begin, &b, sizeof(b), 0) == S_OK &&
+            g_ctx->GetData(g_prof_end, &e, sizeof(e), 0) == S_OK && e >= b) {
+            g_prof_gpu_ms += static_cast<double>(e - b) * 1000.0 / static_cast<double>(dj.Frequency);
+            ++g_prof_gpu_samples;
+        }
+    }
+    g_prof_gpu_pending = false;
+}
+
+bool ProfileGpuBegin() {
+    ProfileGpuResolve();
+    if (g_prof_gpu_pending) return false;
+    if (!g_prof_disjoint) {
+        D3D11_QUERY_DESC td{};
+        td.Query = D3D11_QUERY_TIMESTAMP;
+        D3D11_QUERY_DESC dd{};
+        dd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+        if (FAILED(g_device->CreateQuery(&dd, &g_prof_disjoint)) ||
+            FAILED(g_device->CreateQuery(&td, &g_prof_begin)) ||
+            FAILED(g_device->CreateQuery(&td, &g_prof_end))) {
+            return false;
+        }
+    }
+    if (!g_prof_disjoint || !g_prof_begin || !g_prof_end) return false;
+    g_ctx->Begin(g_prof_disjoint);
+    g_ctx->End(g_prof_begin);
+    g_prof_gpu_active = true;
+    return true;
+}
+
+void ProfileGpuEnd() {
+    if (!g_prof_gpu_active) return;
+    g_ctx->End(g_prof_end);
+    g_ctx->End(g_prof_disjoint);
+    g_prof_gpu_active = false;
+    g_prof_gpu_pending = true;
+}
+
+void ProfilePresent(bool water_frame) {
+    const double now = ProfNowMs();
+    if (!g_prof_window_ms || now - g_prof_last_ms > 2000.0) {
+        g_prof_window_ms = now;
+        g_prof_last_ms = now;
+        g_prof_capture_ms = g_prof_reflect_ms = g_prof_gpu_ms = 0.0;
+        g_prof_frames = g_prof_water_frames = g_prof_gpu_samples = 0;
+        return;
+    }
+    g_prof_last_ms = now;
+    if (mw4ddraw::ShellMode() != 0) {
+        g_prof_window_ms = now;
+        g_prof_frames = 0;
+        return;
+    }
+    ++g_prof_frames;
+    if (water_frame) ++g_prof_water_frames;
+    const double span = now - g_prof_window_ms;
+    if (span >= 5000.0 && g_prof_frames > 0) {
+        ProfileGpuResolve();
+        Log("water: profile %.1f s: %u frames, %.2f ms/frame (%.1f fps), capture CPU %.2f ms/frame, "
+            "reflection CPU %.2f ms/frame, reflection GPU %.2f ms (%u samples), water frames %u\n",
+            span / 1000.0, g_prof_frames, span / g_prof_frames,
+            g_prof_frames * 1000.0 / span, g_prof_capture_ms / g_prof_frames,
+            g_prof_reflect_ms / g_prof_frames,
+            g_prof_gpu_samples ? g_prof_gpu_ms / g_prof_gpu_samples : 0.0, g_prof_gpu_samples,
+            g_prof_water_frames);
+        g_prof_window_ms = now;
+        g_prof_capture_ms = g_prof_reflect_ms = g_prof_gpu_ms = 0.0;
+        g_prof_frames = g_prof_water_frames = g_prof_gpu_samples = 0;
+    }
+}
+
+struct ReflectConstants {
+    float w2v[3][4];
+    float focal[4];
+    float size[4];
+    float misc[4];
+    float shadow_view[3][4];
+};
+ID3D11Buffer* g_cb_reflect = nullptr;
+ID3D11VertexShader* g_vs_reflect = nullptr;
+ID3D11VertexShader* g_vs_sky_warp = nullptr;
+ID3D11PixelShader* g_ps_sky_warp = nullptr;
+ID3D11InputLayout* g_refl_layout = nullptr;
+ID3D11Buffer* g_refl_vb = nullptr;
+UINT g_refl_vb_size = 0;
+ID3D11Buffer* g_refl_ib = nullptr;
+UINT g_refl_ib_size = 0;
+struct ReflectTarget {
+    ID3D11Texture2D* color = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11Texture2D* depth = nullptr;
+    ID3D11DepthStencilView* dsv = nullptr;
+    UINT width = 0, height = 0;
+    unsigned built_frame = ~0u;
+    bool active = false;
+    bool tried = false, ready = false;
+} g_refl;
 
 // ---------------------------------------------------------------------------
 // Shaders
@@ -137,6 +304,13 @@ const char kShaders[] = R"HLSL(
 cbuffer Frame : register(b0) { float4 rt_size; float4 focal; float4 shadowView[3]; };
 cbuffer Quad : register(b1) { float4 quad_pos; float4 quad_uv; float4 quad_color; float4 quad_depth;
                               float4 quad_extra; };
+cbuffer Reflect : register(b3) {
+    float4 r_w2v[3];   // world -> main view (rows x, y, depth, translation w)
+    float4 r_focal;    // fx, fy, cx, cy
+    float4 r_size;     // main target width, height, water level, near
+    float4 r_misc;     // far, unused...
+    float4 r_shadowView[3];
+};
 
 Texture2D tex0 : register(t0);
 Texture2D tex1 : register(t1);
@@ -147,6 +321,9 @@ Texture2D tex3 : register(t3);      // the game's terrain shadow map (issue #173
 SamplerState smp2 : register(s2);   // linear, clamped
 Texture2D<float> localDepth : register(t4);
 Texture2D<float> lightDepth : register(t5);
+Texture2D reflTex : register(t6);      // mirrored water reflection target
+Texture2D skyTex : register(t7);       // current-frame sky backdrop, screen space
+SamplerState reflSmp : register(s4);
 SamplerComparisonState depthSampler : register(s3);
 
 struct VSIn {
@@ -194,6 +371,71 @@ VSOut vs_main(VSIn i) {
     return o;
 }
 
+struct ReflIn {
+    float4 pos : POSITION;    // world xyz, w = ours (marked normal vertex)
+    float4 normal : NORMAL;   // world normal (marked vertices)
+    float4 diff : COLOR0;
+    float4 spec : COLOR1;
+    float2 uv : TEXCOORD0;
+};
+
+struct ReflOut {
+    float4 pos : SV_Position;
+    INTERP float4 diff : COLOR0;
+    INTERP float4 spec : COLOR1;
+    float2 uv : TEXCOORD0;
+    float fog : TEXCOORD1;
+    float3 vpos : TEXCOORD2;  // position in the main camera's view space (lighting)
+    float4 rest : TEXCOORD3;
+    float ours : TEXCOORD4;
+    float3 shadowPos : TEXCOORD5;
+    float4 clip : SV_ClipDistance0;
+};
+
+ReflOut vs_reflect(ReflIn i) {
+    ReflOut o;
+    float3 world = i.pos.xyz;
+    // Clip everything below the water plane (the mirror only shows what is
+    // above the surface).
+    o.clip = float4(world.y - r_size.z, 1.0, 1.0, 1.0);
+    float3 reflected = float3(world.x, 2.0 * r_size.z - world.y, world.z);
+    float3 mv = float3(dot(r_w2v[0].xyz, world) + r_w2v[0].w,
+                       dot(r_w2v[1].xyz, world) + r_w2v[1].w,
+                       dot(r_w2v[2].xyz, world) + r_w2v[2].w);
+    float3 rv = float3(dot(r_w2v[0].xyz, reflected) + r_w2v[0].w,
+                       dot(r_w2v[1].xyz, reflected) + r_w2v[1].w,
+                       dot(r_w2v[2].xyz, reflected) + r_w2v[2].w);
+    float w = rv.z;
+    float px = r_focal.x * rv.x / w + r_focal.z;
+    float py = r_focal.y * rv.y / w + r_focal.w;
+    float nx = (px + 0.5) * 2.0 / r_size.x - 1.0;
+    float ny = 1.0 - (py + 0.5) * 2.0 / r_size.y;
+    float z = saturate((w - r_size.w) / max(r_misc.x - r_size.w, 1e-3));
+    o.pos = float4(nx * w, ny * w, z * w, w);
+    float4 dc = i.diff.bgra;
+    o.diff = dc;
+    o.rest = dc;
+    float4 sc = i.spec.bgra;
+    float fog = sc.a;
+    if (i.pos.w > 0.5) {
+        float3 nw = i.normal.xyz;
+        float3 nv = float3(dot(r_w2v[0].xyz, nw), dot(r_w2v[1].xyz, nw),
+                           dot(r_w2v[2].xyz, nw));
+        o.spec = float4(nv * 0.5 + 0.5, fog);
+        o.ours = 1.0;
+    } else {
+        o.spec = float4(1.0, 1.0, 1.0, fog);
+        o.ours = 0.0;
+    }
+    o.uv = i.uv;
+    o.fog = fog;
+    o.vpos = mv;
+    float4 p = float4(mv, 1.0);
+    o.shadowPos = float3(dot(r_shadowView[0], p), dot(r_shadowView[1], p),
+                         dot(r_shadowView[2], p));
+    return o;
+}
+
 cbuffer Stages : register(b0) {
     int4 s0c;   // colour op, colour arg 1, colour arg 2, alpha op
     int4 s0a;   // alpha arg 1, alpha arg 2
@@ -221,6 +463,9 @@ cbuffer Stages : register(b0) {
     float4 cone[12]; // view-space axis and cosine (-1 point, -2 blast, -3 fire)
     float4 sunMap[4]; // view to shadow UV and depth, then enabled, bias
     int4 lightTile[3]; // one-based tile for each light, zero when unshadowed
+    float4 water0;     // x on, y strength, z Fresnel base, w Fresnel power
+    float4 water1;     // x ripple distortion, y glint strength, zw reserved
+    float4 water2;     // xy 1 / main target size, z water level, w frame time
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -471,6 +716,7 @@ float2 Blocked(float3 pos, float cosine) {
 
 )HLSL" R"HLSL(
 float4 ps_main(VSOut i) : SV_Target {
+    if (misc2.w == 8) return float4(0.05, 0.45, 1.0, 1.0);  // diagnostic water tint
     float4 t0 = tex0.Sample(smp0, i.uv);
     float4 t1 = tex1.Sample(smp1, i.uv);
     // ps_camo stores a mask in otherwise opaque alpha. Both fixed-function
@@ -640,6 +886,103 @@ float4 ps_main(VSOut i) : SV_Target {
         float exposure = lerp(0.10, 1.0, smoothstep(0.05, 0.30, value));
         cur.rgb = saturate(cur.rgb + exposure * highlight);
     }
+    if (water0.x > 0.5) {
+        // Planar water reflection: Fresnel mix of the mirrored scene over the
+        // game's own water texture, rippled by three scales of the animated
+        // water picture, plus restrained sun and local-light glints.
+        float3 up = lskin.xyz;
+        float ul = length(up);
+        up = ul > 1e-4 ? up / ul : float3(0.0, 1.0, 0.0);
+        float3 vdir = normalize(-i.vpos);
+        float ndv = saturate(dot(up, vdir));
+        float fres = water0.z + (1.0 - water0.z) * pow(1.0 - ndv, water0.w);
+
+        // Ripple gradients from the game's animated water picture at three
+        // scales, so near and far ripples are not one regular pattern.
+        float phase = water2.w * 0.013;
+        float3 lw = float3(0.299, 0.587, 0.114);
+        float2 s1 = float2(0.030, 0.0);
+        float lum0 = dot(t0.rgb, lw);
+        float lumx = dot(tex0.Sample(smp0, i.uv + s1.xy).rgb, lw);
+        float lumy = dot(tex0.Sample(smp0, i.uv + s1.yx).rgb, lw);
+        float2 wuv2 = i.uv * 2.13 + float2(0.37 + phase, 0.19 - 0.6 * phase);
+        float g0 = tex0.Sample(smp0, wuv2).r;
+        float gx = tex0.Sample(smp0, wuv2 + s1.xy).r;
+        float gy = tex0.Sample(smp0, wuv2 + s1.yx).r;
+        float2 s3 = float2(0.022, 0.0);
+        float2 wuv3 = i.uv * 4.37 + float2(0.11 - 0.5 * phase, 0.53 + 0.35 * phase);
+        float h0 = dot(tex0.Sample(smp0, wuv3).rgb, lw);
+        float hx = dot(tex0.Sample(smp0, wuv3 + s3.xy).rgb, lw);
+        float hy = dot(tex0.Sample(smp0, wuv3 + s3.yx).rgb, lw);
+        float2 dist = float2(lumx - lum0, lumy - lum0) + 0.65 * float2(gx - g0, gy - g0) +
+                      0.38 * float2(hx - h0, hy - h0);
+
+        float2 suv = i.pos.xy * float2(water2.x, water2.y);
+        float2 ruv = clamp(suv + dist * water1.x, float2(0.002, 0.002), float2(0.998, 0.998));
+        // A gentle four-tap spread grows with distance, softening the far
+        // reflection without blurring the water next to the camera.
+        float soft = saturate(i.vpos.z / 240.0);
+        float2 rstep = float2(water2.x, water2.y) * (0.8 + 5.0 * soft);
+        float3 refl = reflTex.Sample(reflSmp, ruv).rgb * 0.4;
+        refl += reflTex.Sample(reflSmp, clamp(ruv + float2(rstep.x, rstep.y), 0.002, 0.998)).rgb * 0.15;
+        refl += reflTex.Sample(reflSmp, clamp(ruv + float2(-rstep.x, rstep.y), 0.002, 0.998)).rgb * 0.15;
+        refl += reflTex.Sample(reflSmp, clamp(ruv + float2(rstep.x, -rstep.y), 0.002, 0.998)).rgb * 0.15;
+        refl += reflTex.Sample(reflSmp, clamp(ruv + float2(-rstep.x, -rstep.y), 0.002, 0.998)).rgb * 0.15;
+        float mixw = saturate(fres * water0.y);
+        cur.rgb = lerp(cur.rgb, refl, mixw);
+
+        // Restrained highlights: the sun and each local light use the same
+        // cone, shadow and fire/blast handling as the terrain lighting, so
+        // a searchlight or explosion cannot wash the whole lake white.
+        float sunShadow = Blocked(i.shadowPos, saturate(dot(up, lsun.xyz))).x;
+        float sunVis = 1.0 - sunShadow;
+        if (lsm3.x > 0.5) {
+            float wx = dot(lsm1.xyz, i.vpos) + lsm1.w;
+            float wz = dot(lsm2.xyz, i.vpos) + lsm2.w;
+            float2 luv = float2((lsm0.x - wx) * lsm0.z, (lsm0.y - wz) * lsm0.w);
+            float2 lo = lsm3.zw * 0.75;
+            float terrain = 0.25 * (tex3.Sample(smp2, luv + float2(lo.x, lo.y)).r +
+                                    tex3.Sample(smp2, luv + float2(-lo.x, lo.y)).r +
+                                    tex3.Sample(smp2, luv + float2(lo.x, -lo.y)).r +
+                                    tex3.Sample(smp2, luv - lo).r);
+            sunVis *= terrain;
+        }
+        float3 glintSum = lcol.rgb * pow(saturate(dot(up, normalize(lsun.xyz + vdir))), 192.0) *
+                          sunVis * water1.y;
+        float3 glintFire = 0.0;
+        [loop] for (int q = 0; q < (int)lrelief.z; ++q) {
+            float3 dl = lpt[2 * q].xyz - i.vpos;
+            float dist_l = length(dl);
+            float outer = lpt[2 * q].w, inner = lpt[2 * q + 1].w;
+            if (dist_l >= outer || dist_l <= 1e-6) continue;
+            float3 l = dl / dist_l;
+            float fall = saturate((outer - dist_l) / max(outer - inner, 1e-6));
+            if (cone[q].w > -1.0) {
+                float cutoff = cone[q].w;
+                float cosine = saturate(dot(-l, cone[q].xyz));
+                float r = sqrt(max(0, 1 - cosine * cosine) / max(1e-6, 1 - cutoff * cutoff)) *
+                          cutoff / max(cosine, 1e-5);
+                fall *= (1 - 0.85 * smoothstep(0.28, 0.74, r)) * (1 - smoothstep(0.60, 1, r));
+            }
+            const bool blast = cone[q].w < -1.5 && cone[q].w > -2.5;
+            const bool effect = cone[q].w < -1.5;
+            float lit_fall = fall;
+            if (blast) {
+                const float glow = cone[q].x > 0.01 ? cone[q].x : min(outer, 65.0);
+                lit_fall = saturate((glow - dist_l) / max(glow * 0.88, 1e-6));
+            }
+            int tile = lightTile[q >> 2][q & 3];
+            if (tile && fall > 0) {
+                lit_fall *= LightVisibility(tile - 1, i.shadowPos);
+            }
+            float3 hvec = normalize(l + vdir);
+            float spec = pow(saturate(dot(up, hvec)), blast ? 48.0 : 96.0);
+            float3 c = lpt[2 * q + 1].rgb * lit_fall * spec * water1.y;
+            if (effect) glintFire += c; else glintSum += c;
+        }
+        glintSum += glintFire / (1 + 0.43 * glintFire.r);
+        cur.rgb = saturate(cur.rgb + glintSum * 0.55);
+    }
     if (misc.w != 0) {
         cur.rgb = saturate(cur.rgb + i.spec.rgb);
     }
@@ -669,6 +1012,55 @@ float4 ps_main(VSOut i) : SV_Target {
         cur.rgb = lerp(fog_color.rgb, cur.rgb, saturate(i.fog));
     }
     return cur;
+}
+
+)HLSL" R"HLSL(
+// Current-frame screen-space sky backdrop -> reflection target. A reflection
+// target pixel samples the sky in the direction of its camera ray reflected
+// across the water plane, so the sky stays attached to the current camera
+// even while turning (the previous-frame world scene is not used for sky).
+struct SkyWarpOut {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+SkyWarpOut vs_sky_warp(uint id : SV_VertexID) {
+    float2 t = float2((id << 1) & 2, id & 2);
+    SkyWarpOut o;
+    o.pos = float4(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0);
+    o.uv = t;
+    return o;
+}
+float4 ps_sky_warp(SkyWarpOut i) : SV_Target {
+    float2 main_px = i.uv * r_size.xy - 0.5;
+    float2 vp = float2((main_px.x - r_focal.z) / r_focal.x, (main_px.y - r_focal.w) / r_focal.y);
+    float3 dir = float3(vp, 1.0);
+    // World up in view space is column 1 of the view rotation.
+    float3 up = float3(r_w2v[0].y, r_w2v[1].y, r_w2v[2].y);
+    float ul = length(up);
+    up = ul > 1e-5 ? up / ul : float3(0.0, 1.0, 0.0);
+    float3 rdir = reflect(dir, up);
+    // Clamp projected directions to the sky target's border instead of
+    // switching to a flat clear colour: reflected rays above or beside the
+    // main view then stay continuous (no rectangular FOV-edge bands in the
+    // water when the camera nods up and down). A tiny positive z also maps
+    // behind-camera directions to the same border direction.
+    float rz = max(rdir.z, 1e-4);
+    float rpx = r_focal.x * rdir.x / rz + r_focal.z;
+    float rpy = r_focal.y * rdir.y / rz + r_focal.w;
+    float2 raw = float2((rpx + 0.5) / r_size.x, (rpy + 0.5) / r_size.y);
+    float2 suv = clamp(raw, float2(0.0, 0.0), float2(1.0, 1.0));
+    float3 edge = skyTex.SampleLevel(reflSmp, suv, 0).rgb;
+    // Directions near or outside the current view's sky have no captured
+    // picture; blend to a smooth average of the visible sky before reaching
+    // the border, so the top row is never stretched into vertical bands.
+    float2 pad = min(raw, float2(1.0, 1.0) - raw);
+    float inside = min(pad.x, pad.y);
+    float fade = smoothstep(0.005, 0.075, inside);
+    float3 skyAvg = (skyTex.SampleLevel(reflSmp, float2(0.2, 0.03), 0).rgb +
+                     skyTex.SampleLevel(reflSmp, float2(0.4, 0.02), 0).rgb +
+                     skyTex.SampleLevel(reflSmp, float2(0.6, 0.02), 0).rgb +
+                     skyTex.SampleLevel(reflSmp, float2(0.8, 0.03), 0).rgb) / 4.0;
+    return float4(lerp(skyAvg, edge, fade), 1.0);
 }
 
 )HLSL" R"HLSL(
@@ -889,6 +1281,26 @@ bool CreateShaders() {
         shadow->Release();
     }
     ID3DBlob* vsq = Compile(compile, "vs_quad", "vs_4_0", false);
+    if (ID3DBlob* vsr = Compile(compile, "vs_reflect", "vs_4_0", false)) {
+        g_device->CreateVertexShader(vsr->GetBufferPointer(), vsr->GetBufferSize(), nullptr, &g_vs_reflect);
+        const D3D11_INPUT_ELEMENT_DESC rf[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        g_device->CreateInputLayout(rf, 5, vsr->GetBufferPointer(), vsr->GetBufferSize(), &g_refl_layout);
+        vsr->Release();
+    }
+    if (ID3DBlob* vsw = Compile(compile, "vs_sky_warp", "vs_4_0", false)) {
+        g_device->CreateVertexShader(vsw->GetBufferPointer(), vsw->GetBufferSize(), nullptr, &g_vs_sky_warp);
+        vsw->Release();
+    }
+    if (ID3DBlob* psw = Compile(compile, "ps_sky_warp", "ps_4_0", false)) {
+        g_device->CreatePixelShader(psw->GetBufferPointer(), psw->GetBufferSize(), nullptr, &g_ps_sky_warp);
+        psw->Release();
+    }
     if (ID3DBlob* lights = Compile(compile, "vs_lights", "vs_4_0", false)) {
         g_device->CreateVertexShader(lights->GetBufferPointer(), lights->GetBufferSize(), nullptr, &g_vs_lights);
         lights->Release();
@@ -1043,6 +1455,7 @@ struct Cache {
 Cache<ID3D11BlendState> g_blends;
 Cache<ID3D11DepthStencilState> g_depths;
 Cache<ID3D11RasterizerState> g_rasters;
+Cache<ID3D11RasterizerState> g_rasters_refl;
 Cache<ID3D11SamplerState> g_samplers;
 Cache<ID3D11SamplerState> g_samplers_aniso;  // the upscaled mode's (issue #69)
 
@@ -1677,6 +2090,46 @@ struct Vertex {  // FVF 0x1C4
 #pragma pack(pop)
 static_assert(sizeof(Vertex) == 32, "vertex layout");
 
+// Current-frame sky backdrop for the water reflection. Sky draws are
+// camera-relative screen-space panels; replaying them into a small target
+// now and warping by the reflected ray keeps clouds attached to the current
+// camera instead of baking the previous frame's sky direction into world
+// space.
+struct SkyDraw {
+    UINT first_vertex, vertex_count, first_index, index_count;
+    unsigned char stages[64 * 16];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv[4];
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> smp[2];
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11BlendState* blend = nullptr;
+    ID3D11RasterizerState* raster = nullptr;
+    unsigned char cull = 0, fill = 0;
+};
+struct SkyScene {
+    std::vector<Vertex> vertices;
+    std::vector<WORD> indices;
+    std::vector<SkyDraw> draws;
+    UINT src_width = 0, src_height = 0;
+    void Clear() {
+        vertices.clear();
+        indices.clear();
+        draws.clear();
+        src_width = src_height = 0;
+    }
+};
+SkyScene g_sky;
+struct SkyTarget {
+    ID3D11Texture2D* color = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    UINT width = 0, height = 0;
+    bool tried = false, ready = false;
+} g_sky_target;
+ID3D11Buffer* g_sky_vb = nullptr;
+UINT g_sky_vb_size = 0;
+ID3D11Buffer* g_sky_ib = nullptr;
+UINT g_sky_ib_size = 0;
+
 // ---------------------------------------------------------------------------
 // [debug] light_fit (issue #71 experiment, normal mapping): the game lights
 // its vertices itself (brightness = ambient + sun . normal, Blade's lit
@@ -1924,6 +2377,7 @@ std::vector<Vertex> g_convert;
 std::vector<WORD> g_fan;
 bool g_draw_lit = false;  // this draw is lit per pixel (issue #71)
 bool g_projected_shadow = false;
+bool g_water_draw = false;  // this draw is a detected water surface (water.cpp)
 
 const void* GameVertices(DWORD fvf, const void* vertices, DWORD count) {
     if (fvf == kGameFvf) {
@@ -2934,8 +3388,363 @@ int ProjectGround(BeamGround& ground, const Vertex& a, const Vertex& b, const mw
 }
 
 // Binds the device's pipeline for a draw. Returns false when it cannot draw.
+// --- Water reflection target and pass --------------------------------------
+ID3D11RasterizerState* ReflectRasterFor(unsigned char cull_code, unsigned char fill_code) {
+    const unsigned long long key = (static_cast<unsigned long long>(fill_code) << 8) | cull_code | 0x10000ull;
+    if (ID3D11RasterizerState* found = g_rasters_refl.Find(key)) {
+        return found;
+    }
+    D3D11_RASTERIZER_DESC desc{};
+    desc.FillMode = fill_code == D3DFILL_WIREFRAME ? D3D11_FILL_WIREFRAME : D3D11_FILL_SOLID;
+    // The mirror flips triangle winding: swap which faces are culled.
+    desc.CullMode = cull_code == D3DCULL_CW    ? D3D11_CULL_BACK
+                    : cull_code == D3DCULL_CCW ? D3D11_CULL_FRONT
+                                               : D3D11_CULL_NONE;
+    desc.FrontCounterClockwise = FALSE;
+    desc.DepthClipEnable = TRUE;
+    desc.ScissorEnable = TRUE;
+    desc.MultisampleEnable = FALSE;
+    ID3D11RasterizerState* state = nullptr;
+    if (FAILED(g_device->CreateRasterizerState(&desc, &state))) {
+        return g_raster_quad;
+    }
+    g_rasters_refl.entries.push_back({key, state});
+    return state;
+}
+
+bool EnsureReflectTarget(UINT main_w, UINT main_h) {
+    UINT w = main_w / 2;
+    UINT h = main_h / 2;
+    if (!w) w = 1;
+    if (!h) h = 1;
+    if (g_refl.ready && g_refl.width == w && g_refl.height == h && g_refl.rtv && g_refl.srv && g_refl.dsv) {
+        return true;
+    }
+    if (g_refl.rtv || g_refl.srv || g_refl.dsv) {
+        if (g_bound.rtv == g_refl.rtv || g_bound.reflection == g_refl.srv) {
+            ID3D11ShaderResourceView* none = nullptr;
+            g_ctx->PSSetShaderResources(6, 1, &none);
+        }
+        if (g_refl.srv) g_refl.srv->Release();
+        if (g_refl.rtv) g_refl.rtv->Release();
+        if (g_refl.dsv) g_refl.dsv->Release();
+        if (g_refl.color) g_refl.color->Release();
+        if (g_refl.depth) g_refl.depth->Release();
+        g_refl = ReflectTarget{};
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_TEXTURE2D_DESC dd{};
+    dd.Width = w;
+    dd.Height = h;
+    dd.MipLevels = 1;
+    dd.ArraySize = 1;
+    dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    dd.SampleDesc.Count = 1;
+    dd.Usage = D3D11_USAGE_DEFAULT;
+    dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    const bool ok = SUCCEEDED(g_device->CreateTexture2D(&desc, nullptr, &g_refl.color)) &&
+                    SUCCEEDED(g_device->CreateRenderTargetView(g_refl.color, nullptr, &g_refl.rtv)) &&
+                    SUCCEEDED(g_device->CreateShaderResourceView(g_refl.color, nullptr, &g_refl.srv)) &&
+                    SUCCEEDED(g_device->CreateTexture2D(&dd, nullptr, &g_refl.depth)) &&
+                    SUCCEEDED(g_device->CreateDepthStencilView(g_refl.depth, nullptr, &g_refl.dsv));
+    g_refl.tried = true;
+    if (!ok) {
+        Log("water: reflection target %ux%u could not be made\n", w, h);
+        if (g_refl.srv) g_refl.srv->Release();
+        if (g_refl.rtv) g_refl.rtv->Release();
+        if (g_refl.dsv) g_refl.dsv->Release();
+        if (g_refl.color) g_refl.color->Release();
+        if (g_refl.depth) g_refl.depth->Release();
+        g_refl = ReflectTarget{};
+        g_refl.tried = true;
+        return false;
+    }
+    g_refl.width = w;
+    g_refl.height = h;
+    g_refl.ready = true;
+    Log("water: reflection target %ux%u (main %ux%u)\n", w, h, main_w, main_h);
+    return true;
+}
+
+bool UploadWholeBuffer(ID3D11Buffer** buffer, UINT* capacity, UINT bind, const void* data, UINT bytes) {
+    if (!data || !bytes) {
+        return true;
+    }
+    if (bytes > *capacity) {
+        if (*buffer) {
+            (*buffer)->Release();
+            *buffer = nullptr;
+        }
+        UINT size = (bytes + 65535u) & ~65535u;
+        if (size < 65536u) size = 65536u;
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = size;
+        desc.Usage = D3D11_USAGE_DYNAMIC;
+        desc.BindFlags = bind;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(g_device->CreateBuffer(&desc, nullptr, buffer))) {
+            *capacity = 0;
+            return false;
+        }
+        *capacity = size;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(g_ctx->Map(*buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    memcpy(mapped.pData, data, bytes);
+    g_ctx->Unmap(*buffer, 0);
+    return true;
+}
+
+bool EnsureSkyTarget(UINT w, UINT h) {
+    if (!w) w = 1;
+    if (!h) h = 1;
+    if (g_sky_target.ready && g_sky_target.width == w && g_sky_target.height == h &&
+        g_sky_target.rtv && g_sky_target.srv) {
+        return true;
+    }
+    if (g_sky_target.srv) g_sky_target.srv->Release();
+    if (g_sky_target.rtv) g_sky_target.rtv->Release();
+    if (g_sky_target.color) g_sky_target.color->Release();
+    g_sky_target = SkyTarget{};
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    const bool ok = SUCCEEDED(g_device->CreateTexture2D(&desc, nullptr, &g_sky_target.color)) &&
+                    SUCCEEDED(g_device->CreateRenderTargetView(g_sky_target.color, nullptr, &g_sky_target.rtv)) &&
+                    SUCCEEDED(g_device->CreateShaderResourceView(g_sky_target.color, nullptr, &g_sky_target.srv));
+    if (!ok) {
+        if (g_sky_target.srv) g_sky_target.srv->Release();
+        if (g_sky_target.rtv) g_sky_target.rtv->Release();
+        if (g_sky_target.color) g_sky_target.color->Release();
+        g_sky_target = SkyTarget{};
+        g_sky_target.tried = true;
+        return false;
+    }
+    g_sky_target.width = w;
+    g_sky_target.height = h;
+    g_sky_target.ready = true;
+    return true;
+}
+
+// Replay the current frame's sky panels into the small screen-space sky
+// target, using the same vs_main/ps stages the main view used.
+bool RenderSky(const mw4fx::FrameLight& light, const float clear[4]) {
+    if (!g_sky_target.ready || !g_sky_target.rtv || !g_vs_main || !g_layout || !g_cb_frame || !g_cb_stages ||
+        g_sky.vertices.empty() || g_sky.draws.empty() || !g_sky.src_width || !g_sky.src_height) {
+        return false;
+    }
+    if (!UploadWholeBuffer(&g_sky_vb, &g_sky_vb_size, D3D11_BIND_VERTEX_BUFFER, g_sky.vertices.data(),
+                           static_cast<UINT>(g_sky.vertices.size() * sizeof(Vertex)))) {
+        return false;
+    }
+    if (!g_sky.indices.empty() &&
+        !UploadWholeBuffer(&g_sky_ib, &g_sky_ib_size, D3D11_BIND_INDEX_BUFFER, g_sky.indices.data(),
+                           static_cast<UINT>(g_sky.indices.size() * sizeof(WORD)))) {
+        return false;
+    }
+    g_ctx->OMSetRenderTargets(1, &g_sky_target.rtv, nullptr);
+    SetViewport(g_sky_target.width, g_sky_target.height);
+    D3D11_RECT full = {0, 0, static_cast<LONG>(g_sky_target.width), static_cast<LONG>(g_sky_target.height)};
+    g_ctx->RSSetScissorRects(1, &full);
+    g_ctx->ClearRenderTargetView(g_sky_target.rtv, clear);
+    float frame[20] = {static_cast<float>(g_sky.src_width), static_cast<float>(g_sky.src_height)};
+    frame[4] = light.fx;
+    frame[5] = light.fy;
+    frame[6] = light.cx;
+    frame[7] = light.cy;
+    g_ctx->UpdateSubresource(g_cb_frame, 0, nullptr, frame, 0, 0);
+    g_ctx->IASetInputLayout(g_layout);
+    UINT stride = sizeof(Vertex), voffset = 0;
+    g_ctx->IASetVertexBuffers(0, 1, &g_sky_vb, &stride, &voffset);
+    if (!g_sky.indices.empty()) {
+        g_ctx->IASetIndexBuffer(g_sky_ib, DXGI_FORMAT_R16_UINT, 0);
+    }
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->VSSetShader(g_vs_main, nullptr, 0);
+    g_ctx->VSSetConstantBuffers(0, 1, &g_cb_frame);
+    g_ctx->PSSetConstantBuffers(0, 1, &g_cb_stages);
+    g_ctx->PSSetSamplers(2, 1, &g_smp_linear);
+    for (const SkyDraw& d : g_sky.draws) {
+        g_ctx->UpdateSubresource(g_cb_stages, 0, nullptr, d.stages, 0, 0);
+        ID3D11ShaderResourceView* sv[4] = {d.srv[0].Get(), d.srv[1].Get(), d.srv[2].Get(), d.srv[3].Get()};
+        g_ctx->PSSetShaderResources(0, 4, sv);
+        ID3D11SamplerState* sp[2] = {d.smp[0].Get() ? d.smp[0].Get() : g_smp_point,
+                                     d.smp[1].Get() ? d.smp[1].Get() : g_smp_point};
+        g_ctx->PSSetSamplers(0, 2, sp);
+        g_ctx->PSSetShader(d.ps ? d.ps : g_ps_gouraud, nullptr, 0);
+        g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+        g_ctx->RSSetState(d.raster ? d.raster : g_raster_quad);
+        if (d.index_count) {
+            g_ctx->DrawIndexed(d.index_count, d.first_index, d.first_vertex);
+        } else {
+            g_ctx->Draw(d.vertex_count, d.first_vertex);
+        }
+    }
+    ID3D11ShaderResourceView* none[4] = {};
+    g_ctx->PSSetShaderResources(0, 4, none);
+    g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    Invalidate();
+    return true;
+}
+
+bool BuildReflection(const DrawState* s, const mw4fx::FrameLight& light) {
+    g_refl.active = false;
+    if (!s || !s->target || !s->target->rtv) {
+        return false;
+    }
+    if (!EnsureReflectTarget(s->target->width, s->target->height) || !g_vs_reflect || !g_refl_layout ||
+        !g_cb_reflect) {
+        return false;
+    }
+    g_refl.built_frame = g_frame;
+    const float water_level = mw4water::WaterLevel();
+    ReflectConstants rc{};
+    const float* zaxis = light.v2w[1];
+    for (int k = 0; k < 3; ++k) {
+        rc.w2v[k][0] = light.east[k];
+        rc.w2v[k][1] = light.up[k];
+        rc.w2v[k][2] = zaxis[k];
+        rc.w2v[k][3] = light.origin[k];
+    }
+    rc.focal[0] = light.fx;
+    rc.focal[1] = light.fy;
+    rc.focal[2] = light.cx;
+    rc.focal[3] = light.cy;
+    rc.size[0] = static_cast<float>(s->target->width);
+    rc.size[1] = static_cast<float>(s->target->height);
+    rc.size[2] = water_level;
+    rc.size[3] = 0.1f;  // near
+    rc.misc[0] = 20000.0f;  // far (linear depth)
+    if (mw4fx::Comparison()) {
+        ShadowView(light, &rc.shadow_view[0][0]);
+    }
+    const float clear[4] = {g_refl_complete.has_fog ? g_refl_complete.fog[0] : 0.04f,
+                            g_refl_complete.has_fog ? g_refl_complete.fog[1] : 0.06f,
+                            g_refl_complete.has_fog ? g_refl_complete.fog[2] : 0.08f, 1.0f};
+    const bool gpu_prof = mw4water::Profile() && ProfileGpuBegin();
+    bool have_sky = false;
+    if (!g_sky.draws.empty() && g_vs_sky_warp && g_ps_sky_warp &&
+        EnsureSkyTarget(g_refl.width, g_refl.height)) {
+        have_sky = RenderSky(light, clear);
+    }
+    // Do not render into the target while its own view is still bound.
+    ID3D11ShaderResourceView* none6 = nullptr;
+    g_ctx->PSSetShaderResources(6, 1, &none6);
+    g_bound.reflection = nullptr;
+    g_ctx->OMSetRenderTargets(1, &g_refl.rtv, g_refl.dsv);
+    SetViewport(g_refl.width, g_refl.height);
+    D3D11_RECT full = {0, 0, static_cast<LONG>(g_refl.width), static_cast<LONG>(g_refl.height)};
+    g_ctx->RSSetScissorRects(1, &full);
+    g_ctx->ClearRenderTargetView(g_refl.rtv, clear);
+    g_ctx->ClearDepthStencilView(g_refl.dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+    const ReflScene& scene = g_refl_complete;
+    if (scene.draws.empty() || scene.vertices.empty()) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        Invalidate();
+        return false;
+    }
+    if (!UploadWholeBuffer(&g_refl_vb, &g_refl_vb_size, D3D11_BIND_VERTEX_BUFFER, scene.vertices.data(),
+                           static_cast<UINT>(scene.vertices.size() * sizeof(ReflVertex))) ||
+        (!scene.indices.empty() &&
+         !UploadWholeBuffer(&g_refl_ib, &g_refl_ib_size, D3D11_BIND_INDEX_BUFFER, scene.indices.data(),
+                            static_cast<UINT>(scene.indices.size() * sizeof(WORD))))) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        Invalidate();
+        return false;
+    }
+    g_ctx->UpdateSubresource(g_cb_reflect, 0, nullptr, &rc, 0, 0);
+    if (have_sky && g_vs_sky_warp && g_ps_sky_warp) {
+        // Warp the current-frame sky backdrop by the reflected camera ray.
+        g_ctx->IASetInputLayout(nullptr);
+        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g_ctx->VSSetShader(g_vs_sky_warp, nullptr, 0);
+        g_ctx->PSSetShader(g_ps_sky_warp, nullptr, 0);
+        g_ctx->VSSetConstantBuffers(3, 1, &g_cb_reflect);
+        g_ctx->PSSetConstantBuffers(3, 1, &g_cb_reflect);
+        g_ctx->PSSetShaderResources(7, 1, &g_sky_target.srv);
+        g_ctx->PSSetSamplers(4, 1, &g_smp_linear);
+        g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+        g_ctx->RSSetState(g_raster_quad);
+        g_ctx->Draw(3, 0);
+        ID3D11ShaderResourceView* none7 = nullptr;
+        g_ctx->PSSetShaderResources(7, 1, &none7);
+    }
+    g_ctx->IASetInputLayout(g_refl_layout);
+    UINT stride = sizeof(ReflVertex), voffset = 0;
+    g_ctx->IASetVertexBuffers(0, 1, &g_refl_vb, &stride, &voffset);
+    if (!scene.indices.empty()) {
+        g_ctx->IASetIndexBuffer(g_refl_ib, DXGI_FORMAT_R16_UINT, 0);
+    }
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->VSSetShader(g_vs_reflect, nullptr, 0);
+    g_ctx->VSSetConstantBuffers(3, 1, &g_cb_reflect);
+    g_ctx->PSSetConstantBuffers(0, 1, &g_cb_stages);
+    if (g_lights.constants) {
+        g_ctx->PSSetConstantBuffers(2, 1, &g_lights.constants);
+    }
+    ID3D11ShaderResourceView* lviews[2] = {g_local.view, g_lights.view};
+    g_ctx->PSSetShaderResources(4, 2, lviews);
+    g_ctx->PSSetSamplers(2, 1, &g_smp_linear);
+    ID3D11SamplerState* dsmp = g_lights.sampler ? g_lights.sampler : g_smp_linear;
+    g_ctx->PSSetSamplers(3, 1, &dsmp);
+    UINT draws = 0;
+    for (const ReflDraw& d : scene.draws) {
+        g_ctx->UpdateSubresource(g_cb_stages, 0, nullptr, d.stages, 0, 0);
+        ID3D11ShaderResourceView* sv[4] = {d.srv[0].Get(), d.srv[1].Get(), d.srv[2].Get(), d.srv[3].Get()};
+        g_ctx->PSSetShaderResources(0, 4, sv);
+        ID3D11SamplerState* sp[2] = {d.smp[0].Get() ? d.smp[0].Get() : g_smp_point,
+                                     d.smp[1].Get() ? d.smp[1].Get() : g_smp_point};
+        g_ctx->PSSetSamplers(0, 2, sp);
+        g_ctx->PSSetShader(d.ps ? d.ps : g_ps_gouraud, nullptr, 0);
+        g_ctx->OMSetBlendState(d.blend ? d.blend : g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(d.depth ? d.depth : g_depth_off, 0);
+        g_ctx->RSSetState(ReflectRasterFor(d.cull, d.fill));
+        if (d.index_count) {
+            g_ctx->DrawIndexed(d.index_count, d.first_index, d.first_vertex);
+        } else {
+            g_ctx->Draw(d.vertex_count, d.first_vertex);
+        }
+        ++draws;
+    }
+    // Keep t4/t5 (the local sun and light shadow maps) bound for any main
+    // draw later in this frame; only the stage/reflection slots are cleared.
+    ID3D11ShaderResourceView* none[4] = {};
+    g_ctx->PSSetShaderResources(0, 4, none);
+    g_ctx->PSSetShaderResources(6, 2, none);
+    g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    Invalidate();
+    g_refl.active = true;
+    if (gpu_prof) ProfileGpuEnd();
+    static int logged = 0;
+    if (mw4water::Logging() && logged < 4) {
+        ++logged;
+        Log("water: reflection pass frame %u: %u draws, %zu vertices, %zu indices, level %.2f, %ux%u\n",
+            g_frame, draws, scene.vertices.size(), scene.indices.size(), water_level, g_refl.width, g_refl.height);
+    }
+    return true;
+}
+
 bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool headlamp, bool foliage, bool amplified,
-                const Vertex* vertices, DWORD vertex_count, const WORD* indices, DWORD index_count, int& coverage) {
+                bool water, const Vertex* vertices, DWORD vertex_count, const WORD* indices, DWORD index_count,
+                int& coverage) {
     GpuTexture* rt = s->target;
     *into_twin = false;
     if (!rt || !rt->rtv) {
@@ -2949,9 +3758,14 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
                        std::any_of(vertices, vertices + vertex_count, [](const Vertex& v) {
                            return v.u >= .75f && v.u <= 1 && v.v >= 0 && v.v < .5f;
                        });
-    const bool lit = (g_draw_lit || ground || blob || headlamp || foliage || amplified || smoke) && mw4fx::GetFrameLight(&light);
-    const bool projected = lit && light.fx != 0 && light.fy != 0;
-    const bool compare = projected && mw4fx::Comparison() && mw4hdtex::Enhanced() &&
+    const bool have_light = mw4fx::GetFrameLight(&light);
+    const bool have_projection = have_light && light.fx != 0 && light.fy != 0;
+    const bool lit = (g_draw_lit || ground || blob || headlamp || foliage || amplified || smoke) && have_light;
+    const bool projected = lit && have_projection;
+    // Water needs the camera projection for its Fresnel view vector and
+    // highlights, even though it is not one of the lit model/terrain draws.
+    const bool water_lit = water && have_projection;
+    const bool compare = (projected || water_lit) && mw4fx::Comparison() && mw4hdtex::Enhanced() &&
                          (!s->viewport.dwWidth || s->viewport.dwWidth >= rt->width / 2);
     const bool shadows = compare && BuildLocalShadow();
     const bool local = compare && BuildLightShadows();
@@ -2999,7 +3813,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         g_bound.raster = nullptr;
     }
     float frame[20] = {static_cast<float>(rt->width), static_cast<float>(rt->height)};
-    if (projected) {
+    if (projected || water_lit) {
         frame[4] = light.fx;
         frame[5] = light.fy;
         frame[6] = light.cx;
@@ -3058,6 +3872,9 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         float cone[mw4fx::kMaxLocalLights][4];
         float sun_map[4][4];
         int light_tile[3][4];
+        float water0[4];
+        float water1[4];
+        float water2[4];
     } c{};
     static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
@@ -3269,6 +4086,67 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
             }
         }
     }
+    if (water) {
+        c.water0[2] = 0.05f;  // Fresnel base: keep the blue water under the eye
+        c.water0[3] = 5.0f;   // Fresnel power: stronger mirror toward the horizon
+        c.water1[0] = 0.03f * mw4water::Strength();
+        c.water1[1] = 1.0f * mw4water::Strength();
+        c.water2[0] = rt->width ? 1.0f / rt->width : 0.0f;
+        c.water2[1] = rt->height ? 1.0f / rt->height : 0.0f;
+        c.water2[2] = mw4water::WaterLevel();
+        c.water2[3] = static_cast<float>(g_frame);
+        if (mw4fx::Reflections() && mw4water::WaterLevelKnown() && g_refl.active &&
+            g_refl.built_frame == g_frame && g_refl.srv && have_light) {
+            c.water0[0] = 1.0f;
+            c.water0[1] = mw4water::Strength();
+            memcpy(c.lsun, light.to_sun, sizeof(float) * 3);
+            c.lsun[3] = 0.0f;
+            memcpy(c.lcol, light.sun, sizeof(float) * 3);
+            c.lcol[3] = light.shadow;
+            memcpy(c.lamb, light.ambient, sizeof(float) * 3);
+            c.lamb[3] = 0.0f;
+            memcpy(c.lskin, light.up, sizeof(float) * 3);
+            c.lskin[3] = 0.0f;
+            mw4fx::PointLight pts[mw4fx::kMaxLocalLights];
+            const int np = mw4fx::GetPointLights(pts, false);
+            c.lrelief[2] = static_cast<float>(np);
+            for (int q = 0; q < np; ++q) {
+                memcpy(c.lpt[2 * q], pts[q].pos, sizeof(float) * 3);
+                c.lpt[2 * q][3] = pts[q].outer;
+                memcpy(c.lpt[2 * q + 1], pts[q].color, sizeof(float) * 3);
+                c.lpt[2 * q + 1][3] = pts[q].inner;
+                memcpy(c.cone[q], pts[q].axis, sizeof(float) * 3);
+                c.cone[q][3] = pts[q].cutoff;
+                if (local) {
+                    for (int j = 0; j < mw4fx::kMaxLocalLights; ++j)
+                        if (g_lights.ids[j] == pts[q].id) c.light_tile[q / 4][q % 4] = j + 1;
+                }
+            }
+            // The sun glint also respects the game's terrain shadow map.
+            if (light.shm_on) {
+                ID3D11ShaderResourceView* sv = mw4fx::ShadowMapView();
+                UINT sw = 0, sh = 0;
+                mw4fx::ShadowMapSize(&sw, &sh);
+                if (sv && sw && sh) {
+                    memcpy(c.lsm[0], light.shm, sizeof(float) * 4);
+                    memcpy(c.lsm[1], light.v2w[0], sizeof(float) * 4);
+                    memcpy(c.lsm[2], light.v2w[1], sizeof(float) * 4);
+                    c.lsm[3][0] = 1.0f;
+                    c.lsm[3][1] = light.cell;
+                    c.lsm[3][2] = 1.0f / sw;
+                    c.lsm[3][3] = 1.0f / sh;
+                    if (g_bound.shadow_map != sv) {
+                        g_ctx->PSSetShaderResources(3, 1, &sv);
+                        g_ctx->PSSetSamplers(2, 1, &g_smp_linear);
+                        g_bound.shadow_map = sv;
+                    }
+                }
+            }
+        }
+    }
+    if (mw4water::Tint() && water) {
+        c.misc2[3] = 8;  // diagnostic: every detected water surface bright blue
+    }
     ID3D11BlendState* blend = c.misc2[0] ? g_blend_a2c : BlendFor(*s);
     if (blend != g_bound.blend) {
         g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
@@ -3337,6 +4215,11 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
             g_bound.smp[stage] = smp;
         }
     }
+    if (water && c.water0[0] > 0.5f && g_refl.srv && g_bound.reflection != g_refl.srv) {
+        g_ctx->PSSetShaderResources(6, 1, &g_refl.srv);
+        g_ctx->PSSetSamplers(4, 1, &g_smp_linear);
+        g_bound.reflection = g_refl.srv;
+    }
     return true;
 }
 
@@ -3387,7 +4270,8 @@ bool RenderInit() {
     g_cb_frame = MakeConstantBuffer(sizeof(g_bound.frame));
     g_cb_stages = MakeConstantBuffer(sizeof(g_bound.stages));
     g_cb_quad = MakeConstantBuffer(sizeof(QuadConstants));
-    if (!g_cb_frame || !g_cb_stages || !g_cb_quad ||
+    g_cb_reflect = MakeConstantBuffer(sizeof(ReflectConstants));
+    if (!g_cb_frame || !g_cb_stages || !g_cb_quad || !g_cb_reflect ||
         !MakeRing(D3D11_BIND_VERTEX_BUFFER, 4 << 20, &g_vb, &g_vb_size) ||
         !MakeRing(D3D11_BIND_INDEX_BUFFER, 1 << 20, &g_ib, &g_ib_size) || !CreateFixedStates()) {
         Log("d3d11: resource setup failed\n");
@@ -4173,7 +5057,7 @@ static void FinishTerrainLights() {
         if (!beam.covered || beam.covered >= batch.triangles.size()) continue;
         bool twin = false;
         int coverage = 0;
-        if (ApplyState(&beam.state, &twin, false, false, true, false, false,
+        if (ApplyState(&beam.state, &twin, false, false, true, false, false, false,
                        beam.samples, 2, nullptr, 0, coverage) && coverage == i + 1 &&
             SubmitVertices(batch.projected.data(), static_cast<DWORD>(batch.projected.size()),
                            nullptr, 0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)) {
@@ -4287,6 +5171,170 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
         }
     }
     flat_2d = flat_2d || covers_screen;
+    // Water recognition: the game's water surface triangles carry the water
+    // textures (water_keys.h / water_pack.h) and lie on a horizontal plane at
+    // the map's water level. The plane fallback recognises tiles of the same
+    // surface even when the texture ducked recognition (a tone-matched copy).
+    const bool water_view = mw4ddraw::ShellMode() == 0 && s->target && s->depth &&
+                            s->rs[D3DRENDERSTATE_ZENABLE] &&
+                            (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2);
+    const unsigned water_k0 = s->texture[0] ? s->texture[0]->water_kind : 0;
+    const unsigned water_k1 = s->texture[1] ? s->texture[1]->water_kind : 0;
+    mw4fx::FrameLight water_cam{};
+    const bool have_water_cam = water_view && mw4fx::GetFrameLight(&water_cam) && water_cam.fx != 0 &&
+                                water_cam.fy != 0;
+    auto world_of = [](const Vertex& v, const mw4fx::FrameLight& fl, float z, float* out) {
+        const float vp[3] = {(v.x - fl.cx) * z / fl.fx, (v.y - fl.cy) * z / fl.fy, z};
+        out[0] = fl.v2w[0][0] * vp[0] + fl.v2w[0][1] * vp[1] + fl.v2w[0][2] * vp[2] + fl.v2w[0][3];
+        out[1] = fl.v2w_y[0] * vp[0] + fl.v2w_y[1] * vp[1] + fl.v2w_y[2] * vp[2] + fl.v2w_y[3];
+        out[2] = fl.v2w[1][0] * vp[0] + fl.v2w[1][1] * vp[1] + fl.v2w[1][2] * vp[2] + fl.v2w[1][3];
+        return _finite(out[0]) && _finite(out[1]) && _finite(out[2]);
+    };
+    bool water_draw = false;
+    bool water_seen_here = false;
+    const bool water_state = s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+                             s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_SRCALPHA &&
+                             s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_INVSRCALPHA &&
+                             !s->rs[D3DRENDERSTATE_ZWRITEENABLE] && s->rs[D3DRENDERSTATE_ALPHATESTENABLE];
+    if (water_view && !flat_2d && have_water_cam && water_state &&
+        (topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+         topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)) {
+        const Vertex* dv = static_cast<const Vertex*>(data);
+        const DWORD count = indices ? index_count : vertex_count;
+        const bool strip = topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+        const bool recognised = (water_k0 || water_k1) != 0;
+        // Plane fallback also for a tone-matched water copy the pack did not
+        // recognise (a single 64x64 tile triangle, indexed or not).
+        const bool fallback = !recognised && count == 3 && s->texture[0] &&
+                              s->texture[0]->width == 64 && s->texture[0]->height == 64;
+        if ((recognised || fallback) && count >= 3 && (strip || count % 3 == 0)) {
+            const bool known = mw4water::WaterLevelKnown();
+            const float want = mw4water::WaterLevel();
+            const float plane_tol = 0.25f;
+            // The camera matrix used to unproject the water vertices is the
+            // frame's lit-mesh camera; in the cockpit it can lag the water's
+            // own transform by a frame while the view pitches (one-frame
+            // head/aim smoothing). That rotates a horizontal triangle about
+            // the eye: its average y shifts with distance (up to ~1 unit on
+            // far water), which used to flip the plane check and whole water
+            // reflection off every few frames while nodding. Fit the
+            // triangle's plane and evaluate it under the eye instead: the
+            // rotation's height error vanishes at the camera position.
+            const double cam_x = water_cam.v2w[0][3];
+            const double cam_z = water_cam.v2w[1][3];
+            constexpr double kMaxWaterSlope = 0.05;  // ~2.9 degrees
+            bool saw = false, all_water = true, bad = false;
+            const DWORD step = strip ? 1 : 3;
+            for (DWORD i = 0; i + 2 < count && !bad; i += step) {
+                DWORD ia = indices ? indices[i] : i;
+                DWORD ib = indices ? indices[i + 1] : i + 1;
+                DWORD ic = indices ? indices[i + 2] : i + 2;
+                if (ia >= vertex_count || ib >= vertex_count || ic >= vertex_count) {
+                    bad = true;
+                    break;
+                }
+                if (strip && (i & 1)) {
+                    std::swap(ib, ic);
+                }
+                const DWORD ix[3] = {ia, ib, ic};
+                float w[3][3];
+                float minx = 1e30f, maxx = -1e30f, minz = 1e30f, maxz = -1e30f;
+                bool ok = true;
+                for (int k = 0; k < 3; ++k) {
+                    const Vertex& v = dv[ix[k]];
+                    ok = ok && v.rhw > 1e-8f && v.rhw < 1e8f && world_of(v, water_cam, 1.0f / v.rhw, w[k]);
+                    if (ok) {
+                        minx = (std::min)(minx, w[k][0]);
+                        maxx = (std::max)(maxx, w[k][0]);
+                        minz = (std::min)(minz, w[k][2]);
+                        maxz = (std::max)(maxz, w[k][2]);
+                    }
+                }
+                if (!ok) {
+                    bad = true;
+                    break;
+                }
+                const float span = (std::max)(maxx - minx, maxz - minz);
+                if (span < 1e-4f) {
+                    continue;  // fully clipped/degenerate triangle
+                }
+                const double x1 = w[0][0], y1 = w[0][1], z1 = w[0][2];
+                const double dx2 = w[1][0] - x1, dy2 = w[1][1] - y1, dz2 = w[1][2] - z1;
+                const double dx3 = w[2][0] - x1, dy3 = w[2][1] - y1, dz3 = w[2][2] - z1;
+                const double det = dx2 * dz3 - dx3 * dz2;
+                if (fabs(det) <= 1e-6 * span * span) {
+                    continue;  // edge-on sliver: no stable plane
+                }
+                const double a = (dy2 * dz3 - dy3 * dz2) / det;
+                const double b = (dx2 * dy3 - dx3 * dy2) / det;
+                if (sqrt(a * a + b * b) > kMaxWaterSlope) {
+                    // Sloped geometry wearing a water texture is never the
+                    // horizontal surface.
+                    if (recognised) {
+                        bad = true;
+                        break;
+                    }
+                    continue;
+                }
+                const float level = static_cast<float>(y1 + a * (cam_x - x1) + b * (cam_z - z1));
+                if (!(level == level) || level <= -1e5f || level >= 1e5f) {
+                    if (recognised) {
+                        bad = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (recognised) {
+                    mw4water::NoteWaterTile(level, span * span);
+                    saw = true;
+                    if (!(known && fabsf(level - want) <= plane_tol)) {
+                        all_water = false;
+                    }
+                } else {
+                    if (span > 200.0f || (!known && span < 10.0f)) {
+                        continue;
+                    }
+                    const bool on_plane = known && fabsf(level - want) <= plane_tol;
+                    mw4water::NoteWaterTile(level, span * span);
+                    saw = true;
+                    if (!on_plane) {
+                        all_water = false;
+                    }
+                }
+            }
+            if (!bad && saw) {
+                water_seen_here = true;
+                water_draw = all_water && known;
+            }
+        }
+    }
+    if (water_seen_here) {
+        g_water_seen = true;
+    }
+    g_water_draw = water_draw;
+    if (mw4water::Logging() && water_draw) {
+        static int logged = 0;
+        if (logged < 6) {
+            ++logged;
+            const Vertex* dv = static_cast<const Vertex*>(data);
+            Log("water: draw frame %u kind %u/%u tex %ux%u/%ux%u state blend %d %lu/%lu z %d/%d/%lu test %d, "
+                "level %.2f known %d, %lu v %lu idx, level now %.3f\n",
+                g_frame, water_k0, water_k1, s->texture[0] ? s->texture[0]->width : 0,
+                s->texture[0] ? s->texture[0]->height : 0, s->texture[1] ? s->texture[1]->width : 0,
+                s->texture[1] ? s->texture[1]->height : 0, s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] ? 1 : 0,
+                s->rs[D3DRENDERSTATE_SRCBLEND], s->rs[D3DRENDERSTATE_DESTBLEND],
+                s->rs[D3DRENDERSTATE_ZENABLE] ? 1 : 0, s->rs[D3DRENDERSTATE_ZWRITEENABLE] ? 1 : 0,
+                s->rs[D3DRENDERSTATE_ZFUNC], s->rs[D3DRENDERSTATE_ALPHATESTENABLE] ? 1 : 0,
+                mw4water::WaterLevel(), mw4water::WaterLevelKnown() ? 1 : 0, vertex_count, index_count,
+                mw4water::WaterLevel());
+            if (have_water_cam && vertex_count > 0) {
+                float w[3] = {};
+                if (dv[0].rhw > 1e-8f) world_of(dv[0], water_cam, 1.0f / dv[0].rhw, w);
+                Log("water:   v0 %.1f %.1f z %.4f rhw %.5f uv %.3f %.3f diff %08lX world %.2f %.2f %.2f\n",
+                    dv[0].x, dv[0].y, dv[0].z, dv[0].rhw, dv[0].u, dv[0].v, dv[0].diffuse, w[0], w[1], w[2]);
+            }
+        }
+    }
     // Per-pixel lighting (issue #71): a mission draw of opaque models
     // (cut-outs such as foliage cards keep the game's light) whose vertices
     // carry normals (effects.cpp put them in the specular colour); checked
@@ -4318,6 +5366,28 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
                               offsetof(Vertex, specular), vertex_count);
     }
     const Vertex* tv = static_cast<const Vertex*>(data);
+    // Positive sky identification. The game's sky is one or more large
+    // opaque, unblended, untested textured panels (a 256x256 sky sheet,
+    // ALWAYS depth, no depth write, often a 3D-tilted mesh with varying
+    // rhw). Interface quads are small alpha-blended sprites, never a large
+    // opaque ALWAYS-depth backdrop. A sky panel is kept at virtual far
+    // distance along its view rays so the mirrored camera places it behind
+    // the reflected world. Non-sky geometry is captured only when it
+    // depth-tests, as before.
+    bool sky_draw = false;
+    if (mw4ddraw::ShellMode() == 0 && s->target && s->texture[0] && s->texture[0]->width >= 128 &&
+        topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && vertex_count >= 3 && vertex_count <= 64 &&
+        s->rs[D3DRENDERSTATE_ZFUNC] == D3DCMP_ALWAYS && !s->rs[D3DRENDERSTATE_ZWRITEENABLE] &&
+        !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && !s->rs[D3DRENDERSTATE_ALPHATESTENABLE]) {
+        float x0 = tv[0].x, x1 = tv[0].x, y0 = tv[0].y, y1 = tv[0].y;
+        for (DWORD i = 1; i < vertex_count; ++i) {
+            x0 = (std::min)(x0, tv[i].x); x1 = (std::max)(x1, tv[i].x);
+            y0 = (std::min)(y0, tv[i].y); y1 = (std::max)(y1, tv[i].y);
+        }
+        const float area = (x1 - x0) * (y1 - y0) /
+                           (static_cast<float>(s->target->width) * s->target->height);
+        sky_draw = (x1 - x0) >= 0.75f * s->target->width || area >= 0.05f;
+    }
     if (mw4hdtex::LightFit() && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->depth &&
         s->rs[D3DRENDERSTATE_ZENABLE] && mw4ddraw::ShellMode() == 0) {
         LightFitDraw(s, tv, vertex_count, indices, index_count);
@@ -4491,9 +5561,187 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
                        s->target && (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2) &&
                        (unit || g_draw_lit || (surface && surface->hd_file)) &&
                        mw4fx::IdentifyCasters(static_cast<const BYTE*>(data), sizeof(Vertex), vertex_count, !unit);
+    if (water_draw && mw4fx::Reflections() && g_refl_prev_water && mw4water::WaterLevelKnown() &&
+        g_refl.built_frame != g_frame && !g_refl_complete.draws.empty()) {
+        mw4fx::FrameLight rl{};
+        if (mw4fx::GetFrameLight(&rl) && rl.fx != 0 && rl.fy != 0) {
+            const bool prof = mw4water::Profile();
+            const double p0 = prof ? ProfNowMs() : 0.0;
+            BuildReflection(s, rl);
+            if (prof) {
+                g_prof_reflect_ms += ProfNowMs() - p0;
+            }
+        }
+    }
     int coverage = 0;
     const bool applied = ApplyState(s, &into_twin, ground, blob, headlamp, foliage, model && unit && !g_draw_lit,
-                                    tv, vertex_count, indices, index_count, coverage);
+                                    water_draw, tv, vertex_count, indices, index_count, coverage);
+    // Keep this frame's main-view draws for the next frame's mirrored scene
+    // (one frame of latency, like the local shadows). Water itself, 2D
+    // overlays and interface icons are left out; sky backgrounds are kept.
+    // Nothing is captured while no water has been visible: dry maps pay no
+    // capture cost, and the buffers keep their storage across frames.
+    bool profile_capture = false;
+    double capture_start = 0.0;
+    if (applied && mw4fx::Reflections() && g_refl_prev_water && mw4ddraw::ShellMode() == 0 &&
+        !water_draw && !water_seen_here && s->target && s->depth &&
+        (s->rs[D3DRENDERSTATE_ZENABLE] || sky_draw) && !g_flat_icon &&
+        topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && !blob &&
+        (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2) &&
+        g_refl_capturing.draws.size() < 1400 && vertex_count <= 65535 && index_count <= 65535) {
+        if (mw4water::Profile()) {
+            profile_capture = true;
+            capture_start = ProfNowMs();
+        }
+        const bool sky = sky_draw;
+        if (sky) {
+            // Capture the current frame's sky panels as screen-space draws
+            // for this frame's reflection warp; they are not part of the
+            // previous-frame world scene.
+            if (g_sky.draws.size() < 64 && vertex_count <= 4096 && index_count <= 4096) {
+                bool valid = indices ? (index_count >= 3 && index_count % 3 == 0)
+                                     : (vertex_count >= 3 && vertex_count % 3 == 0);
+                if (indices && valid) {
+                    for (DWORD i = 0; i < index_count; ++i) {
+                        if (indices[i] >= vertex_count) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if (valid) {
+                    const size_t vbase = g_sky.vertices.size();
+                    const size_t ibase = g_sky.indices.size();
+                    if (vbase + vertex_count <= 65536 && ibase + index_count <= 65536) {
+                        g_sky.vertices.insert(g_sky.vertices.end(), tv, tv + vertex_count);
+                        if (indices && index_count) {
+                            g_sky.indices.insert(g_sky.indices.end(), indices, indices + index_count);
+                        }
+                        if (!g_sky.src_width) {
+                            g_sky.src_width = s->target->width;
+                            g_sky.src_height = s->target->height;
+                        }
+                        SkyDraw d{};
+                        d.first_vertex = static_cast<UINT>(vbase);
+                        d.vertex_count = vertex_count;
+                        d.first_index = static_cast<UINT>(ibase);
+                        d.index_count = index_count;
+                        memcpy(d.stages, g_bound.stages, sizeof(d.stages));
+                        d.srv[0] = g_bound.srv[0];
+                        d.srv[1] = g_bound.srv[1];
+                        d.srv[2] = g_bound.normal;
+                        d.srv[3] = g_bound.shadow_map;
+                        d.smp[0] = g_bound.smp[0];
+                        d.smp[1] = g_bound.smp[1];
+                        d.ps = g_bound.ps;
+                        d.raster = g_bound.raster;
+                        d.cull = static_cast<unsigned char>(s->rs[D3DRENDERSTATE_CULLMODE]);
+                        d.fill = static_cast<unsigned char>(s->rs[D3DRENDERSTATE_FILLMODE]);
+                        g_sky.draws.push_back(d);
+                        if (mw4water::Logging()) {
+                            static bool logged_sky = false;
+                            if (!logged_sky) {
+                                logged_sky = true;
+                                Log("water: sky background %lu vertices, %lu indices, %ux%u, z %.4f rhw %.4f\n",
+                                    vertex_count, index_count, s->texture[0]->width, s->texture[0]->height,
+                                    tv[0].z, tv[0].rhw);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!flat_2d) {
+            mw4fx::FrameLight fl{};
+            if (mw4fx::GetFrameLight(&fl) && fl.fx != 0 && fl.fy != 0) {
+                const size_t vbase = g_refl_capturing.vertices.size();
+                const size_t ibase = g_refl_capturing.indices.size();
+                if (vbase + vertex_count <= 262144 && ibase + index_count <= 786432) {
+                    bool valid = (!indices && vertex_count % 3 == 0) || (indices && index_count % 3 == 0);
+                    if (indices && valid) {
+                        for (DWORD i = 0; i < index_count; ++i) {
+                            if (indices[i] >= vertex_count) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (valid) {
+                        g_refl_capturing.vertices.resize(vbase + vertex_count);
+                        for (DWORD i = 0; i < vertex_count; ++i) {
+                            const Vertex& v = tv[i];
+                            ReflVertex& rv = g_refl_capturing.vertices[vbase + i];
+                            memset(&rv, 0, sizeof(rv));
+                            const float z = v.rhw > 1e-8f && v.rhw < 0.5f ? 1.0f / v.rhw : 0.0f;
+                            if (!(z > 0.0f)) {
+                                valid = false;
+                                break;
+                            }
+                            float w[3];
+                            if (!world_of(v, fl, z, w)) {
+                                valid = false;
+                                break;
+                            }
+                            rv.pos[0] = w[0];
+                            rv.pos[1] = w[1];
+                            rv.pos[2] = w[2];
+                            rv.diffuse = v.diffuse;
+                            rv.specular = v.specular;
+                            rv.u = v.u;
+                            rv.v = v.v;
+                            // Marked vertices carry a view-space normal in the
+                            // specular colour (effects.cpp). Decode it to world.
+                            const DWORD argb = v.diffuse, spec = v.specular;
+                            if ((argb >> 24) >= 0x80 && (argb >> 24) <= 0xFE) {
+                                const float ex = ((spec >> 16) & 255) / 127.5f - 1.0f;
+                                const float ey = ((spec >> 8) & 255) / 127.5f - 1.0f;
+                                const float ez = (spec & 255) / 127.5f - 1.0f;
+                                if (ex * ex + ey * ey + ez * ez < 1.69f) {
+                                    const float* za = fl.v2w[1];
+                                    rv.normal[0] = fl.east[0] * ex + fl.east[1] * ey + fl.east[2] * ez;
+                                    rv.normal[1] = fl.up[0] * ex + fl.up[1] * ey + fl.up[2] * ez;
+                                    rv.normal[2] = za[0] * ex + za[1] * ey + za[2] * ez;
+                                    rv.pos[3] = 1.0f;
+                                }
+                            }
+                        }
+                        if (!valid) {
+                            g_refl_capturing.vertices.resize(vbase);
+                        } else {
+                            if (indices && index_count) {
+                                g_refl_capturing.indices.insert(g_refl_capturing.indices.end(), indices,
+                                                                indices + index_count);
+                            }
+                            ReflDraw d{};
+                            d.first_vertex = static_cast<UINT>(vbase);
+                            d.vertex_count = vertex_count;
+                            d.first_index = static_cast<UINT>(ibase);
+                            d.index_count = index_count;
+                            memcpy(d.stages, g_bound.stages, sizeof(d.stages));
+                            d.srv[0] = g_bound.srv[0];
+                            d.srv[1] = g_bound.srv[1];
+                            d.srv[2] = g_bound.normal;
+                            d.srv[3] = g_bound.shadow_map;
+                            d.smp[0] = g_bound.smp[0];
+                            d.smp[1] = g_bound.smp[1];
+                            d.ps = g_bound.ps;
+                            d.blend = BlendFor(*s);
+                            d.depth = g_bound.depth;
+                            d.cull = static_cast<unsigned char>(s->rs[D3DRENDERSTATE_CULLMODE]);
+                            d.fill = static_cast<unsigned char>(s->rs[D3DRENDERSTATE_FILLMODE]);
+                            if (!g_refl_capturing.has_fog) {
+                                memcpy(g_refl_capturing.fog, d.stages + 80, sizeof(float) * 4);
+                                g_refl_capturing.has_fog = true;
+                            }
+                            g_refl_capturing.draws.push_back(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (profile_capture) {
+        g_prof_capture_ms += ProfNowMs() - capture_start;
+    }
     g_shadow_srv = nullptr;
     g_flat_icon = false;
     if (!applied) {
@@ -4741,6 +5989,16 @@ void DrawLine(GpuTexture* dst, const RECT& clip, float x0, float y0, float x1, f
 }
 
 HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
+    if (mw4water::Profile()) ProfilePresent(g_refl_prev_water || g_water_seen);
+    mw4water::EndFrame();
+    g_refl_prev_water = g_water_seen;
+    g_water_seen = false;
+    std::swap(g_refl_complete, g_refl_capturing);
+    g_refl_capturing.Clear();
+    g_sky.Clear();
+    if (mw4ddraw::ShellMode() != 0) {
+        g_refl_complete.Clear();
+    }
     ++g_frame;
     g_beam_ground.Reset();
     // OnPresent has just completed the camera for the captured draws.

@@ -1525,11 +1525,38 @@ void OnUpload(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int
 namespace {
 void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int bpp) {
     Init();
+    const int w = rect.right - rect.left;
+    const int h = rect.bottom - rect.top;
+    uint64_t level0_key = 0;
+    bool have_level0_key = false;
+    if (level == 0 && w > 0 && h > 0) {
+        if (rect.left == 0 && rect.top == 0 && w == static_cast<int>(t->width) &&
+            h == static_cast<int>(t->height)) {
+            // Hash the picture once; the pack lookup below reuses this key.
+            level0_key = HdKey(bgra, w, h, w * 4);
+            have_level0_key = true;
+            mw4water::NoteUpload(t, level0_key);
+        } else {
+            // A partial upload replaces part of the picture: it is no longer
+            // known to be the water picture this texture held before.
+            mw4water::ClearTexture(t);
+            if (mw4water::Logging()) {
+                const uint64_t key0 = HdKey(bgra, w, h, w * 4);
+                const unsigned char kind = mw4water::FindKey(key0);
+                if (kind) {
+                    static int partial_logged = 0;
+                    if (partial_logged++ < 20) {
+                        Log("water: partial upload key %016llx kind %u into %ux%u at %ld,%ld %dx%d\n", key0,
+                            kind, t->width, t->height, rect.left, rect.top, w, h);
+                    }
+                    t->water_kind = kind;
+                }
+            }
+        }
+    }
     if (!g_pack && !g_dump) {
         return;
     }
-    const int w = rect.right - rect.left;
-    const int h = rect.bottom - rect.top;
     if (Traced(t)) {
         // [debug] tex_dump: what replaces the 'Mech shadow mask's picture.
         static int n = 0;
@@ -1559,7 +1586,7 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
         return;
     }
     ++g_uploads;
-    const uint64_t key = HdKey(bgra, w, h, w * 4);
+    const uint64_t key = have_level0_key ? level0_key : HdKey(bgra, w, h, w * 4);
     int amin = 255, amax = 0;
     const uint64_t akey = AlphaKey(bgra, w, h, w * 4, &amin, &amax);
     if (amax == 0) {
@@ -1572,6 +1599,12 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
         return;
     }
     const IndexEntry* found = g_pack ? Find(key, akey, amax - amin <= 3) : nullptr;
+    if (found) {
+        const unsigned char water = mw4water::FindPackFile(found->file.c_str());
+        if (water) {
+            t->water_kind = water;
+        }
+    }
     // A composited terrain tile is opaque and is no picture of the pack. The
     // pack's pictures (its terrain pages, trees) come here when their key
     // misses (a pilot's changed tone, 2026-12-08): the signature search runs
@@ -1733,6 +1766,10 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
             }
         }
         if (sm.entry) {
+            const unsigned char water = mw4water::FindPackFile(sm.entry->file.c_str());
+            if (water) {
+                t->water_kind = water;
+            }
             const uint64_t file_key = NameKey(sm.entry->file);
             NoteMapPage(file_key);
             if (!(t->hd && t->hd_key == file_key)) {
@@ -1791,8 +1828,11 @@ void OnChanged(GpuTexture* t, UINT level) {
     if (Traced(t)) {
         Log("trace: shadow mask written directly, level %u\n", level);
     }
-    if (level == 0 && t->hd) {
-        Unuse(t);
+    if (level == 0) {
+        mw4water::ClearTexture(t);
+        if (t->hd) {
+            Unuse(t);
+        }
     }
 }
 
@@ -1800,6 +1840,7 @@ void OnRelease(GpuTexture* t) {
     if (Traced(t)) {
         Log("trace: shadow mask texture released\n");
     }
+    mw4water::ClearTexture(t);
     Unuse(t);
 }
 

@@ -56,7 +56,9 @@ bool g_light_views = false; // [debug] light_views: Ctrl+Shift+F9 cycles diagnos
 int g_debug_view = 0;
 long g_resid_meshes = 0, g_resid_failed = 0;  // the other light's runs (ComputeResiduals)
 bool g_f9_down = false;
+bool g_f8_down = false;
 bool g_comparison = true;  // Ctrl+F9, remembered across Ctrl+F10 switches
+bool g_refl_comparison = true;  // Ctrl+F8: water reflections on/off (remembered across F10)
 float g_strength = 0.6f;    // [graphics] lighting_strength
 float g_relief = 1.0f;      // [graphics] lighting_relief
 float g_specular = 1.0f;    // [graphics] lighting_specular
@@ -1118,6 +1120,10 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
                 }
                 g_frame.v2w[q][3] = -(r[0][a] * v0[0] + r[1][a] * v0[1] + r[2][a] * v0[2]);
             }
+            for (int k = 0; k < 3; ++k) {
+                g_frame.v2w_y[k] = r[k][1];
+            }
+            g_frame.v2w_y[3] = -(r[0][1] * v0[0] + r[1][1] * v0[1] + r[2][1] * v0[2]);
             g_frame.shm_on = g_shm.srv != nullptr;
             if (g_frame.shm_on) {
                 g_frame.shm[0] = g_shm.nx * g_shm.size_x - g_shm.org_x;
@@ -2228,6 +2234,7 @@ bool Lighting() { return g_lighting && g_shown; }
 float Relief() { return g_relief; }
 bool Comparison() { return Lighting() && g_comparison && !DebugView(); }
 float Specular() { return Comparison() ? g_specular : 0.0f; }
+bool Reflections() { return mw4water::Enabled() && g_shown && g_refl_comparison; }
 
 bool IdentifyCasters(const BYTE* vertices, UINT stride, DWORD count, bool structure) {
     if (g_mesh_keys.empty()) return false;
@@ -2460,6 +2467,7 @@ static void ComparisonBadge(mw4d3d11::GpuTexture* frame, const RECT& area, const
 
 void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
     Init();
+    mw4water::Start();
     ResetWritten();
     g_mesh_keys.clear();
     g_known_casters.swap(g_seen_casters);
@@ -2484,10 +2492,14 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
                       (!g_need_ctrl || (GetAsyncKeyState(VK_CONTROL) & 0x8000));
     bool requested = false;
     bool compare_requested = false;
+    bool reflections_requested = false;
     if (g_automation) {
         const std::wstring comparison = GameDir() + L"mw4hook-comparison.req";
         compare_requested = GetFileAttributesW(comparison.c_str()) != INVALID_FILE_ATTRIBUTES &&
                             DeleteFileW(comparison.c_str());
+        const std::wstring rq = GameDir() + L"mw4hook-reflections.req";
+        reflections_requested = GetFileAttributesW(rq.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                                DeleteFileW(rq.c_str());
         // With the textures linked, their request file switches the look too.
         for (const wchar_t* name : {L"mw4hook-effects.req", L"mw4hook-hdtex.req"}) {
             if (!textures && wcscmp(name, L"mw4hook-hdtex.req") == 0) {
@@ -2516,12 +2528,22 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
         }
     }
     g_f9_down = f9;
+    const bool f8 = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F8) & 0x8000) &&
+                    (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+    if ((f8 && !g_f8_down) || reflections_requested) {
+        g_refl_comparison = !g_refl_comparison;
+        Log("water: Ctrl+F8 reflections %s\n", Reflections() ? "on" : "off");
+    }
+    g_f8_down = f8;
     if ((down && !g_key_down) || requested) {
         g_shown = !g_shown;
         g_badge_until = GetTickCount() + 2500;
         Log("effects: %s\n", g_shown ? "on" : "off (the original look)");
     }
     g_key_down = down;
+    if (mw4ddraw::ShellMode() != 0) {
+        mw4water::ResetMission();
+    }
     if (textures) {
         mw4hdtex::FollowLook(g_shown);
     }

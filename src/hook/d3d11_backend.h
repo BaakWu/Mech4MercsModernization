@@ -99,6 +99,10 @@ struct GpuTexture {
     // signature): the copy is drawn as gain * colour ^ gamma to match.
     float hd_gain = 1.0f;
     float hd_gamma = 1.0f;
+    // The upload key (HdKey of level 0) and its water kind (water_keys.h;
+    // 0 = not a water texture). Set by hdtex_pack.cpp on every full upload.
+    unsigned long long upload_key = 0;
+    unsigned char water_kind = 0;
     int sig_tries = 0;  // signature lookups that found nothing (a changing texture)
     unsigned long sig_last = 0;  // GetTickCount of the last one
     // Anti-aliasing ([graphics] antialias, issue #71): a multisampled twin
@@ -277,7 +281,8 @@ struct FrameLight {
     // world x / z from view space by v2w (rows 0 and 2 of view-to-world);
     // cell = one shadow cell in world units. shm_on: a map is uploaded.
     float shm[4];
-    float v2w[2][4];
+    float v2w[2][4];  // world X and world Z rows of view-to-world (rows 0 and 2)
+    float v2w_y[4];   // world Y row of view-to-world (row 1)
     float cell;
     bool shm_on;
 };
@@ -310,6 +315,8 @@ int GetPointLights(PointLight* out, bool ground);
 // Lights in the same view as FrameCasters, including native projectors.
 int ShadowLights(const PointLight** out);
 bool Comparison();
+// Water reflections drawn now ([graphics] reflections, Ctrl+F8 comparison, Ctrl+F10 look).
+bool Reflections();
 // Last complete main-camera geometry. Each vertex supplies either a mesh position
 // (w = 0) and mesh-to-view rows, or the clipped GameOS XYZRHW fallback.
 struct CasterVertex { float pos[4], view[3][4]; };
@@ -336,3 +343,24 @@ void NoteVertices(const DWORD* specular, UINT stride, DWORD count);
 // Once per presented frame: the switch hotkey and its badge.
 void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area);
 }  // namespace mw4fx
+
+// water.cpp: water recognition and planar water reflections.
+namespace mw4water {
+// Water kind of an upload key (water_keys.h): 0 not water, 1 core frame,
+// 2 detail/alpha, 3 surface, 4 surface with alpha.
+unsigned char FindKey(unsigned long long key);
+unsigned char FindPackFile(const wchar_t* name);
+void NoteUpload(mw4d3d11::GpuTexture* t, unsigned long long key);
+void ClearTexture(mw4d3d11::GpuTexture* t);
+void Start();
+bool Enabled();      // [graphics] reflections (default 1)
+float Strength();    // [graphics] reflections_strength
+bool Logging();
+bool Tint();
+bool Profile();      // [debug] water_profile: CPU/GPU timing summary every 5 s
+void NoteWaterTile(float y, float weight);
+void EndFrame();
+float WaterLevel();
+bool WaterLevelKnown();
+void ResetMission();
+}  // namespace mw4water

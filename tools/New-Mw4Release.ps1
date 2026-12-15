@@ -61,6 +61,7 @@ if ($ini -match '(?im)^\s*\[debug\]') { throw 'mw4hook.ini contains a [debug] se
 if ($ini -match '(?im)^\s*(mw5|decay|track_pointer|gyro|full_company)\s*=\s*1') { throw 'mw4hook.ini enables an opt-in feature by default.' }
 if ($ini -notmatch '(?im)^\s*backend\s*=\s*d3d11') { throw 'mw4hook.ini does not turn on the Direct3D 11 backend.' }
 if ($ini -notmatch '(?im)^\s*lighting\s*=\s*1') { throw 'mw4hook.ini does not turn on the per-pixel lighting.' }
+if ($ini -notmatch '(?im)^\s*reflections\s*=\s*1') { throw 'mw4hook.ini does not turn on the water reflections.' }
 if ($ini -match '(?im)^\s*view_distance\s*=\s*([2-9]|\d\d)') { throw 'mw4hook.ini turns on the shelved view distance (#174).' }
 if ($ini -match '(?im)^\s*(hd_textures_dir|normal_maps_dir)\s*=') { throw 'mw4hook.ini names a development texture folder.' }
 
