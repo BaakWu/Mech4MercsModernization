@@ -147,6 +147,7 @@ Texture2D tex3 : register(t3);      // the game's terrain shadow map (issue #173
 SamplerState smp2 : register(s2);   // linear, clamped
 Texture2D<float> localDepth : register(t4);
 Texture2D<float> lightDepth : register(t5);
+Texture2D<float> modelDepth : register(t6);   // foliage-only sun shadows for models (no self-shadow)
 SamplerComparisonState depthSampler : register(s3);
 
 struct VSIn {
@@ -457,14 +458,21 @@ float2 Blocked(float3 pos, float cosine) {
     float weight = saturate(min(edge.x, min(edge.y, edge.z)) * 16);
     if (weight <= 0.0) return 0;
     float z = uvz.z - sunMap[3].y * (1 + 2 * (1 - cosine));
-    float lit = localDepth.SampleCmpLevelZero(depthSampler, uvz.xy, z);
-    if (misc2.w == 1) {
-        float2 a = float2(0.8, 0.3) / 2048.0;
-        float2 b = float2(-a.y, a.x);
-        lit = (lit * 2 + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy + a, z)
-                       + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy - a, z)
-                       + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy + b, z)
-                       + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy - b, z)) / 6;
+    float lit;
+    if (sunMap[3].z > 0.5) {
+        // Models read the foliage-only map: no moving 'Mech geometry casts
+        // onto itself, so running never flickers its own shading.
+        lit = modelDepth.SampleCmpLevelZero(depthSampler, uvz.xy, z);
+    } else {
+        lit = localDepth.SampleCmpLevelZero(depthSampler, uvz.xy, z);
+        if (misc2.w == 1) {
+            float2 a = float2(0.8, 0.3) / 2048.0;
+            float2 b = float2(-a.y, a.x);
+            lit = (lit * 2 + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy + a, z)
+                           + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy - a, z)
+                           + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy + b, z)
+                           + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy - b, z)) / 6;
+        }
     }
     return float2(weight * (1 - lit), weight);
 }
@@ -2351,7 +2359,8 @@ struct LocalShadow : ShadowTarget {
     bool active = false, models = false, foliage = false;
     float rows[4][4] = {};
 };
-LocalShadow g_local;
+LocalShadow g_local;         // units + foliage: ground receivers
+LocalShadow g_local_static;  // foliage only: model receivers (no self-shadow)
 
 bool InitShadowTarget(ShadowTarget& m, UINT width, UINT height) {
     if (!g_vs_caster || !g_caster_layout) return false;
@@ -2390,19 +2399,22 @@ bool UploadCasters(ID3D11Buffer** buffer, UINT* capacity, UINT bind, const void*
     return true;
 }
 
-bool BuildLocalShadow() {
-    LocalShadow& m = g_local;
+bool BuildLocalShadow(bool staticOnly = false) {
+    LocalShadow& m = staticOnly ? g_local_static : g_local;
     if (m.frame == g_frame) return m.active;
     mw4fx::FrameLight light;
     const auto batch = mw4fx::FrameCasters(&light);
-    if ((!batch.index_count && g_foliage.draws.empty()) || light.fx == 0 || light.fy == 0) return false;
+    const bool haveModels = !staticOnly && batch.index_count != 0;
+    const bool haveFoliage = !g_foliage.draws.empty();
     m.frame = g_frame;
     m.active = false;
     m.foliage = false;
+    if ((!haveModels && !haveFoliage) || light.fx == 0 || light.fy == 0) return false;
     if (!m.tried) {
         m.tried = true;
         m.ready = InitShadowTarget(m, m.size, m.size);
-        Log("light: local shadow map %ux%u %s\n", m.size, m.size, m.ready ? "ready" : "unavailable");
+        Log(staticOnly ? "light: model sun shadow map %ux%u %s\n" : "light: local shadow map %ux%u %s\n",
+            m.size, m.size, m.ready ? "ready" : "unavailable");
     }
     if (!m.ready) return false;
     auto dot = [](const float* a, const float* b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
@@ -2435,7 +2447,7 @@ bool BuildLocalShadow() {
     m.rows[3][0] = 1;
     m.rows[3][1] = 0.07f / 480.0f;
     static_assert(sizeof(mw4fx::CasterVertex) == 64, "caster input layout");
-    m.models = batch.index_count != 0;
+    m.models = haveModels;
     if (m.models && (!UploadCasters(&m.vb, &m.vb_size, D3D11_BIND_VERTEX_BUFFER, batch.vertices,
                        batch.vertex_count * sizeof(mw4fx::CasterVertex)) ||
         !UploadCasters(&m.ib, &m.ib_size, D3D11_BIND_INDEX_BUFFER, batch.indices,
@@ -2448,7 +2460,8 @@ bool BuildLocalShadow() {
     q.depth[2] = light.cx; q.depth[3] = light.cy;
     g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
     ID3D11ShaderResourceView* none = nullptr;
-    g_ctx->PSSetShaderResources(4, 1, &none);
+    const UINT slot = staticOnly ? 6 : 4;
+    g_ctx->PSSetShaderResources(slot, 1, &none);
     g_ctx->OMSetRenderTargets(0, nullptr, m.depth);
     g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
     g_ctx->OMSetDepthStencilState(nullptr, 0); // D3D11 default: LESS, write all
@@ -2464,19 +2477,21 @@ bool BuildLocalShadow() {
     g_ctx->VSSetShader(g_vs_caster, nullptr, 0);
     g_ctx->PSSetShader(nullptr, nullptr, 0);
     if (m.models) g_ctx->DrawIndexed(batch.index_count, 0, 0);
-    if (!g_foliage.draws.empty() && UploadCasters(&m.vb, &m.vb_size, D3D11_BIND_VERTEX_BUFFER,
+    if (haveFoliage && UploadCasters(&m.vb, &m.vb_size, D3D11_BIND_VERTEX_BUFFER,
             g_foliage.vertices.data(), static_cast<UINT>(g_foliage.vertices.size()) * stride)) {
         m.foliage = true;
         g_ctx->IASetVertexBuffers(0, 1, &m.vb, &stride, &offset);
         DrawFoliageDepth(1);
-        static bool reported = false;
-        if (!reported) {
-            Log("light: foliage shadow pass %u triangles\n", static_cast<UINT>(g_foliage.vertices.size() / 3));
-            reported = true;
+        static bool reported[2] = {};
+        if (!reported[staticOnly]) {
+            reported[staticOnly] = true;
+            Log(staticOnly ? "light: model foliage shadow pass %u triangles\n"
+                           : "light: foliage shadow pass %u triangles\n",
+                static_cast<UINT>(g_foliage.vertices.size() / 3));
         }
     }
     g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
-    g_ctx->PSSetShaderResources(4, 1, &m.view);
+    g_ctx->PSSetShaderResources(slot, 1, &m.view);
     g_ctx->PSSetSamplers(3, 1, &m.sampler);
     Invalidate();
     m.active = true;
@@ -2953,7 +2968,8 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
     const bool projected = lit && light.fx != 0 && light.fy != 0;
     const bool compare = projected && mw4fx::Comparison() && mw4hdtex::Enhanced() &&
                          (!s->viewport.dwWidth || s->viewport.dwWidth >= rt->width / 2);
-    const bool shadows = compare && BuildLocalShadow();
+    const bool shadows = compare && BuildLocalShadow(false);
+    const bool modelShadows = compare && BuildLocalShadow(true);
     const bool local = compare && BuildLightShadows();
     // A render target sampled as a texture: its twin's drawing first.
     for (int stage = 0; stage < 2; ++stage) {
@@ -3130,7 +3146,18 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         ground_frame = g_frame;
     }
     if (shadows) {
-        memcpy(c.sun_map, g_local.rows, sizeof(c.sun_map));
+        // Ground and other world receivers use the complete units + foliage
+        // map. Lit models read the foliage-only map, so their own geometry is
+        // not in the map they sample and cannot self-shadow or flicker.
+        const bool modelReceiver = !ground && !blob && !headlamp && !smoke && !foliage;
+        if (modelReceiver) {
+            if (modelShadows) {
+                memcpy(c.sun_map, g_local_static.rows, sizeof(c.sun_map));
+                c.sun_map[3][2] = 1.0f;
+            }
+        } else {
+            memcpy(c.sun_map, g_local.rows, sizeof(c.sun_map));
+        }
         // Preserve stock ground shadows on maps with no recognised tiles.
         if (blob && g_local.models && g_frame - ground_frame <= 1) c.misc2[3] = 2;
         if (amplified) c.misc2[3] = 5;
