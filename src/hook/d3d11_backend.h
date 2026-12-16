@@ -81,6 +81,7 @@ struct GpuTexture {
     bool hd_alpha = false;
     bool hd_skin = false;  // composited 'Mech skin: alpha stores fixed detail coverage
     bool hd_terrain = false;  // a composited terrain tile blended again (hd_terrain_lod_bias)
+    UINT terrain_tile = 0;    // same map tile at either texture resolution
     bool hd_page = false;     // baked terrain page in the same map's recipe
     bool hd_headlamp = false; // native projected beam, including tone-matched copies
     bool hd_point_projection = false; // additive terrain light from an effect
@@ -282,6 +283,8 @@ struct FrameLight {
     bool shm_on;
 };
 bool GetFrameLight(FrameLight* out);
+// Current-frame inset projection for sampling the main view's shadow maps.
+bool GetInsetCamera(const RECT& bounds, FrameLight* out);
 // Draw time: keeps a vertex's normal (in its specular colour) only where
 // its colour is what the game's lighting gives for that normal; the others
 // get white (no normal). Returns the normals kept.

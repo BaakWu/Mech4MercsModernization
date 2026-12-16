@@ -731,6 +731,7 @@ void Unuse(GpuTexture* t) {
     t->hd_alpha = false;
     t->hd_skin = false;
     t->hd_terrain = false;
+    t->terrain_tile = 0;
     t->hd_page = false;
     t->hd_headlamp = false;
     t->hd_point_projection = false;
@@ -1661,6 +1662,7 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
             return;
         }
         t->hd_terrain = true;
+        t->terrain_tile = 1 + tt.tx + tt.ty * tt.map->tiles;
         ++g_hits;
         // The first 40 tiles of each map (2026-12-10: per session, the first
         // map played used them all and the next showed none).

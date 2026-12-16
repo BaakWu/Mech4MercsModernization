@@ -1017,6 +1017,9 @@ bool g_scale_logged = false;
 // (the last frame's widest, as a mesh can come before the main view's).
 unsigned g_cam_frame = ~0u;
 float g_cam_cur = 0.0f, g_cam_prev = 0.0f;
+FrameLight g_inset{};
+unsigned g_inset_frame = ~0u;
+float g_inset_width = 0;
 
 bool MainCamera() {
     if (!g_vp[0]) {
@@ -1032,6 +1035,22 @@ bool MainCamera() {
     }
     g_cam_cur = max(g_cam_cur, scale);
     return scale >= 0.9f * max(g_cam_prev, g_cam_cur);
+}
+
+bool SetSunAxes(FrameLight& camera, const float r[3][3]) {
+    // The light shines along its z axis (lightToWorld's column 2).
+    const float dir[3] = {g_pending.l2w[2], g_pending.l2w[6], g_pending.l2w[10]};
+    float to[3];
+    for (int k = 0; k < 3; ++k)
+        to[k] = -(r[k][0] * dir[0] + r[k][1] * dir[1] + r[k][2] * dir[2]);
+    const float l = sqrtf(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+    if (!(l > 1e-6f)) return false;
+    for (int k = 0; k < 3; ++k) {
+        camera.to_sun[k] = to[k] / l;
+        camera.up[k] = r[k][1];
+        camera.east[k] = r[k][0];
+    }
+    return true;
 }
 
 // The pending mesh's normals in view space, encoded; and the frame's light.
@@ -1073,15 +1092,18 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
                 len[0], len[1], len[2]);
         }
     }
-    if (!g_pending.shadows_only) EncodeNormals(mesh, c, w2s, r);
     // The projection: row 0 of world-to-clip is P00 * r0 + P02 * r2 (r the
     // view axes, w = r2 . p), row 3 is r2; then the viewport's pixel mapping.
     const bool main_camera = MainCamera();
     g_pending.main_camera = false;
-    if (!main_camera) {
-        return true;  // the normals above are this mesh's own; the frame's camera stays
-    }
+    // Keep the widest secondary projection (zoom, ahead of the small
+    // target portrait). It must never publish lights or main-view casters.
+    if (!main_camera && g_inset_frame == g_frame_id && fabsf(*g_vp[0]) <= g_inset_width)
+        return false;
+    if (main_camera && !g_pending.shadows_only) EncodeNormals(mesh, c, w2s, r);
+    FrameLight& camera = main_camera ? g_frame : g_inset;
     const float l3 = sqrtf(wc[12] * wc[12] + wc[13] * wc[13] + wc[14] * wc[14]);
+    if (!main_camera && !(l3 > 1e-12f)) return false;
     if (l3 > 1e-12f) {
         float px = 0, kx = 0, py = 0, ky = 0;
         for (int k = 0; k < 3; ++k) {
@@ -1090,33 +1112,43 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
             py += wc[4 + k] * r[1][k];
             ky += wc[4 + k] * r[2][k];
         }
+        if (!main_camera && !(fabsf(px) > 1e-9f && fabsf(py) > 1e-9f)) return false;
         if (g_vp[0]) {
-            g_frame.fx = px / l3 * *g_vp[0];
-            g_frame.cx = kx / l3 * *g_vp[0] + *g_vp[1];
-            g_frame.fy = py / l3 * *g_vp[2];
-            g_frame.cy = ky / l3 * *g_vp[2] + *g_vp[3];
+            camera.fx = px / l3 * *g_vp[0];
+            camera.cx = kx / l3 * *g_vp[0] + *g_vp[1];
+            camera.fy = py / l3 * *g_vp[2];
+            camera.cy = ky / l3 * *g_vp[2] + *g_vp[3];
         }
         // View to world (for the terrain shadow per pixel): the world
         // origin's view position v0 (deprojected as the point lights are
         // below), world = r^T (view - v0).
         if (fabsf(px) > 1e-9f && fabsf(py) > 1e-9f) {
             const float p00 = px / l3, p02 = kx / l3, p11 = py / l3, p12 = ky / l3;
+            const float w0 = wc[15];
+            const float v0[3] = {(wc[3] - p02 * w0) / p00, (wc[7] - p12 * w0) / p11, w0};
+            memcpy(camera.origin, v0, sizeof(v0));
+            const int rows[2] = {0, 2};
+            for (int q = 0; q < 2; ++q) {
+                const int a = rows[q];
+                for (int k = 0; k < 3; ++k) {
+                    camera.v2w[q][k] = r[k][a];
+                }
+                camera.v2w[q][3] = -(r[0][a] * v0[0] + r[1][a] * v0[1] + r[2][a] * v0[2]);
+            }
+            if (!main_camera) {
+                if (!SetSunAxes(camera, r)) {
+                    g_inset_frame = ~0u;
+                    return false;
+                }
+                g_inset_frame = g_frame_id;
+                g_inset_width = fabsf(*g_vp[0]);
+                return false; // keep the game's mesh colours in secondary views
+            }
             g_pending.main_camera = true;
             for (int k = 0; k < 4; ++k) {
                 g_pending.view[0][k] = (matrix[k] - p02 * matrix[12 + k]) / p00;
                 g_pending.view[1][k] = (matrix[4 + k] - p12 * matrix[12 + k]) / p11;
                 g_pending.view[2][k] = matrix[12 + k];
-            }
-            const float w0 = wc[15];
-            const float v0[3] = {(wc[3] - p02 * w0) / p00, (wc[7] - p12 * w0) / p11, w0};
-            memcpy(g_frame.origin, v0, sizeof(v0));
-            const int rows[2] = {0, 2};
-            for (int q = 0; q < 2; ++q) {
-                const int a = rows[q];
-                for (int k = 0; k < 3; ++k) {
-                    g_frame.v2w[q][k] = r[k][a];
-                }
-                g_frame.v2w[q][3] = -(r[0][a] * v0[0] + r[1][a] * v0[1] + r[2][a] * v0[2]);
             }
             g_frame.shm_on = g_shm.srv != nullptr;
             if (g_frame.shm_on) {
@@ -1176,19 +1208,8 @@ bool Prepare(BYTE* mesh, const LitClass& c, const float* matrix) {
             }
         }
     }
-    // The direction to the sun in view space: the light shines along its z
-    // axis (lightToWorld's column 2).
-    const float dir[3] = {g_pending.l2w[2], g_pending.l2w[6], g_pending.l2w[10]};
-    float to[3];
-    for (int k = 0; k < 3; ++k) {
-        to[k] = -(r[k][0] * dir[0] + r[k][1] * dir[1] + r[k][2] * dir[2]);
-    }
-    const float l = sqrtf(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
-    if (l > 1e-6f) {
+    if (SetSunAxes(g_frame, r)) {
         for (int k = 0; k < 3; ++k) {
-            g_frame.to_sun[k] = to[k] / l;
-            g_frame.up[k] = r[k][1];
-            g_frame.east[k] = r[k][0];
             g_frame.sun[k] = g_pending.sun[k];
             g_frame.ambient[k] = g_pending.ambient[k];
         }
@@ -2393,6 +2414,14 @@ bool GetFrameLight(FrameLight* out) {
             out->sun[i] = g_frame.sun[i] * k;
         }
     }
+    return true;
+}
+
+bool GetInsetCamera(const RECT& bounds, FrameLight* out) {
+    if (g_inset_frame != g_frame_id || !g_inset.fx || !g_inset.fy ||
+        fabsf(g_inset.cx - .5f*(bounds.left + bounds.right)) > 3 ||
+        fabsf(g_inset.cy - .5f*(bounds.top + bounds.bottom)) > 3) return false;
+    *out = g_inset;
     return true;
 }
 

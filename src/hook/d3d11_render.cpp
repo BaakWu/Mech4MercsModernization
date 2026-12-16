@@ -42,6 +42,8 @@ bool g_init_tried = false;
 bool g_ready = false;
 
 ID3D11VertexShader* g_vs_main = nullptr;
+ID3D11VertexShader* g_vs_zoom = nullptr;
+ID3D11InputLayout* g_zoom_layout = nullptr;
 ID3D11VertexShader* g_vs_quad = nullptr;
 ID3D11VertexShader* g_vs_caster = nullptr;
 ID3D11VertexShader* g_vs_lights = nullptr;
@@ -195,6 +197,16 @@ VSOut vs_main(VSIn i) {
     return o;
 }
 
+// GameOS has already magnified these screen vertices. Only their lighting
+// positions come from the matching ground in the wide view.
+VSOut vs_zoom(VSIn i, float3 ground : TEXCOORD1) {
+    VSOut o = vs_main(i);
+    o.vpos = ground;
+    float4 p = float4(ground, 1);
+    o.shadowPos = float3(dot(shadowView[0], p), dot(shadowView[1], p), dot(shadowView[2], p));
+    return o;
+}
+
 cbuffer Stages : register(b0) {
     int4 s0c;   // colour op, colour arg 1, colour arg 2, alpha op
     int4 s0a;   // alpha arg 1, alpha arg 2
@@ -220,7 +232,7 @@ cbuffer Stages : register(b0) {
     float4 lsm3;     // x on, y one cell (world units), z / w one texel in u / v
     float4 lskin;    // xyz: world up in view space, w: skin highlight strength
     float4 cone[12]; // view-space axis and cosine (-1 point, -2 blast, -3 fire)
-    float4 sunMap[4]; // view to shadow UV and depth, then enabled, bias
+    float4 sunMap[4]; // view to shadow UV and depth, then inverse radius, bias, model flag, texel size
     int4 lightTile[3]; // one-based tile for each light, zero when unshadowed
 };
 
@@ -452,11 +464,12 @@ float3 LocalLights(float3 pos, float3 shadowPos, float3 n, float3 v, float detai
 // x = amount blocked, y = weight of the local map at this receiver.
 float2 Blocked(float3 pos, float cosine) {
     if (sunMap[3].x == 0) return 0;
+    // Fade by camera distance, independent of the sun angle and the
+    // square map's orientation. Use the same weight for the stock mask.
+    float weight = 1 - smoothstep(0.5, 1.0, length(pos) * sunMap[3].x);
+    if (weight <= 0.0) return 0;
     float4 p = float4(pos, 1);
     float3 uvz = float3(dot(sunMap[0], p), dot(sunMap[1], p), dot(sunMap[2], p));
-    float3 edge = min(uvz, 1 - uvz);
-    float weight = saturate(min(edge.x, min(edge.y, edge.z)) * 16);
-    if (weight <= 0.0) return 0;
     float z = uvz.z - sunMap[3].y * (1 + 2 * (1 - cosine));
     float lit;
     if (sunMap[3].z > 0.5) {
@@ -466,7 +479,7 @@ float2 Blocked(float3 pos, float cosine) {
     } else {
         lit = localDepth.SampleCmpLevelZero(depthSampler, uvz.xy, z);
         if (misc2.w == 1) {
-            float2 a = float2(0.8, 0.3) / 2048.0;
+            float2 a = float2(0.8, 0.3) * sunMap[3].w;
             float2 b = float2(-a.y, a.x);
             lit = (lit * 2 + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy + a, z)
                            + localDepth.SampleCmpLevelZero(depthSampler, uvz.xy - a, z)
@@ -959,9 +972,15 @@ bool CreateShaders() {
             {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"COLOR", 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
         ok = SUCCEEDED(g_device->CreateInputLayout(layout, 4, vs->GetBufferPointer(),
                                                    vs->GetBufferSize(), &g_layout));
+        if (ID3DBlob* zoom = Compile(compile, "vs_zoom", "vs_4_0", false)) {
+            g_device->CreateVertexShader(zoom->GetBufferPointer(), zoom->GetBufferSize(), nullptr, &g_vs_zoom);
+            g_device->CreateInputLayout(layout, 5, zoom->GetBufferPointer(), zoom->GetBufferSize(), &g_zoom_layout);
+            zoom->Release();
+        }
     }
     for (ID3DBlob* blob : {vs, vsq, psg, psf, psb, psl}) {
         if (blob) {
@@ -1987,6 +2006,7 @@ struct Foliage {
     };
     std::vector<Draw> draws;
     std::vector<mw4fx::CasterVertex> vertices;
+    std::vector<UINT> crossing;  // retained triangles still touching the viewport
     mw4fx::FrameLight camera{};
     UINT width = 0, height = 0;
 
@@ -2000,6 +2020,13 @@ struct Foliage {
     }
 };
 Foliage g_foliage, g_next_foliage;
+
+// Both sun maps and off-screen trees share the same camera radius.
+constexpr float kSunRadius = 192.f;
+constexpr float kSunSpan = 2 * kSunRadius;
+constexpr float kSunDepth = 3 * kSunSpan;
+constexpr float kBlastShadowRange = 2400.f;
+constexpr float kFireCaptureDistance = 600.f;
 
 void CaptureFoliage(ID3D11ShaderResourceView* texture, ID3D11SamplerState* sampler, const Vertex* v, DWORD nv,
                     const WORD* indices, DWORD ni, D3D11_PRIMITIVE_TOPOLOGY topology) {
@@ -2015,7 +2042,7 @@ void CaptureFoliage(ID3D11ShaderResourceView* texture, ID3D11SamplerState* sampl
         // Keep distant foliage so a reactor blast can cast its shadow far
         // across the map, not just from the closest trees.
         if (!(v[a].rhw > 0 && v[b].rhw > 0 && v[c].rhw > 0) ||
-            (std::max)({v[a].rhw, v[b].rhw, v[c].rhw}) < 1.0f / 1600) continue;
+            (std::max)({v[a].rhw, v[b].rhw, v[c].rhw}) < 1.0f / kBlastShadowRange) continue;
         for (DWORD j : {a,b,c}) {
             mw4fx::CasterVertex out{};
             memcpy(out.pos, &v[j].x, sizeof(out.pos));
@@ -2037,13 +2064,48 @@ void CaptureFoliage(ID3D11ShaderResourceView* texture, ID3D11SamplerState* sampl
 
 // GameOS clips foliage to the camera before submitting it. Looking down
 // at a tree's shadow can therefore cut the crown off both depth maps.
-// Keep a whole triangle as it crosses the viewport, never the succession
-// of clipped fragments along the edge. Live geometry takes over again
-// as soon as the triangle is back inside.
-bool InsideFoliageView(const Foliage& batch, float x, float y, float w) {
-    // Exclude the clipping plane itself, allowing for pixel rounding.
-    return w > 0 && x > 2 * w && y > 2 * w &&
-           x < (batch.width - 2.0f) * w && y < (batch.height - 2.0f) * w;
+// A nearby tree can already straddle the viewport the first time we see
+// it. Keep that much of the crown if it leaves the picture too.
+unsigned FoliageEdges(const Foliage& batch, float x, float y, float w, float margin) {
+    return (x < margin*w ? 1u : 0u) | (x > (batch.width-margin)*w ? 2u : 0u) |
+           (y < margin*w ? 4u : 0u) | (y > (batch.height-margin)*w ? 8u : 0u) |
+           (w <= 0 ? 16u : 0u);
+}
+
+// The game clips the same branch again each frame. Avoid collecting a
+// trail of smaller fragments when a saved triangle already covers it.
+// Only triangles straddling the old viewport can cover a live fragment.
+bool SavedFoliageCovers(const Foliage& old, const mw4fx::CasterVertex* tri) {
+    float p[3];
+    for (int j = 0; j < 3; ++j)
+        p[j] = (tri[0].view[1][j] + tri[1].view[1][j] + tri[2].view[1][j]) / 3;
+    constexpr float tolerance = 0.01f;
+    for (UINT i : old.crossing) {
+        const auto* saved = old.vertices.data() + i;
+        const float *a = saved[0].view[1], *b = saved[1].view[1], *c = saved[2].view[1];
+        int j = 0;
+        for (; j < 3; ++j)
+            if (p[j] < (std::min)({a[j], b[j], c[j]}) - tolerance ||
+                p[j] > (std::max)({a[j], b[j], c[j]}) + tolerance) break;
+        if (j != 3) continue;
+        // Barycentric coordinates of the fragment centre on the saved
+        // triangle. Check depth too, since several cards can overlap.
+        float u[3], v[3], d[3];
+        for (int k = 0; k < 3; ++k) {
+            u[k] = b[k] - a[k];
+            v[k] = c[k] - a[k];
+            d[k] = p[k] - a[k];
+        }
+        auto dot = [](const float* x, const float* y) { return x[0]*y[0] + x[1]*y[1] + x[2]*y[2]; };
+        const float uu = dot(u,u), uv = dot(u,v), vv = dot(v,v), du = dot(d,u), dv = dot(d,v);
+        const float det = uu*vv - uv*uv;
+        if (det <= 1e-10f) continue;
+        const float s = (du*vv - dv*uv) / det, t = (dv*uu - du*uv) / det;
+        if (s < 0 || t < 0 || s+t > 1) continue;
+        for (int k = 0; k < 3; ++k) d[k] -= s*u[k] + t*v[k];
+        if (dot(d,d) <= tolerance*tolerance) return true;
+    }
+    return false;
 }
 
 void RetainFoliage(const Foliage& old, Foliage& next) {
@@ -2059,14 +2121,10 @@ void RetainFoliage(const Foliage& old, Foliage& next) {
         for (UINT i = draw.first; i < draw.first + draw.count && next.vertices.size() < limit; i += 3) {
             const auto* tri = old.vertices.data() + i;
             const bool retained = tri[0].pos[3] < 0;
-            if (!retained) {
-                bool whole = true;
-                for (int k = 0; k < 3; ++k)
-                    whole &= InsideFoliageView(old, tri[k].pos[0], tri[k].pos[1], 1);
-                if (!whole) continue;
-            }
+            bool clipped = false;
             mw4fx::CasterVertex copy[3];
-            bool outside = false, nearby = false;
+            bool nearby = false;
+            unsigned outside = 0, common = ~0u;
             for (int k = 0; k < 3; ++k) {
                 auto& v = copy[k];
                 v = tri[k];
@@ -2075,6 +2133,7 @@ void RetainFoliage(const Foliage& old, Foliage& next) {
                 // row. Repeated camera turns must not accumulate drift.
                 float* world = v.view[1];
                 if (!retained) {
+                    clipped |= FoliageEdges(old, p[0], p[1], 1, 2) != 0;
                     const float z = 1 / p[3];
                     const float x = (p[0] - from.cx) * z / from.fx - from.origin[0];
                     const float y = (p[1] - from.cy) * z / from.fy - from.origin[1];
@@ -2084,10 +2143,17 @@ void RetainFoliage(const Foliage& old, Foliage& next) {
                 for (int j = 0; j < 3; ++j)
                     p[j] = to.origin[j] + to.east[j]*world[0] + to.up[j]*world[1] + to.v2w[1][j]*world[2];
                 p[3] = -1;
-                nearby |= p[0]*p[0] + p[1]*p[1] + p[2]*p[2] < 80*80;
-                outside |= !InsideFoliageView(next, to.fx*p[0] + to.cx*p[2], to.fy*p[1] + to.cy*p[2], p[2]);
+                nearby |= p[0]*p[0] + p[1]*p[1] + p[2]*p[2] < kSunRadius * kSunRadius;
+                const float x = to.fx*p[0] + to.cx*p[2], y = to.fy*p[1] + to.cy*p[2];
+                // Require an actual crossing. A stationary clipped edge
+                // sits on the viewport boundary every frame.
+                const unsigned edges = FoliageEdges(next, x, y, p[2], -.01f);
+                outside |= edges;
+                common &= edges;
             }
-            if (outside && nearby) next.vertices.insert(next.vertices.end(), copy, copy + 3);
+            if (!outside || !nearby || (clipped && SavedFoliageCovers(old, copy))) continue;
+            if (!common) next.crossing.push_back(static_cast<UINT>(next.vertices.size()));
+            next.vertices.insert(next.vertices.end(), copy, copy + 3);
         }
         next.AppendDraw(draw.texture.Get(), draw.sampler.Get(), first);
         if (next.vertices.size() >= limit) break;
@@ -2154,7 +2220,8 @@ struct FireLights {
             for (int k = 0; k < 3; ++k) {
                 const auto& l = *p[k];
                 const auto& r = *p[(k+1)%3];
-                if (!(r.u > l.u && l.rhw > .0025f && r.rhw > .0025f && l.rhw < 1 && r.rhw < 1)) continue;
+                constexpr float minRhw = 1.f / kFireCaptureDistance;
+                if (!(r.u > l.u && l.rhw > minRhw && r.rhw > minRhw && l.rhw < 1 && r.rhw < 1)) continue;
                 const auto kind = FireCell(sheet, (l.u+r.u)*.5f, (l.v+r.v)*.5f, r.u-l.u, fabsf(r.v-l.v));
                 if (kind != Emission::None) {
                     samples.push_back({l, r, kind});
@@ -2201,7 +2268,7 @@ struct FireLights {
             // A light's range should not grow as the camera pulls back.
             // Keep long shadows separate from the visible glow and slot priority.
             hit.glow = hit.blast ? (std::min)(65.f, 18 + 2*size) : (std::min)(29.f, 11 + 2.5f*size);
-            hit.radius = hit.blast ? 1600.f : hit.glow;
+            hit.radius = hit.blast ? kBlastShadowRange : hit.glow;
             hit.power = energy * (std::min)(1.f, size*.35f) * (hit.blast ? 1.75f : 1.6f);
             hit.seen = now;
             int slot = -1;
@@ -2352,7 +2419,7 @@ struct ShadowTarget {
     bool tried = false, ready = false;
 };
 struct LocalShadow : ShadowTarget {
-    static constexpr UINT size = 2048;
+    static constexpr UINT size = 3072;  // eight texels per world unit
     ID3D11Buffer *vb = nullptr, *ib = nullptr;
     UINT vb_size = 0, ib_size = 0;
     unsigned frame = ~0u;
@@ -2432,9 +2499,9 @@ bool BuildLocalShadow(bool staticOnly = false) {
     for (float& a : x) a /= len;
     cross(sun, x, y);
     for (int j = 0; j < 3; ++j) {
-        m.rows[0][j] = x[j] / 160.0f;
-        m.rows[1][j] = y[j] / 160.0f;
-        m.rows[2][j] = -sun[j] / 480.0f;
+        m.rows[0][j] = x[j] / kSunSpan;
+        m.rows[1][j] = y[j] / kSunSpan;
+        m.rows[2][j] = -sun[j] / kSunDepth;
     }
     for (int i = 0; i < 3; ++i) {
         float* row = m.rows[i];
@@ -2444,8 +2511,9 @@ bool BuildLocalShadow(bool staticOnly = false) {
             row[3] += (roundf(texels) - texels) / m.size;
         }
     }
-    m.rows[3][0] = 1;
-    m.rows[3][1] = 0.07f / 480.0f;
+    m.rows[3][0] = 1.f / kSunRadius;
+    m.rows[3][1] = 0.07f / kSunDepth;
+    m.rows[3][3] = 1.f / m.size;
     static_assert(sizeof(mw4fx::CasterVertex) == 64, "caster input layout");
     m.models = haveModels;
     if (m.models && (!UploadCasters(&m.vb, &m.vb_size, D3D11_BIND_VERTEX_BUFFER, batch.vertices,
@@ -2786,6 +2854,156 @@ struct BeamGround {
 };
 BeamGround g_beam_ground;
 
+// Zoom can arrive as already clipped triangles on the full-size target:
+// neither the D3D viewport nor a depth clear identifies it. The terrain
+// texture coordinates, however, identify the same patch in both views.
+struct ZoomGround {
+    struct Patch {
+        unsigned long long key;
+        Vertex a, b, c;
+    };
+    struct Sample {
+        Vertex screen;
+        float ground[3];
+    };
+    std::vector<Patch> patches, previous;
+    std::vector<Sample> samples;
+    ID3D11Buffer* buffer = nullptr;
+    UINT capacity = 0;
+    unsigned lastReport = 0;
+    bool reportedZoom = false;
+    unsigned draws = 0, central = 0, matched = 0;
+    float magnification = 0;
+    UINT width = 0, height = 0;
+
+    void Finish() {
+        if (draws && (!lastReport || g_frame-lastReport >= 600 || (matched && !reportedZoom))) {
+            Log("light: terrain draws %u, central %u, saved %u triangles, zoom matched %u (%.2fx)\n",
+                draws, central, static_cast<unsigned>(patches.size()), matched, magnification);
+            lastReport = g_frame;
+            if (matched) reportedZoom = true;
+        }
+        draws = central = matched = 0;
+        magnification = 0;
+        previous.swap(patches);
+        patches.clear();
+    }
+
+    static unsigned long long Key(const GpuTexture& surface) {
+        return surface.hd_terrain ? surface.terrain_tile : surface.hd_key;
+    }
+
+    // Keep only triangles near the reticle. The last completed frame
+    // covers the case where the zoom draw runs first.
+    void Remember(const DrawState& s, size_t first) {
+        const auto& triangles = g_beam_ground.triangles;
+        const float w = float(s.target->width), h = float(s.target->height);
+        const auto key = Key(*s.texture[0]);
+        for (size_t i = first; i+2 < triangles.size() && patches.size() < 4096; i += 3) {
+            const auto &a = triangles[i], &b = triangles[i+1], &c = triangles[i+2];
+            if ((std::max)({a.x,b.x,c.x}) < .3f*w || (std::min)({a.x,b.x,c.x}) > .7f*w ||
+                (std::max)({a.y,b.y,c.y}) < .3f*h || (std::min)({a.y,b.y,c.y}) > .7f*h) continue;
+            patches.push_back({key, a, b, c});
+        }
+    }
+
+    static bool Locate(const std::vector<Patch>& source, unsigned long long key,
+                       const mw4fx::FrameLight& light, Sample& sample) {
+        const auto& v = sample.screen;
+        for (const auto& patch : source) {
+            if (patch.key != key) continue;
+            const auto &a = patch.a, &b = patch.b, &c = patch.c;
+            if (v.u < (std::min)({a.u,b.u,c.u})-.001f || v.u > (std::max)({a.u,b.u,c.u})+.001f ||
+                v.v < (std::min)({a.v,b.v,c.v})-.001f || v.v > (std::max)({a.v,b.v,c.v})+.001f) continue;
+            const float u = v.u-a.u, t = v.v-a.v;
+            const float bu = b.u-a.u, bv = b.v-a.v, cu = c.u-a.u, cv = c.v-a.v;
+            const float det = bu*cv - bv*cu;
+            if (fabsf(det) < 1e-12f) continue;
+            const float y = (u*cv - t*cu)/det, z = (bu*t - bv*u)/det, x = 1-y-z;
+            if ((std::min)({x,y,z}) < -.002f) continue;
+            // UVs are linear on the actual ground triangle. Interpolate
+            // its view positions, not their perspective-divided pixels.
+            const float wa = x/a.rhw, wb = y/b.rhw, wc = z/c.rhw;
+            const float depth = wa+wb+wc;
+            if (!(depth > 0)) continue;
+            sample.ground[0] = (a.x*wa+b.x*wb+c.x*wc-light.cx*depth)/light.fx;
+            sample.ground[1] = (a.y*wa+b.y*wb+c.y*wc-light.cy*depth)/light.fy;
+            sample.ground[2] = depth;
+            return true;
+        }
+        return false;
+    }
+
+    bool Match(const DrawState& s, const Vertex* v, DWORD nv, const WORD* indices, DWORD ni) {
+        ++draws;
+        if (width != s.target->width || height != s.target->height) {
+            patches.clear();
+            previous.clear();
+            width = s.target->width;
+            height = s.target->height;
+        }
+        if ((patches.empty() && previous.empty()) || !g_vs_zoom || !g_zoom_layout || nv > 65536) return false;
+        const auto key = Key(*s.texture[0]);
+        const DWORD n = indices ? ni : nv;
+        if (n < 3) return false;
+        const float w = float(s.target->width), h = float(s.target->height);
+        for (DWORD i = 0; i < n; ++i) {
+            const DWORD j = indices ? indices[i] : i;
+            if (j >= nv || fabsf(v[j].x-w*.5f) > w*.36f || fabsf(v[j].y-h*.5f) > h*.25f) return false;
+        }
+        ++central;
+        mw4fx::FrameLight light{};
+        if (!mw4fx::GetFrameLight(&light) || !light.fx || !light.fy) return false;
+        // Try a single camera for the entire batch. Never mix triangles
+        // from two different poses in the same interpolation.
+        if (!Map(patches, key, light, v, nv, indices, n)) {
+            if (previous.empty()) return false;
+            mw4fx::FrameLight old{};
+            mw4fx::FrameCasters(&old);
+            if (!old.fx || !old.fy || !Map(previous, key, old, v, nv, indices, n)) return false;
+            // Undo ShadowView here. The vertex shader will transform
+            // these current-view positions back into the completed map.
+            float rows[12];
+            ShadowView(light, rows);
+            for (auto& sample : samples) {
+                const float x = sample.ground[0]-rows[3], y = sample.ground[1]-rows[7], z = sample.ground[2]-rows[11];
+                for (int j = 0; j < 3; ++j)
+                    sample.ground[j] = rows[j]*x + rows[4+j]*y + rows[8+j]*z;
+            }
+        }
+        if (!UploadCasters(&buffer, &capacity, D3D11_BIND_VERTEX_BUFFER, samples.data(), nv * sizeof(Sample)))
+            return false;
+        ++matched;
+        return true;
+    }
+
+    bool Map(const std::vector<Patch>& source, unsigned long long key, const mw4fx::FrameLight& light,
+             const Vertex* v, DWORD nv, const WORD* indices, DWORD n) {
+        samples.clear();
+        samples.resize(nv);
+        float zoomSpan = 0, mainSpan = 0, x0 = 0, y0 = 0;
+        const Vertex& first = v[indices ? indices[0] : 0];
+        for (DWORD i = 0; i < n; ++i) {
+            const DWORD j = indices ? indices[i] : i;
+            auto& sample = samples[j];
+            if (sample.ground[2] > 0) continue;
+            sample.screen = v[j];
+            if (!Locate(source, key, light, sample)) return false;
+            const float x = light.fx*sample.ground[0]/sample.ground[2];
+            const float y = light.fy*sample.ground[1]/sample.ground[2];
+            if (!i) { x0 = x; y0 = y; }
+            mainSpan = (std::max)({mainSpan, fabsf(x-x0), fabsf(y-y0)});
+            zoomSpan = (std::max)({zoomSpan, fabsf(v[j].x-first.x), fabsf(v[j].y-first.y)});
+        }
+        // A repeated main camera draw, including a shared triangle edge,
+        // must not be mistaken for a magnified view.
+        if (!(zoomSpan > 1.5f*mainSpan && mainSpan > .01f)) return false;
+        magnification = (std::max)(magnification, zoomSpan/mainSpan);
+        return true;
+    }
+};
+ZoomGround g_zoom_ground;
+
 // Storm Patrol: the 40/80 flash also paints an unshadowed, additive
 // image on selected terrain triangles. Its tint follows the point light
 // (1, .90, .76) through the fade. Other hits share the same texture.
@@ -2948,26 +3166,59 @@ int ProjectGround(BeamGround& ground, const Vertex& a, const Vertex& b, const mw
     return out.empty() ? (beam.covered ? -1 : 0) : index + 1;
 }
 
+// The zoom window can be over half the screen width. GameOS can also
+// leave the device viewport full-sized and clear only the inset's depth.
+// In that case only accept batches clipped to that rectangle.
+struct InsetDepth {
+    const GpuTexture* depth = nullptr;
+    RECT rect{};
+
+    bool Bounds(const DrawState& s, const Vertex* v, DWORD count, RECT& out) const {
+        const auto& vp = s.viewport;
+        if (s.target && vp.dwWidth && vp.dwHeight &&
+            (vp.dwWidth < .9f * s.target->width || vp.dwHeight < .9f * s.target->height)) {
+            out = {LONG(vp.dwX), LONG(vp.dwY), LONG(vp.dwX + vp.dwWidth), LONG(vp.dwY + vp.dwHeight)};
+            return true;
+        }
+        if (!depth || depth != s.depth) return false;
+        for (DWORD i = 0; i < count; ++i)
+            if (v[i].x < rect.left-1 || v[i].x > rect.right+1 ||
+                v[i].y < rect.top-1 || v[i].y > rect.bottom+1) return false;
+        out = rect;
+        return true;
+    }
+};
+InsetDepth g_inset_depth;
+
 // Binds the device's pipeline for a draw. Returns false when it cannot draw.
 bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool headlamp, bool foliage, bool amplified,
-                const Vertex* vertices, DWORD vertex_count, const WORD* indices, DWORD index_count, int& coverage) {
+                const Vertex* vertices, DWORD vertex_count, const WORD* indices, DWORD index_count, int& coverage,
+                const RECT* inset = nullptr) {
     GpuTexture* rt = s->target;
     *into_twin = false;
     if (!rt || !rt->rtv) {
         return false;
     }
     mw4fx::FrameLight light{};
-    const bool smoke = g_fire.count && !g_draw_lit && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
+    const bool smoke = !inset && g_fire.count && !g_draw_lit && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
                        s->texture[0] && s->texture[0]->fire_sheet == FireSheet::Fx3 &&
                        s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_SRCALPHA &&
                        s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_INVSRCALPHA && mw4ddraw::ShellMode() == 0 &&
                        std::any_of(vertices, vertices + vertex_count, [](const Vertex& v) {
                            return v.u >= .75f && v.u <= 1 && v.v >= 0 && v.v < .5f;
                        });
-    const bool lit = (g_draw_lit || ground || blob || headlamp || foliage || amplified || smoke) && mw4fx::GetFrameLight(&light);
+    const bool lit = (g_draw_lit || ground || blob || headlamp || foliage || amplified || smoke) &&
+                     (inset ? mw4fx::GetInsetCamera(*inset, &light) : mw4fx::GetFrameLight(&light));
+    if (inset && ground) {
+        static bool logged[2]{};
+        if (!logged[lit]) {
+            Log("light: inset terrain %ldx%ld at %ld,%ld, %s\n", inset->right-inset->left,
+                inset->bottom-inset->top, inset->left, inset->top, lit ? "own projection" : "stock shading");
+            logged[lit] = true;
+        }
+    }
     const bool projected = lit && light.fx != 0 && light.fy != 0;
-    const bool compare = projected && mw4fx::Comparison() && mw4hdtex::Enhanced() &&
-                         (!s->viewport.dwWidth || s->viewport.dwWidth >= rt->width / 2);
+    const bool compare = projected && mw4fx::Comparison() && mw4hdtex::Enhanced();
     const bool shadows = compare && BuildLocalShadow(false);
     const bool modelShadows = compare && BuildLocalShadow(true);
     const bool local = compare && BuildLightShadows();
@@ -3141,7 +3392,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         c.misc[1] = 128;
     }
     static unsigned ground_frame = ~1u;
-    if (ground && projected) {
+    if (!inset && ground && projected) {
         if (ground_frame == ~1u) Log("light: local terrain receiver recognised\n");
         ground_frame = g_frame;
     }
@@ -3200,7 +3451,9 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
     if (lit && (g_draw_lit || (ground && projected) || light_cards)) {
         mw4fx::PointLight current[mw4fx::kMaxLocalLights];
         const mw4fx::PointLight* pts = current;
-        int np = light_cards ? SceneLights(&pts) : mw4fx::GetPointLights(current, ground);
+        // Native cones are in main-view coordinates. Inset terrain keeps
+        // its native beam draw and gets reprojected point lights below.
+        int np = inset ? 0 : light_cards ? SceneLights(&pts) : mw4fx::GetPointLights(current, ground);
         // Include frames with an empty atlas. Otherwise a flash starting
         // in darkness is drawn once unshadowed and again with its cube.
         if (compare && !light_cards) np = MatchEffectLights(current, np, frame + 8);
@@ -3534,6 +3787,7 @@ void ForgetBound(ID3D11ShaderResourceView* srv) {
 }
 
 void ReleaseGpuTexture(GpuTexture* t) {
+    if (g_inset_depth.depth == t) g_inset_depth = {};
     auto& batch = g_beam_ground;
     if (batch.target == t || batch.depth == t) batch.Reset();
     for (int i = 0; i < batch.beam_count; ++i) {
@@ -4019,6 +4273,10 @@ void ClearDepth(GpuTexture* depth, const RECT* rect, float z) {
     if (!ClipRect(&r, depth->width, depth->height)) {
         return;
     }
+    if (r.right-r.left < .9f * depth->width || r.bottom-r.top < .9f * depth->height)
+        g_inset_depth = {depth, r};
+    else if (g_inset_depth.depth == depth)
+        g_inset_depth = {};
     if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(depth->width) &&
         r.bottom == static_cast<LONG>(depth->height)) {
         g_ctx->ClearDepthStencilView(depth->dsv, D3D11_CLEAR_DEPTH, z, 0);
@@ -4147,9 +4405,9 @@ ID3D11ShaderResourceView* SmoothShadow(GpuTexture* src) {
 }
 
 static bool SubmitVertices(const void* data, DWORD vertex_count, const WORD* indices, DWORD index_count,
-                           D3D11_PRIMITIVE_TOPOLOGY topology) {
-    const UINT voffset = RingWrite(D3D11_BIND_VERTEX_BUFFER, &g_vb, &g_vb_size, &g_vb_pos, data,
-                                   vertex_count * sizeof(Vertex));
+                           D3D11_PRIMITIVE_TOPOLOGY topology, bool zoom = false) {
+    const UINT voffset = zoom ? 0 : RingWrite(D3D11_BIND_VERTEX_BUFFER, &g_vb, &g_vb_size, &g_vb_pos,
+                                              data, vertex_count * sizeof(Vertex));
     if (voffset == ~0u) {
         return false;
     }
@@ -4160,7 +4418,13 @@ static bool SubmitVertices(const void* data, DWORD vertex_count, const WORD* ind
     // The ring may have been re-created at a larger size.
     static ID3D11Buffer* bound_vb = nullptr;
     static ID3D11Buffer* bound_ib = nullptr;
-    if (bound_vb != g_vb) {
+    if (zoom) {
+        UINT stride = sizeof(ZoomGround::Sample), zero = 0;
+        g_ctx->IASetVertexBuffers(0, 1, &g_zoom_ground.buffer, &stride, &zero);
+        g_ctx->IASetInputLayout(g_zoom_layout);
+        g_ctx->VSSetShader(g_vs_zoom, nullptr, 0);
+        g_bound.main_pipeline = false; // restore the ordinary vertex layout on the next draw
+    } else if (bound_vb != g_vb) {
         UINT stride = sizeof(Vertex);
         UINT zero = 0;
         g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &zero);
@@ -4314,12 +4578,14 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
         }
     }
     flat_2d = flat_2d || covers_screen;
+    RECT inset{};
+    const bool mainView = !g_inset_depth.Bounds(*s, static_cast<const Vertex*>(data), vertex_count, inset);
     // Per-pixel lighting (issue #71): a mission draw of opaque models
     // (cut-outs such as foliage cards keep the game's light) whose vertices
     // carry normals (effects.cpp put them in the specular colour); checked
     // on a copy, as the vertices are the game's.
     g_draw_lit = false;
-    if (!flat_2d && mw4fx::Lighting() && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
+    if (mainView && !flat_2d && mw4fx::Lighting() && s->depth && s->rs[D3DRENDERSTATE_ZENABLE] &&
         !s->rs[D3DRENDERSTATE_ALPHATESTENABLE] && !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
         topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && mw4ddraw::ShellMode() == 0) {
         if (data != g_convert.data()) {
@@ -4483,8 +4749,9 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
                          s->depth && s->rs[D3DRENDERSTATE_ZENABLE] && mw4ddraw::ShellMode() == 0;
     const bool ground = compare && !flat_2d && !g_draw_lit && surface && (surface->hd_terrain || surface->hd_page) &&
                         !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && !s->rs[D3DRENDERSTATE_ALPHATESTENABLE];
+    const bool zoomGround = ground && s->target && g_zoom_ground.Match(*s, tv, vertex_count, indices, index_count);
     const bool blob = compare && IsMechShadow(s, tv[0]);
-    if (compare && indices && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+    if (mainView && compare && indices && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
         BlastOverlay(*s, tv[0].diffuse)) {
         static bool reported = false;
         if (!reported) {
@@ -4497,7 +4764,7 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     }
     // Bandit Hideaway: 64-square headlamp projected onto the terrain.
     // Require the pack file and draw state so other additive effects stay intact.
-    const bool headlamp = compare && surface && surface->hd_headlamp && surface->width == 64 && surface->height == 64 &&
+    const bool headlamp = mainView && compare && surface && surface->hd_headlamp && surface->width == 64 && surface->height == 64 &&
                           s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && !s->rs[D3DRENDERSTATE_ZWRITEENABLE] &&
                           s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_ONE &&
                           s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_ONE;
@@ -4508,26 +4775,25 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     const bool solid = !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && s->rs[D3DRENDERSTATE_ZWRITEENABLE];
     // Camera-facing cards can have constant depth, so flat_2d is not a
     // reliable way to reject overlays here.
-    const bool foliage = compare && s->target && surface && surface->hd && surface->hd_cutout &&
-                         (masked || solid) && (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2);
+    const bool foliage = mainView && compare && s->target && surface && surface->hd && surface->hd_cutout &&
+                         (masked || solid);
     // Only accept main-camera mesh transforms. Buildings have no skin
     // or vehicle normal map. Exclude terrain, masks and blended effects.
     const bool unit = surface && (surface->hd_skin || (surface->hd_file && surface->hd_normal));
-    const bool model = compare && !flat_2d && solid && !foliage && !ground &&
+    const bool model = mainView && compare && !flat_2d && solid && !foliage && !ground &&
                        !s->rs[D3DRENDERSTATE_ALPHATESTENABLE] && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
-                       s->target && (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2) &&
+                       s->target &&
                        (unit || g_draw_lit || (surface && surface->hd_file)) &&
                        mw4fx::IdentifyCasters(static_cast<const BYTE*>(data), sizeof(Vertex), vertex_count, !unit);
     int coverage = 0;
     const bool applied = ApplyState(s, &into_twin, ground, blob, headlamp, foliage, model && unit && !g_draw_lit,
-                                    tv, vertex_count, indices, index_count, coverage);
+                                    tv, vertex_count, indices, index_count, coverage, mainView || zoomGround ? nullptr : &inset);
     g_shadow_srv = nullptr;
     g_flat_icon = false;
     if (!applied) {
         return D3D_OK;
     }
-    if (compare && surface && surface->fire_sheet != FireSheet::None && s->target &&
-        (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2) &&
+    if (mainView && compare && surface && surface->fire_sheet != FireSheet::None && s->target &&
         topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
         s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_ONE && s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_ONE)
         g_fire.Capture(surface->fire_sheet, tv, vertex_count, indices, index_count);
@@ -4582,9 +4848,12 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
         indices = nullptr;
         topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
-    if (!SubmitVertices(data, vertex_count, indices, index_count, topology)) return D3D_OK;
-    if (ground && solid && s->target && (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2))
+    if (!SubmitVertices(data, vertex_count, indices, index_count, topology, zoomGround)) return D3D_OK;
+    if (mainView && ground && solid && s->target && !zoomGround) {
+        const size_t first = g_beam_ground.triangles.size();
         g_beam_ground.Capture(*s, tv, vertex_count, indices, index_count, topology);
+        g_zoom_ground.Remember(*s, first);
+    }
     if (coverage) {
         g_beam_ground.beams[coverage-1].covered = g_beam_ground.triangles.size();
         static bool logged = false;
@@ -4601,8 +4870,6 @@ HRESULT Clear(DrawState* s, DWORD count, const D3DRECT* rects, DWORD flags, DWOR
     if (!g_ready || !s->target) {
         return D3D_OK;
     }
-    if (s->target == g_beam_ground.target && !count && (flags & D3DCLEAR_ZBUFFER) &&
-        (!s->viewport.dwWidth || s->viewport.dwWidth >= s->target->width / 2)) g_beam_ground.Reset();
     RECT vp = {static_cast<LONG>(s->viewport.dwX), static_cast<LONG>(s->viewport.dwY),
                static_cast<LONG>(s->viewport.dwX + s->viewport.dwWidth),
                static_cast<LONG>(s->viewport.dwY + s->viewport.dwHeight)};
@@ -4622,6 +4889,8 @@ HRESULT Clear(DrawState* s, DWORD count, const D3DRECT* rects, DWORD flags, DWOR
             FillRect(s->target, r, color);
         }
         if ((flags & D3DCLEAR_ZBUFFER) && s->depth) {
+            if (s->target == g_beam_ground.target && r.right-r.left >= .9f*s->target->width &&
+                r.bottom-r.top >= .9f*s->target->height) g_beam_ground.Reset();
             ClearDepth(s->depth, &r, z);
         }
     }
@@ -4769,6 +5038,8 @@ void DrawLine(GpuTexture* dst, const RECT& clip, float x0, float y0, float x1, f
 
 HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     ++g_frame;
+    g_inset_depth = {};
+    g_zoom_ground.Finish();
     g_beam_ground.Reset();
     // OnPresent has just completed the camera for the captured draws.
     if (src && mw4ddraw::ShellMode() == 0 && mw4fx::Comparison() && mw4hdtex::Enhanced()) {
@@ -4783,6 +5054,7 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     }
     g_fire.Finish(g_next_foliage.camera, GetTickCount());
     std::swap(g_foliage, g_next_foliage);
+    g_next_foliage.crossing.clear();
     g_next_foliage.draws.clear();
     g_next_foliage.vertices.clear();
     if (!g_ready || !hwnd || !src || !src->srv) {
