@@ -107,17 +107,26 @@ Leave it unticked to keep MW4's controls. Details in `docs/HOOK.md`.
 
 ### Optional: full company in campaign missions (experimental)
 
-Ticked in the installer (issue #21): campaign missions that allow lancemates
-allow **7**, so you can field 8 'Mechs. The pre-mission screen opens the
-**Secondary Lance**; it needs a lance commander, and the pilots and 'Mechs
-come from your company as usual. Missions are not rebalanced for it.
+With **Full company** enabled, you can field up to eight 'Mechs in campaign
+missions that allow lancemates. **Checkmate** keeps its four-'Mech limit
+(you and three lancemates), and solo missions stay solo. The Secondary Lance
+needs a lance commander, and you supply the pilots and 'Mechs. Mission
+difficulty is unchanged.
+
+### Instant Action
+
+All **55 Mission Play scenarios** allow up to eight 'Mechs, including
+Checkmate, Wolf Trial and the Solaris arenas. You can leave slots empty.
+This works with either campaign setting. Wave and Basic Training keep their
+original limits.
 
 ### Direct3D 11, per-pixel lighting and upscaled textures (3.0)
 
 Since 3.0 the game always draws through **Direct3D 11** instead of its 2002
 Direct3D 7 path (issue #70), and two visual upgrades are on by default.
-**Ctrl+F10** in a mission switches both off together, back to the original
-look, and on again:
+Press **Ctrl+F10** in a mission to switch between the original graphics
+and all installed enhancements. The top-left corner briefly shows
+**remastered on** or **remastered off**.
 
 - **per-pixel lighting** (issues #71, #173): 'Mechs and buildings lit per
   pixel from their own normals and the game's sun, with relief from the
@@ -128,8 +137,7 @@ look, and on again:
   itself (see step 2 above); untick the checkbox to skip them and keep the
   original textures.
 
-**Ctrl+F9** toggles enhanced lighting and shadows in missions. They start on.
-**F9 ON** adds armor highlights, light from flashes on the ground,
+Remastered graphics also add armor highlights, light from flashes on the ground,
 per-pixel spot and projector lights, and nearby shadows from 'Mechs,
 vehicles and foliage. 'Mechs, vehicles, opaque buildings and trees
 can block searchlights, including other 'Mechs' beams. The beams have
@@ -138,9 +146,7 @@ explosions and laser flashes. Reactor shadows soften and lose contrast
 with distance, then fade as the blast ends. Visible flames and fireballs
 can light the ground, nearby objects and smoke even when MW4 supplies
 no light for the effect.
-**F9 OFF** keeps the existing per-pixel lighting, HD textures and anti-aliasing.
-Ctrl+F10 preserves this choice for the session. Use the HD texture pack
-to see the terrain, skin and shadow changes.
+Use the HD texture pack to see the terrain, skin and shadow changes.
 
 The patch does **not** reimplement the engine or change the single-player
 campaign.
@@ -148,8 +154,7 @@ campaign.
 ### What stays original
 
 - original models, water, skies, effects, HUD layout and 4:3 picture
-- Ctrl+F10 turns the new lighting and textures off, giving the game's own
-  picture
+- Ctrl+F10 turns off the new lighting, shadows, textures and anti-aliasing
 - no HDR, TAA, baked GI, new water, replacement art, grass/clutter, model
   replacement, widescreen/FOV changes, or HUD restyling
 - no 64-channel audio change

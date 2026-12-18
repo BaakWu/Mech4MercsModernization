@@ -587,7 +587,7 @@ float4 ps_main(VSOut i) : SV_Target {
             other -= min(other, 0) * (shadow.y * lamb.w);
             float3 base = lamb.rgb + lcol.rgb * (direct * d * lerp(lcol.w, 1.0, vis)) + other;
             diff.rgb = saturate(base * PointShadow(pointShadow) + pointl);
-            // [debug] light_views (Ctrl+Shift+F9): 1 the normal, 2 the sun term,
+            // [debug] light_view: 1 the normal, 2 the sun term,
             // 3 the other light (grey = none), 4 the terrain shadow.
             if (lrelief.w > 0.5) {
                 int view = (int)lrelief.w;
@@ -3218,10 +3218,10 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         }
     }
     const bool projected = lit && light.fx != 0 && light.fy != 0;
-    const bool compare = projected && mw4fx::Comparison() && mw4hdtex::Enhanced();
-    const bool shadows = compare && BuildLocalShadow(false);
-    const bool modelShadows = compare && BuildLocalShadow(true);
-    const bool local = compare && BuildLightShadows();
+    const bool sceneLighting = projected && mw4fx::SceneLighting() && mw4hdtex::Enhanced();
+    const bool shadows = sceneLighting && BuildLocalShadow(false);
+    const bool modelShadows = sceneLighting && BuildLocalShadow(true);
+    const bool local = sceneLighting && BuildLightShadows();
     // A render target sampled as a texture: its twin's drawing first.
     for (int stage = 0; stage < 2; ++stage) {
         if (s->texture[stage] && s->texture[stage] != rt) {
@@ -3271,7 +3271,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         frame[5] = light.fy;
         frame[6] = light.cx;
         frame[7] = light.cy;
-        if (compare) ShadowView(light, frame + 8);
+        if (sceneLighting) ShadowView(light, frame + 8);
     }
     if (memcmp(frame, g_bound.frame, sizeof(frame)) != 0) {
         g_ctx->UpdateSubresource(g_cb_frame, 0, nullptr, frame, 0, 0);
@@ -3414,7 +3414,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         if (amplified) c.misc2[3] = 5;
     }
     DWORD pair[2];
-    if (compare && headlamp && BeamEndpoints(vertices, vertex_count, indices, index_count, pair)) {
+    if (sceneLighting && headlamp && BeamEndpoints(vertices, vertex_count, indices, index_count, pair)) {
         const Vertex& a = vertices[pair[0]];
         const Vertex& b = vertices[pair[1]];
         auto& batch = g_beam_ground;
@@ -3447,7 +3447,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
     // meshes that supply different lights. Use one complete set for all
     // of them, in the same camera as the atlas. Meshes with normals
     // already get local lighting through the model shader.
-    const bool light_cards = (foliage && !g_draw_lit && local) || (smoke && compare);
+    const bool light_cards = (foliage && !g_draw_lit && local) || (smoke && sceneLighting);
     if (lit && (g_draw_lit || (ground && projected) || light_cards)) {
         mw4fx::PointLight current[mw4fx::kMaxLocalLights];
         const mw4fx::PointLight* pts = current;
@@ -3456,7 +3456,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         int np = inset ? 0 : light_cards ? SceneLights(&pts) : mw4fx::GetPointLights(current, ground);
         // Include frames with an empty atlas. Otherwise a flash starting
         // in darkness is drawn once unshadowed and again with its cube.
-        if (compare && !light_cards) np = MatchEffectLights(current, np, frame + 8);
+        if (sceneLighting && !light_cards) np = MatchEffectLights(current, np, frame + 8);
         c.lrelief[2] = static_cast<float>(np);
         for (int q = 0; q < np; ++q) {
             memcpy(c.lpt[2 * q], pts[q].pos, sizeof(float) * 3);
@@ -3470,7 +3470,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
                     if (g_lights.ids[j] == pts[q].id) c.light_tile[q / 4][q % 4] = j + 1;
             }
         }
-        if (smoke && compare) {
+        if (smoke && sceneLighting) {
             c.misc2[3] = 7;
             static bool logged = false;
             if (!logged) {
@@ -4745,13 +4745,13 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     }
     bool into_twin = false;
     const GpuTexture* surface = s->texture[0];
-    const bool compare = mw4fx::Comparison() && mw4hdtex::Enhanced() &&
-                         s->depth && s->rs[D3DRENDERSTATE_ZENABLE] && mw4ddraw::ShellMode() == 0;
-    const bool ground = compare && !flat_2d && !g_draw_lit && surface && (surface->hd_terrain || surface->hd_page) &&
+    const bool sceneLighting = mw4fx::SceneLighting() && mw4hdtex::Enhanced() &&
+                               s->depth && s->rs[D3DRENDERSTATE_ZENABLE] && mw4ddraw::ShellMode() == 0;
+    const bool ground = sceneLighting && !flat_2d && !g_draw_lit && surface && (surface->hd_terrain || surface->hd_page) &&
                         !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && !s->rs[D3DRENDERSTATE_ALPHATESTENABLE];
     const bool zoomGround = ground && s->target && g_zoom_ground.Match(*s, tv, vertex_count, indices, index_count);
-    const bool blob = compare && IsMechShadow(s, tv[0]);
-    if (mainView && compare && indices && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+    const bool blob = sceneLighting && IsMechShadow(s, tv[0]);
+    if (mainView && sceneLighting && indices && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
         BlastOverlay(*s, tv[0].diffuse)) {
         static bool reported = false;
         if (!reported) {
@@ -4764,7 +4764,7 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     }
     // Bandit Hideaway: 64-square headlamp projected onto the terrain.
     // Require the pack file and draw state so other additive effects stay intact.
-    const bool headlamp = mainView && compare && surface && surface->hd_headlamp && surface->width == 64 && surface->height == 64 &&
+    const bool headlamp = mainView && sceneLighting && surface && surface->hd_headlamp && surface->width == 64 && surface->height == 64 &&
                           s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && !s->rs[D3DRENDERSTATE_ZWRITEENABLE] &&
                           s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_ONE &&
                           s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_ONE;
@@ -4775,12 +4775,12 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     const bool solid = !s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] && s->rs[D3DRENDERSTATE_ZWRITEENABLE];
     // Camera-facing cards can have constant depth, so flat_2d is not a
     // reliable way to reject overlays here.
-    const bool foliage = mainView && compare && s->target && surface && surface->hd && surface->hd_cutout &&
+    const bool foliage = mainView && sceneLighting && s->target && surface && surface->hd && surface->hd_cutout &&
                          (masked || solid);
     // Only accept main-camera mesh transforms. Buildings have no skin
     // or vehicle normal map. Exclude terrain, masks and blended effects.
     const bool unit = surface && (surface->hd_skin || (surface->hd_file && surface->hd_normal));
-    const bool model = mainView && compare && !flat_2d && solid && !foliage && !ground &&
+    const bool model = mainView && sceneLighting && !flat_2d && solid && !foliage && !ground &&
                        !s->rs[D3DRENDERSTATE_ALPHATESTENABLE] && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
                        s->target &&
                        (unit || g_draw_lit || (surface && surface->hd_file)) &&
@@ -4793,7 +4793,7 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     if (!applied) {
         return D3D_OK;
     }
-    if (mainView && compare && surface && surface->fire_sheet != FireSheet::None && s->target &&
+    if (mainView && sceneLighting && surface && surface->fire_sheet != FireSheet::None && s->target &&
         topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
         s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_ONE && s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_ONE)
         g_fire.Capture(surface->fire_sheet, tv, vertex_count, indices, index_count);
@@ -5042,7 +5042,7 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     g_zoom_ground.Finish();
     g_beam_ground.Reset();
     // OnPresent has just completed the camera for the captured draws.
-    if (src && mw4ddraw::ShellMode() == 0 && mw4fx::Comparison() && mw4hdtex::Enhanced()) {
+    if (src && mw4ddraw::ShellMode() == 0 && mw4fx::SceneLighting() && mw4hdtex::Enhanced()) {
         mw4fx::FrameCasters(&g_next_foliage.camera);
         g_next_foliage.width = src->width;
         g_next_foliage.height = src->height;

@@ -5,8 +5,7 @@
 // system-memory texture into a video-memory one), level 0 is identified by
 // HdKey and, when the pack has a copy, that copy (a BC7 .dds with its own mip
 // chain) is loaded once and drawn instead. The game's own texture is still
-// uploaded and kept, so the hotkey ([graphics] hd_textures_key, default
-// Ctrl+F11) switches between the two at once: the game's texture
+// uploaded and kept, so Ctrl+F10 switches between the two at once. The game's
 // coordinates are 0..1, so the larger copy draws in the same place.
 //
 // [debug] tex_dump=1 writes each uploaded texture the pack does not have to
@@ -157,24 +156,14 @@ double g_upload_ms = 0, g_upload_max_ms = 0;
 const char* g_upload_path = "";
 bool g_made = false;
 bool g_pack = false;    // index loaded
-bool g_shown = true;    // HD copies drawn (the hotkey flips it)
 bool g_dump = false;
 bool g_light_fit = false;  // [debug] light_fit (issue #71 experiment)
-bool g_automation = false;
 std::wstring g_dir;
 std::wstring g_normal_dir;  // [graphics] normal_maps_dir (issue #173)
 std::unordered_map<std::string, ID3D11ShaderResourceView*> g_normals;
 std::unordered_map<uint64_t, std::vector<IndexEntry>> g_index;
 std::unordered_map<uint64_t, Loaded> g_loaded;
 std::unordered_map<uint64_t, bool> g_dumped;
-UINT g_vk = VK_F11;
-bool g_need_ctrl = true;
-// No [graphics] hd_textures_key (the release, owner 2026-12-11): the textures
-// follow the one switch of the new look, Ctrl+F10 (effects.cpp), instead of
-// a key of their own.
-bool g_linked = true;
-bool g_key_down = false;
-DWORD g_badge_until = 0;
 unsigned g_uploads = 0, g_hits = 0, g_misses = 0, g_failed = 0;
 uint64_t g_bytes = 0;
 
@@ -527,7 +516,6 @@ void Init() {
     const std::wstring ini = dir + L"mw4hook.ini";
     g_dump = GetPrivateProfileIntW(L"debug", L"tex_dump", 0, ini.c_str()) != 0;
     g_light_fit = GetPrivateProfileIntW(L"debug", L"light_fit", 0, ini.c_str()) != 0;
-    g_automation = GetPrivateProfileIntW(L"debug", L"automation", 0, ini.c_str()) != 0;
     if (GetPrivateProfileIntW(L"graphics", L"hd_textures", 0, ini.c_str()) == 0 && !g_dump) {
         return;
     }
@@ -538,22 +526,6 @@ void Init() {
     if (!g_dir.empty() && g_dir.back() != L'\\') {
         g_dir += L'\\';
     }
-    wchar_t key[64] = {};
-    GetPrivateProfileStringW(L"graphics", L"hd_textures_key", L"", key, 64, ini.c_str());
-    _wcslwr_s(key);
-    g_linked = key[0] == L'\0' || wcscmp(key, L"none") == 0;
-    if (g_linked) {
-        wcscpy_s(key, L"the new look's switch (ctrl+f10)");
-    }
-    g_need_ctrl = wcsstr(key, L"ctrl+") != nullptr;
-    const wchar_t* f = wcsrchr(key, L'f');
-    if (f && f[1] >= L'1' && f[1] <= L'9') {
-        const int n = _wtoi(f + 1);
-        if (n >= 1 && n <= 24) {
-            g_vk = VK_F1 + n - 1;
-        }
-    }
-    g_shown = GetPrivateProfileIntW(L"graphics", L"hd_textures_shown", 1, ini.c_str()) != 0;
     {
         wchar_t bias[32] = {};
         GetPrivateProfileStringW(L"graphics", L"hd_terrain_lod_bias", L"0", bias, 32, ini.c_str());
@@ -588,7 +560,8 @@ void Init() {
             LoadSigs();
         }
     }
-    Log("hdtex: %s, shown %d, key %ls%s\n", g_pack ? "pack loaded" : "no pack", g_shown ? 1 : 0, key,
+    Log("hdtex: %s, shown %d, on the new look's switch (ctrl+f10)%s\n",
+        g_pack ? "pack loaded" : "no pack", mw4fx::Remastered() ? 1 : 0,
         g_dump ? ", dumping" : "");
 }
 
@@ -1805,25 +1778,15 @@ void OnRelease(GpuTexture* t) {
     Unuse(t);
 }
 
-bool Enhanced() { return g_pack && g_shown; }
-
-bool Linked() {
-    Init();
-    return g_linked;
-}
+bool Enhanced() { return g_pack && mw4fx::Remastered(); }
 
 bool PackLoaded() {
     Init();
     return g_pack;
 }
 
-void FollowLook(bool shown) {
-    Init();
-    if (!g_linked || !g_pack || g_shown == shown) {
-        return;
-    }
-    g_shown = shown;
-    Log("hdtex: %s textures\n", g_shown ? "upscaled" : "original");
+void LogSelection() {
+    Log("hdtex: %s textures\n", mw4fx::Remastered() ? "upscaled" : "original");
     Stats();
 }
 
@@ -1854,7 +1817,7 @@ bool Tracing() { return g_dump; }
 
 float TerrainLodBias() { return g_terrain_bias; }
 
-unsigned Antialias() { return g_shown ? g_antialias : 0; }
+unsigned Antialias() { return mw4fx::Remastered() ? g_antialias : 0; }
 
 bool LightFit() { return g_light_fit; }
 
@@ -1871,44 +1834,8 @@ bool Traced(const GpuTexture* t) {
 }
 
 ID3D11ShaderResourceView* Pick(const GpuTexture* t, bool* hd) {
-    *hd = g_shown && t->hd;
+    *hd = mw4fx::Remastered() && t->hd;
     return *hd ? t->hd : t->srv;
-}
-
-void OnPresent(GpuTexture* frame, const RECT& area) {
-    Init();
-    if (!g_pack || g_linked) {
-        return;  // linked: the new look's switch (mw4fx::OnPresent) flips them
-    }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-    const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(g_vk) & 0x8000) &&
-                      (!g_need_ctrl || (GetAsyncKeyState(VK_CONTROL) & 0x8000));
-    // Test automation ([debug] automation=1) switches with a request file,
-    // as it never sends real key presses.
-    bool requested = false;
-    if (g_automation) {
-        const std::wstring req = GameDir() + L"mw4hook-hdtex.req";
-        if (GetFileAttributesW(req.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileW(req.c_str());
-            requested = true;
-        }
-    }
-    if ((down && !g_key_down) || requested) {
-        g_shown = !g_shown;
-        g_badge_until = GetTickCount() + 2500;
-        Log("hdtex: %s textures\n", g_shown ? "upscaled" : "original");
-        Stats();
-    }
-    g_key_down = down;
-    // A small square in the top-left corner for a moment after a switch:
-    // green = upscaled, grey = original.
-    if (static_cast<LONG>(g_badge_until - GetTickCount()) > 0) {
-        const int s = (area.bottom - area.top) / 30 + 8;
-        RECT r = {area.left + s / 2, area.top + s / 2, area.left + s / 2 + s, area.top + s / 2 + s};
-        FillRects(frame, area, &r, 1, 2, 0x101010);
-        FillRects(frame, area, &r, 1, 0, g_shown ? 0x40FF40 : 0x909090);
-    }
 }
 
 // The map being loaded, from the game's own files (the dinput proxy's

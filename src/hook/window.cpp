@@ -9,7 +9,7 @@
 //
 // Window hooks (user32 imports of MW4Mercs.exe):
 //   - CreateWindowExA: create the main window at the selected client size and
-//     subclass it to catch Alt+Enter.
+//     subclass it to catch Alt+Enter and Maximize.
 //   - SetWindowPos: when GameOS sizes the window for windowed mode, restore
 //     the framed style if the window is still the fullscreen popup, keep the
 //     client area at the selected resolution (the shell itself renders at its
@@ -109,14 +109,19 @@ POINT CenteredOrigin(SIZE size) {
 }
 
 LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    // Route the title bar through the checkbox too. GameOS otherwise
+    // enters exclusive fullscreen and can lose its attached surface.
+    const bool maximize = msg == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_MAXIMIZE &&
+                          GetConfig().window_enabled && g_windowed_launch;
     const bool alt_enter = (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP ||
                             msg == WM_SYSCHAR) &&
                            wparam == VK_RETURN && (lparam & (1 << 29));
-    if (alt_enter && GetConfig().display_enabled) {
+    if ((maximize || alt_enter) && GetConfig().display_enabled) {
         const bool first_press = msg == WM_SYSKEYDOWN && !(lparam & (1 << 30));
-        if (first_press) {
-            Log("Alt+Enter: Windowed -> %d\n", DesiredWindowed() ? 0 : 1);
-            SetWindowedMode(!DesiredWindowed());
+        if (first_press || (maximize && DesiredWindowed())) {
+            const bool windowed = !DesiredWindowed();
+            Log("%s: Windowed -> %d\n", maximize ? "Maximize" : "Alt+Enter", windowed ? 1 : 0);
+            SetWindowedMode(windowed);
         }
         return 0;  // GameOS' own toggle must not run
     }

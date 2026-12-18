@@ -133,7 +133,10 @@ setup asks `SetWindowPos` for a client of its render size; the hook replaces
 that with the layout for the setting (framed + selected size, or borderless +
 monitor rectangle). The checkbox, Alt+Enter and Resolution changes apply the
 same layout directly, because a same-size `gos_SetScreenMode` request would be
-ignored by GameOS. The window procedure is subclassed only to catch Alt+Enter.
+ignored by GameOS. The window procedure catches Alt+Enter and Maximize.
+Maximize turns Windowed off and saves the choice. This keeps GameOS out of
+exclusive fullscreen, where GetAttachedSurface could fail with DDERR_NOTFOUND
+on the roster screen. Press Alt+Enter to restore the framed window.
 
 ### Present scaling and cursor
 
@@ -1258,7 +1261,8 @@ missions that allow lancemates allow the full company of **7** (8 'Mechs with
 the player): the pre-mission screen opens the **Secondary Lance** column and
 those lancemates drop at the mission's `SecondaryLanceStart` drop zone. Every
 campaign mission already has that drop zone; MekTek's own campaign uses it
-for its two-lance missions. Missions without lancemates (0) stay solo.
+for its two-lance missions. Solo missions stay solo. Tharkad - Checkmate
+keeps the campaign's three lancemate slots, for four 'Mechs with the player.
 
 Each campaign mission has a record built from the campaign definition's
 `NumLancemates` key (compiled at 3.1c `0x0059AEB6`); the count is at
@@ -1274,24 +1278,10 @@ Each campaign mission has a record built from the campaign definition's
 All of them get the record from one lookup, `CampaignMissionById`
 (`0x0059A960`: walk the campaign's mission list for `record+0x38 == id`). The
 hook detours its first 7 bytes (`mov ecx,[ecx+10h]; mov edx,[esp+4]`),
-lets it run, and raises a count of 1-6 to 7 in the record it returns. The
-record is the campaign's in-memory definition, not part of the save.
-
-**Empty second-lance drop zones.** A drop zone hands out positions from its
-markers (`DropZoneNextPosition`, `0x004E61F0`: cycle the marker list at
-`zone+0x174`, return the first clear spot); a zone without markers returns
-the zone object's own location. Stock missions take at most the first lance
-(4 'Mechs), so a mission's `SecondaryLanceStart` is never used in the stock
-game, and in some missions it has no markers: Tharkad - Checkmate's is empty
-(`PlayerStart` has 4). With the full company the second lance then dropped
-far from the player, listed on the HUD roster but not on the radar. With
-`full_company=1` the hook also detours `DropZoneNextPosition` (6 bytes,
-`sub esp,0A0h`) for the player / lancemate spawn only (the call at
-`0x00533520`, matched by return address; enemy and other spawns are not
-touched). It records the positions the first lance gets; when a lancemate's
-zone has no markers, the 'Mech is placed beside one of them instead, 40 m
-sideways per extra 'Mech, facing the same way. Verified in Checkmate with the full company (7 lancemates): four `drop zone has no positions; 'Mech placed 40 m beside the
-first lance` lines, and all the lancemates on the radar around the player.
+lets it run, and raises a count of 1-6 to 7, except for Checkmate (id
+31352). The lookup leaves Checkmate's count alone in both modes. All four
+campaign definitions specify three, while Mission Play supplies seven in
+its own record. Saves and the archive on disk are unchanged.
 
 The game's own rules still apply: the Secondary Lance needs a lance commander
 (a pilot who can lead; launch error 3307 otherwise), and the lancemates come
@@ -1303,6 +1293,47 @@ Verified (2026-11-17) on an existing campaign save, Eaton - Merc Alley (stock
 the Secondary Lance column accepts a commander, and in the mission the HUD's
 lance roster lists the secondary lancemate under the divider (Rufus, Shredder
 | Hannibal).
+
+### Instant Action Mission Play and drop positions
+
+All 55 Mission Play scenarios allow the player plus seven lancemates,
+regardless of `[campaign] full_company`. Wave and Basic Training use
+separate definitions that the hook leaves alone.
+
+On `MW4Mercs.exe` 51.03.01.0030 (SHA-256
+`72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41`),
+the existing `#VBD` member hook at `0x00419150` reads the private buffer
+for `campaigns\instantaction.campaign` in `props.mw4`. It checks the 51
+paths, the 180-byte records and the tail before changing the list. With
+`[instant_action] all_missions=1` (default, #88), it appends Checkmate,
+Wolf Trial, Griffon Base and Grand Championship. The DWORD at record
+offset 8 is `NumLancemates`. The hook remembers which rows had zero and
+sets every count to seven. Turning off the four extra scenarios keeps the
+original 51 rows with seven slots each.
+
+`DropZoneNextPosition` at `0x004E61F0` (six bytes `81 EC A0 00 00 00`)
+cycles the marker list at `zone+0x174`. The detour only adjusts calls
+from the lancemate spawn site at `0x00533520`, matched by return address.
+The existing shell callback at `0x00506770` clears placement on mission
+type selection (54) and results (88). At launch only Mission Play resubmits
+the selected mission row (71). Campaign region selection (30) enables the
+empty-zone fallback only with the campaign option on.
+
+- An empty `SecondaryLanceStart` returns the zone's own location, which
+  can be far away. Use the first lance's positions shifted 40 m sideways,
+  increasing the distance after each pass through the positions.
+- The 21 originally solo maps may have only one start marker. Wolf Trial
+  returned the same spot three times. Place the seven lancemates around
+  the first returned position on a 30 m grid, leaving the centre free.
+  These offsets do not check for obstacles.
+
+Verified on fresh 3.1c extractions (2026-12-18). With the campaign option
+on, Fooby's Checkmate save showed a disabled Secondary Lance and launched
+with three lancemates. With the option off, Mission Play launched Wolf
+Trial, Coliseum - Light and Checkmate with seven distinct lancemate
+positions each. The Solaris HUD listed seven Archers. An offline check of
+the transformed list found seven slots on all 55 rows and on all 51 with
+the extension disabled.
 
 ### Vanilla campaign pilots (`[campaign] vanilla=1`; issue #48)
 
@@ -1523,7 +1554,7 @@ game's handler sees it.
 | mouse step | `0x0054EDA0` | 5-byte detour (aim point; pass-through when off) |
 | new-'Mech skin copy | `0x00625E39`, `0x00625967` | 6-byte detours (a new pilot's default camouflage) |
 | campaign mission lookup | `0x0059A960` | 7-byte detour (full company, opt-in) |
-| drop zone next position | `0x004E61F0` | 6-byte detour (lancemates in an empty drop zone, full company) |
+| drop zone next position | `0x004E61F0` | 6-byte detour (Mission Play and optional campaign lance placement) |
 | `gos_Malloc` current heap | `0x006FAA19` | 11 bytes: a null current heap falls through to the default heap (#47) |
 | GameOS error handler | `0x006FF600` | 9-byte detour (logs the error text, #47) |
 | ABL routine call | `0x00667D40` | none: a vectored exception handler logs faults inside it (#44) |
@@ -1564,8 +1595,10 @@ gyro_carry=1    ; with Gyro Aim: legs turning toward the aim point carry the tor
 class_filter=1 ; MechLab Class droplist (All/Light/Medium/Heavy/Assault)
 default_camo=None ; a new pilot's camouflage (code char, or None; empty = Pink)
 [campaign]
-full_company=0 ; 7 lancemates in campaign missions that allow 1-6 (opt-in)
+full_company=0 ; 7 lancemates except solo missions and Checkmate (opt-in)
 vanilla=1      ; Roster > New: Vanilla Campaign box (original 'Mechs/weapons in the Free Market)
+[instant_action]
+all_missions=1 ; add the four missing Mission Play maps (all maps allow 7 lancemates)
 [hud]
 sharp=1       ; sharper HUD images (2x below 960 px tall, 4x from there)
 names=1       ; roster 'Mech names redrawn from the MicroStyle font

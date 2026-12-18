@@ -7,6 +7,19 @@
   `dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`.
 - **`mw4patch.exe`** (console) is the command-line build, for testing.
 
+For a local GUI installer without staging HD content, run
+`pwsh ./tools/New-Mw4Release.ps1 -SetupOnly`. It writes
+`artifacts\MW4Mercs-ModernizationPatch-Setup-<version>-local.exe` and
+leaves the release manifest alone. The installer can still fetch optional
+content unless launched with `--no-download`.
+
+Before replacing installed files, Setup stages both DLLs in the selected
+folder and asks Windows to map each image without running its entry point.
+If either check fails, Setup removes its temporary files and reports the
+failure in the log (exit code 4 in the CLI). This catches application control
+blocks such as Windows error 4551. The check does not resolve imported DLLs
+or exercise game startup.
+
 ## GUI installer
 
 One window:
@@ -27,7 +40,9 @@ One window:
     unless this checkbox is changed.
   - *Full company in campaign missions* (optional, experimental; writes
     `[campaign] full_company=1`): campaign missions that allow lancemates
-    allow 7, including the Secondary Lance (issue #21).
+    allow seven, except Checkmate, which keeps three (issue #21). Instant
+    Action Mission Play allows seven lancemates on all 55 scenarios with
+    either checkbox setting. Wave and Basic Training are unchanged.
   - *Upscaled movies* (optional, ticked by default; issue #52): the 21
     AI-upscaled movies (`tools/hdmovies/`, about 270 MB) into `mw4patch-hd\`,
     which the ddraw proxy shows in place of the game's movies

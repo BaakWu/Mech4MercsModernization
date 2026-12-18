@@ -2,6 +2,8 @@
 param(
     # Skip rebuilding (use what is in artifacts\).
     [switch]$NoBuild,
+    # Local installer only. Leave the release manifest and HD files alone.
+    [switch]$SetupOnly,
     # The approved upscaled texture pack and the skins' normal maps (both
     # gitignored, tools\hdtextures): built into the release's texture bundles
     # (dist\MW4Mercs-ModernizationPatch-Textures-<pack>-<k>of<n>.mw4tex).
@@ -66,7 +68,11 @@ if ($ini -match '(?im)^\s*(hd_textures_dir|normal_maps_dir)\s*=') { throw 'mw4ho
 
 $setup = Join-Path $repo 'artifacts\MW4Mercs-ModernizationPatch-Setup.exe'
 if (-not (Test-Path $setup)) { throw "Missing build output: $setup" }
-$out = Join-Path $dist "MW4Mercs-ModernizationPatch-Setup-$version.exe"
+$out = if ($SetupOnly) {
+    Join-Path $repo "artifacts\MW4Mercs-ModernizationPatch-Setup-$version-local.exe"
+} else {
+    Join-Path $dist "MW4Mercs-ModernizationPatch-Setup-$version.exe"
+}
 Copy-Item $setup $out -Force
 
 Write-Host "Release: $out"
@@ -74,6 +80,8 @@ Write-Host ("SHA-256: {0}" -f (Get-FileHash $out -Algorithm SHA256).Hash.ToLower
 foreach ($f in 'dinput.dll', 'ddraw.dll', 'mw4hook.ini') {
     Write-Host ('  {0}  {1} (embedded)' -f (Get-FileHash (Join-Path $repo "artifacts\hook\$f") -Algorithm SHA256).Hash.ToLowerInvariant(), $f)
 }
+
+if ($SetupOnly) { return }
 
 # The textures ship as one object per file (owner decision 2026-12-12):
 # dist\textures\<sha256> plus the fragment dist\manifest-textures.ini,

@@ -39,6 +39,9 @@ unless `-Force` closes it).
    ticked), clicking it through window messages.
 2. Adds `[debug] automation=1` and the intro skip (test only), starts the game
    from the patch's shortcut and plays through every feature (below).
+   If a saved pilot already uses the default name `regtest`, the test
+   picks the first free numbered name (`regtest1`, `regtest2`, etc.).
+   An explicit `-PilotName` still takes precedence.
 3. Removes the test settings, runs the installer again (update), uninstalls,
    compares the folder with `manifests/mw4-mercs-3.1c-full.sha256`, and puts
    the pilot saves back.
@@ -74,6 +77,15 @@ behaviour.
 The hook writes the test traces only with `[debug] automation=1`
 (`docs/HOOK.md`, "Testing without touching the desktop").
 
+For IA-1 the first attempt uses the newly opened lancemate list's starting
+position. If the game reports a different selection, the retry scrolls
+all the way up before picking again. The test still verifies the skill
+and chassis of every slot. The trace reads the name through the pointer
+passed to shell command 56 so a printable address cannot hide a selection.
+The test checks the slot count when Mission Play builds its list. On launch
+it waits for Eaton's nonzero starting heading before sending controls. The
+first aim trace can appear during the intro, while the controls are inactive.
+
 | Id | Checks | How |
 |---|---|---|
 | INST-1 | install (#35) | install record, `imagehlp.dll` renamed to `imagehlp.dll.mw4patch-disabled`, `mw5=1 track_pointer=1 full_company=1 decay=0 backend=d3d11 hd_textures=1 lighting=1` (Direct3D 11 and its lighting are always on since 3.0.0); the upscaled textures installed from the `.mw4tex` bundles next to the installer (record `hd_textures=1`, every file `mw4patch-textures.txt` lists present; the installer's textures checkbox ticked) |
@@ -82,11 +94,11 @@ The hook writes the test traces only with `[debug] automation=1`
 | LAB-3 | campaign MechLab filter (#28) | Class Light lists only class-0 rows (`mechlab:` trace) |
 | VAN-1 | vanilla campaign (#48) | the new pilot is created with Vanilla Campaign ticked; the campaign Free Market's Chassis and Weapons pages report the filter (`vanilla: free market page N items -> M`); MekTek's Dasher is removed from the 'Mechs (fresh Kell Hounds market: 7 -> 6) |
 | DISP-2 | resolution above 2048 (#38) | Options > Video `2560 x 1080` (row 23); mission mode `2560x1080x32`; the mission frame has content to its edges |
-| DISP-3 | Windowed (#1) | checkbox off -> borderless, saved `windowed=false`; Alt+Enter in the menus -> framed, saved `true`; Alt+Enter off and on in a mission (borderless frame as wide as the monitor) |
+| DISP-3 | Windowed (#1) | In menus, test the checkbox and Maximize separately. Each must save borderless mode, and Alt+Enter must restore and save framed mode after each. Check monitor width after Maximize and when switching both ways with Alt+Enter in a mission. |
 | LAB-1 | Instant Action MechLab filter (#28) | each class lists only rows of that class; All lists them all |
 | LAB-2 | filtered pick (#28) | Avatar picked from the Heavy list and from the full list: same variant count; the left panel and stats match (at most 2% of pixels differ) |
 | IA-1 | lance | Mission Play, Eaton - Merc Alley, Regular, Day; player in a Vulture, 7 Expert lancemates in Archers (shell traces 71, 73/74, 70/7, 5, 55, 56) |
-| LOOK-1 | the new look (#69, #173) | in mission A: the ddraw log has `hdtex: pack loaded` on the new look's switch and `effects: lighting 1`; the one switch (Ctrl+F10, sent as `mw4hook-effects.req`) logs `effects: off` with `hdtex: original textures`, then `effects: on` with `hdtex: upscaled textures` (owner 2026-12-11: one key for the whole look) |
+| LOOK-1 | Remastered graphics (#69, #173, #177) | In mission A, check that the HD pack starts on with Ctrl+F10 and lighting is enabled. Request the switch twice via `mw4hook-effects.req`. The ddraw log must show `effects: off (remastered off)` with `hdtex: original textures`, then `effects: on (remastered on)` with `hdtex: upscaled textures`. |
 | THR-1 | decay off | W to full, S to reverse: each holds after release; X stops |
 | AIM-1..3 | aim point (#15, #23, #31) | 1500 counts left: the torso reaches the aim point; the green line (exactly `40 FF 40`) is drawn while turning (>= 50 px) and gone when settled; the legs' heading does not change |
 | AIM-7 | Vulture (#37) | twist limit 2 pi (`full_turn`); 30000 counts left twist the torso more than 90 degrees |
@@ -96,7 +108,7 @@ The hook writes the test traces only with `[debug] automation=1`
 | AIM-4 | torso sound (#32) | settled yaw command exactly 0 (`cmd0=1`), Gyro off and on |
 | CTRL-1 | controllers (#40, #42) | a controller listed and opened (`dinput:` lines), Controls page frame; gamepad layout if it is a gamepad; **skipped** when none is plugged in. Stick input itself cannot be scripted |
 | OPT-1 | Options > Game | Throttle Decay and Gyro Aim on; `controls: throttle decay on`, `aim: gyro aim on`, saved in `mw4hook.ini` |
-| COMP-1 | full company (#21) | fresh mission: the start heading is recorded, Numpad 0 (pressed again until the throttle shows full) for 40 s, X (a drive that was not full or straight is noted in the detail, not failed); the 7 lancemates must win (result screen `shell: 88` with result > 0) within 15 min; a timeout or a lost mission is retried (3 attempts); the full-company hook must log `lancemates 3 -> 7` |
+| COMP-1 | full company (#21) | fresh mission: the start heading is recorded, Numpad 0 (pressed again until the throttle shows full) for 40 s, X (a drive that was not full or straight is noted in the detail, not failed); the 7 lancemates must win (result screen `shell: 88` with result > 0) within 15 min; a timeout or a lost mission is retried (3 attempts); the latest list before launch must log Eaton's `campaign: mission 31323 lancemates 3 -> 7 (Instant Action)` and this launch must place seven lancemates |
 | THR-2 | decay on (#13) | after the drive: S and W tapped -> each eases back to 0; Numpad 5 = 0.5 holds; X holds 0 |
 | DISP-4 | 32-bit | every `gos_SetScreenMode` is 32-bit; no 16-bit depth buffer in the ddraw log |
 | MOV-1 | upscaled movies (#52) | installed by the installer from the pack next to it (INST-1 checks all 21 against the record's hashes; INST-3 that `mw4patch-hd\` is gone after uninstall): `movie: hooks installed`; the ddraw log shows the first intro (`mektek_mekpak31_logo`, played as the 1-second placeholder of the intro skip) and the main menu's loop (`MP3Loop`) opened from their HD copies at the size they are drawn, and no HD movie error; **skipped** when no movies pack was next to the installer |

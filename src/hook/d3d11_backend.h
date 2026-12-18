@@ -236,24 +236,16 @@ unsigned Antialias();
 bool LightFit();
 // [debug] tex_dump: writes |t|'s level 0 among the dumps (5ba9<tag>.bmp).
 void Snapshot(mw4d3d11::GpuTexture* t, unsigned tag);
-// Once per presented frame: the switch hotkey and its badge (only with a
-// key of their own, [graphics] hd_textures_key).
-void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area);
-// Without [graphics] hd_textures_key (the release): the textures follow the
-// new look's one switch, Ctrl+F10 (mw4fx), which calls FollowLook every frame.
-bool Linked();
 bool PackLoaded();
-void FollowLook(bool shown);
+void LogSelection();
 }  // namespace mw4hdtex
 
 // effects.cpp: new shader effects (issue #71), switched with Ctrl+F10, and
 // the game's own lighting (per-pixel lighting groundwork).
 namespace mw4fx {
 void Start();
-// True while the new effects are drawn: one is configured ([graphics]
-// lighting, ...) and the switch ([graphics] effects_key) is on. False draws
-// the game's own picture.
-bool Shown();
+// One switch for all configured enhancements, including texture-only installs.
+bool Remastered();
 // [debug] light_log: the game's lighting is logged (read only).
 bool LightLog();
 // Per-pixel lighting is drawn now ([graphics] lighting, effects on).
@@ -312,7 +304,8 @@ constexpr int kMaxLocalLights = kMaxPointLights + 4;
 int GetPointLights(PointLight* out, bool ground);
 // Lights in the same view as FrameCasters, including native projectors.
 int ShadowLights(const PointLight** out);
-bool Comparison();
+// Scene lighting and shadows are suppressed in diagnostic views.
+bool SceneLighting();
 // Last complete main-camera geometry. Each vertex supplies either a mesh position
 // (w = 0) and mesh-to-view rows, or the clipped GameOS XYZRHW fallback.
 struct CasterVertex { float pos[4], view[3][4]; };
@@ -332,7 +325,7 @@ float Specular();
 // The terrain shadow map texture (R8, 1 = in the sun), or null.
 ID3D11ShaderResourceView* ShadowMapView();
 void ShadowMapSize(UINT* width, UINT* height);
-// [debug] light_views: the view Ctrl+Shift+F9 picked (0 the lighting itself).
+// [debug] light_view (0 the lighting itself).
 int DebugView();
 // Mission draws: the specular colours of |count| vertices |stride| apart.
 void NoteVertices(const DWORD* specular, UINT stride, DWORD count);

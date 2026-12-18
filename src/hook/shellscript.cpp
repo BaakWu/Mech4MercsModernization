@@ -962,24 +962,43 @@ void ReportTerrainMap(const char* name, size_t len) {
 // of them. The file: 24 header bytes, a count, that many length-prefixed
 // mission paths (each followed by a NUL), one 180-byte record per mission,
 // then a tail (the first mission's path, a briefing). A record differs from
-// mission to mission only in its name (string id, offset 0), mission type
-// (8), description (string id, 26) and a flag (48); the four are appended
-// with a copy of the first record and the campaign file's values for them,
-// so the existing entries keep their places. The buffer grows, so it is
-// replaced by one from the game's archive heap (as the HUD images are).
+// mission to mission only in its name (string id, offset 0), NumLancemates
+// (8), description (string id, 26) and a flag (48). Give every Mission Play
+// record seven slots here, before the game builds its mission list. The
+// campaign uses separate files, even for missions with the same string id.
+// Appending the missing four needs a larger buffer on the game's archive heap.
 constexpr char kIaTarget[] = "campaigns\\instantaction.campaign";
 constexpr size_t kIaRecord = 180;
 struct IaMission {
     const char* path;
-    DWORD name, type, flag;
+    DWORD name, slots, flag;
     WORD desc;
 };
 const IaMission kIaMissing[] = {
-    {"content\\missions\\thark03_checkmate\\thark03_checkmate.instance", 31352, 3, 1, 8932},
+    {"content\\missions\\thark03_checkmate\\thark03_checkmate.instance", kCheckmate, 3, 1, 8932},
     {"content\\missions\\carse01_wolftrial\\carse01_wolftrial.instance", 20619, 0, 0, 8935},
     {"content\\missions\\canton01_griffonbase\\canton01_griffonbase.instance", 20624, 7, 1, 8952},
     {"content\\missions\\colsm06_grandchampionship\\colsm06_grandchampionship.instance", 20725, 0, 0, 8946},
 };
+
+constexpr DWORD kIaStock = 51;
+bool g_ia_solo[kIaStock + _countof(kIaMissing)]{};
+
+void SetLanceSizes(unsigned char* records, DWORD count) {
+    for (DWORD i = 0; i < count; ++i) {
+        auto* item = records + i * kIaRecord;
+        DWORD& slots = *reinterpret_cast<DWORD*>(item + 8);
+        // A solo map may have just one start marker, shared with the player.
+        g_ia_solo[i] = slots == 0;
+        if (slots != kFullCompany && GetConfig().debug_automation) {
+            Log("campaign: mission %lu lancemates %lu -> %d (Instant Action)\n",
+                *reinterpret_cast<DWORD*>(item), slots, kFullCompany);
+        }
+        slots = kFullCompany;
+    }
+    Log("script: Instant Action Mission Play allows %d lancemates in %lu scenarios\n",
+        kFullCompany, count);
+}
 
 void ExtendInstantAction(unsigned char* entry, void* archive) {
     constexpr size_t kEntryOwned = 0x26;
@@ -994,7 +1013,7 @@ void ExtendInstantAction(unsigned char* entry, void* archive) {
     }
     // Walk the layout; anything unexpected leaves the list as it is.
     const DWORD count = *reinterpret_cast<DWORD*>(data + 24);
-    if (count == 0 || count > 200) {
+    if (count != kIaStock) {
         Log("script: %s: unexpected count %lu; unchanged\n", kIaTarget, count);
         return;
     }
@@ -1025,9 +1044,22 @@ void ExtendInstantAction(unsigned char* entry, void* archive) {
         return;
     }
     const DWORD tail_len = *reinterpret_cast<DWORD*>(data + records_end);
-    if (tail_len == 0 || records_end + 4 + tail_len > size ||
+    if (tail_len < 17 || tail_len > size - records_end - 4 ||
         _strnicmp(reinterpret_cast<char*>(data + records_end + 4), "content\\missions\\", 17) != 0) {
         Log("script: %s: tail not as expected; unchanged\n", kIaTarget);
+        return;
+    }
+    // Validate the entire original table before writing any count. If the
+    // optional list extension is off, keep all 51 paths and their order.
+    for (DWORD i = 0; i < count; ++i) {
+        const auto* item = data + paths_end + i * kIaRecord;
+        if (*reinterpret_cast<const DWORD*>(item + 8) > kFullCompany) {
+            Log("script: %s: invalid lancemate count at row %lu; unchanged\n", kIaTarget, i);
+            return;
+        }
+    }
+    if (!GetConfig().ia_all_missions) {
+        SetLanceSizes(data + paths_end, count);
         return;
     }
     size_t extra_paths = 0;
@@ -1038,7 +1070,8 @@ void ExtendInstantAction(unsigned char* entry, void* archive) {
     const DWORD out_size = static_cast<DWORD>(size + added);
     auto* out = static_cast<unsigned char*>(GameMemberAlloc(out_size, archive));
     if (!out) {
-        Log("script: %s: no game allocator; unchanged\n", kIaTarget);
+        Log("script: %s: no game allocator; keeping the original list\n", kIaTarget);
+        SetLanceSizes(data + paths_end, count);
         return;
     }
     unsigned char* w = out;
@@ -1052,17 +1085,19 @@ void ExtendInstantAction(unsigned char* entry, void* archive) {
         w[4 + len] = 0;
         w += 4 + len + 1;
     }
+    unsigned char* records = w;
     memcpy(w, data + paths_end, count * kIaRecord);  // the records
     w += count * kIaRecord;
-    const unsigned char* tmpl = data + paths_end;  // the first record
+    const unsigned char* tmpl = data + paths_end;
     for (const IaMission& m : kIaMissing) {
         memcpy(w, tmpl, kIaRecord);
         memcpy(w + 0, &m.name, 4);
-        memcpy(w + 8, &m.type, 4);
+        memcpy(w + 8, &m.slots, 4);
         memcpy(w + 26, &m.desc, 2);
         memcpy(w + 48, &m.flag, 4);
         w += kIaRecord;
     }
+    SetLanceSizes(records, count + static_cast<DWORD>(_countof(kIaMissing)));
     memcpy(w, data + records_end, size - records_end);  // the tail
     GameMemberFree(data);
     *reinterpret_cast<unsigned char**>(entry + kEntryData) = out;
@@ -1082,7 +1117,7 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         const char* name = reinterpret_cast<char*>(entry + kEntryName);
         const size_t len = entry[kEntryNameLen];
         ReportTerrainMap(name, len);
-        if (GetConfig().ia_all_missions && len == sizeof(kIaTarget) - 1 && _stricmp(name, kIaTarget) == 0) {
+        if (len == sizeof(kIaTarget) - 1 && _stricmp(name, kIaTarget) == 0) {
             ExtendInstantAction(entry, archive);
             return;
         }
@@ -1133,6 +1168,10 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
 bool g_installed = false;
 
 }  // namespace
+
+bool SoloMissionPlayMap(int row) {
+    return row >= 0 && static_cast<size_t>(row) < _countof(g_ia_solo) && g_ia_solo[row];
+}
 
 bool InstallShellScriptHook() {
     if (g_installed) {

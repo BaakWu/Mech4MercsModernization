@@ -241,7 +241,7 @@ $scenarios = [ordered]@{
     'LAB-3'   = 'Campaign MechLab: Class filter lists only the classes of the company (#28)'
     'VAN-1'   = "Vanilla Campaign pilot: the campaign Free Market lists only original-game 'Mechs and weapons (#48)"
     'DISP-2'  = "Options > Video resolution $Resolution; missions render at that size and fill the window (#38)"
-    'DISP-3'  = 'Windowed checkbox and Alt+Enter switch windowed <-> borderless both ways, menus and mission; saved (#1)'
+    'DISP-3'  = 'Windowed checkbox, Alt+Enter and Maximize switch between framed and borderless modes and save the choice (#1)'
     'LAB-1'   = 'Instant Action MechLab: each class lists only its band; All restores the full list (#28)'
     'LAB-2'   = 'A chassis picked from a filtered list loads exactly as from the full list (#28)'
     'IA-1'    = 'Instant Action: Mission Play, Eaton - Merc Alley, Regular, Day; player in a Vulture, 7 Expert lancemates in Archers'
@@ -324,7 +324,7 @@ function Assert($Condition, [string]$Message) {
 # ---------------------------------------------------------------------------
 # What one game session measured (cleared before each session).
 function Clear-SessionData {
-    foreach ($v in 'company', 'missionB', 'missionBChecked', 'decay', 'gyroOn', 'gyroOff', 'gyroLines', 'carryLines', 'zeroOn', 'zeroOff',
+    foreach ($v in 'company', 'companySpawns', 'missionB', 'missionBChecked', 'decay', 'gyroOn', 'gyroOff', 'gyroLines', 'carryLines', 'zeroOn', 'zeroOff',
         'menuToggle', 'missionToggle', 'missionShot', 'missionRender', 'controlsShot', 'videoSaved', 'lanceShot',
         'missionAResult', 'fullRows', 'driveNote') {
         Set-Variable -Scope Script -Name $v -Value $null
@@ -400,7 +400,9 @@ function Assert-GameHealthy {
 function Save-Evidence([string]$Tag) {
     $dir = Join-Path $OutDir 'logs'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    Get-ChildItem -LiteralPath $install -Filter 'mw4hook*.log' -ErrorAction SilentlyContinue |
+    # lance-20261218: the logs are under mw4hook-logs. Copy them before
+    # the next session removes the previous process's traces.
+    Get-ChildItem -LiteralPath (Join-Path $install 'mw4hook-logs') -Filter 'mw4hook*.log' -ErrorAction SilentlyContinue |
         ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dir "$Tag-$($_.Name)") -Force }
 }
 
@@ -468,7 +470,7 @@ function Click([int[]]$P) { @("smove $($P[0]) $($P[1])", 'wait 600', 'click', 'w
 # The lancemate 'Mech lists need it: their lower rows hang over the next
 # lancemate's panel, which can take the click. (Not for the player's list:
 # its first row is over the player's variant box.)
-function Pick([int[]]$P, [int]$Row, [int]$Rows = 10, [int]$OpenMs = 0, [int]$Visible = 0, [switch]$AtTop) {
+function Pick([int[]]$P, [int]$Row, [int]$Rows = 10, [int]$OpenMs = 0, [int]$Visible = 0, [switch]$AtTop, [switch]$FromTop) {
     if ($OpenMs -le 0) { $OpenMs = if ($Rows -gt 20) { 1500 } else { 700 } }
     if ($Visible -le 0) {
         return @("smove $($P[0]) $($P[1])", 'wait 400', 'click', "wait $OpenMs", "key 38 10 $($Rows + 2)") +
@@ -483,7 +485,9 @@ function Pick([int[]]$P, [int]$Row, [int]$Rows = 10, [int]$OpenMs = 0, [int]$Vis
     $top = [math]::Max(0, $down - ($Visible - 1))           # first row shown then
     $up = $down - $Row                                      # back up, no scrolling
     $y = $P[1] + 17 * ($Row - $top + 1)
-    @("smove $($P[0]) $($P[1])", 'wait 400', 'click', "wait $OpenMs", "key 38 10 $($Rows + 2)") +
+    $open = @("smove $($P[0]) $($P[1])", 'wait 400', 'click', "wait $OpenMs")
+    if (-not $FromTop) { $open += "key 38 10 $($Rows + 2)" }
+    $open +
     $(if ($down -gt 0) { @("key 40 10 $down") } else { @() }) +
     $(if ($up -gt 0) { @("key 38 10 $up") } else { @() }) +
     @("smove $($P[0]) $y", 'wait 500', 'click', 'wait 700')
@@ -945,7 +949,7 @@ function Invoke-LanceSetup([switch]$Fresh) {
         # 7 empty slots), so only what was set on this visit counts.
         $since = if ($Fresh) { $openMark } else { 0 }
         $steps.Add(@{ Name = "lancemate $($slot + 1) Expert"; Since = $since; Pattern = "^shell: 55 ->\S+ $slot "; Good = " $slot 3$"; Pick = [scriptblock]::Create("Pick @($($s[0]), $($s[1])) 3 6 -Visible 4") })
-        $steps.Add(@{ Name = "lancemate $($slot + 1) Archer"; Since = $since; Pattern = "^shell: 56 ->\S+ $slot .*'"; Good = "'Archer'$"; Pick = [scriptblock]::Create("Pick @($($s[2]), $($s[3])) $archer $mateRows -Visible 8 -AtTop") })
+        $steps.Add(@{ Name = "lancemate $($slot + 1) Archer"; Since = $since; Pattern = "^shell: 56 ->\S+ $slot .*'"; Good = "'Archer'$"; MechBox = @($s[2], $s[3]) })
     }
     # A setting is only reported when it changes (difficulty and time also
     # when the screen first opens), so the whole log is read unless a step
@@ -965,7 +969,15 @@ function Invoke-LanceSetup([switch]$Fresh) {
         foreach ($step in $steps) {
             for ($try = 1; -not (& $isSet $step) -and $try -le 3; $try++) {
                 $m = Get-LogMark
-                Send-Game ((& $step.Pick) + @('wait 800')) 300 | Out-Null
+                # IA-1 (remastered-20261218): a newly populated lance list
+                # starts at the empty row. Skip 131 Up presses on the first
+                # attempt only. A missed or wrong pick still gets a full reset.
+                if ($step.MechBox) {
+                    $pickCommands = Pick $step.MechBox $archer $mateRows -Visible 8 -AtTop -FromTop:($pass -eq 1 -and $try -eq 1)
+                } else {
+                    $pickCommands = & $step.Pick
+                }
+                Send-Game ($pickCommands + @('wait 800')) 300 | Out-Null
                 if (Wait-Log $step.Pattern $m 4 -NoThrow) { continue }
                 # The row click was not taken: the list is open on the row.
                 Send-Game @('key 13 10', 'wait 1000') | Out-Null
@@ -1003,13 +1015,15 @@ function Start-Mission {
     # A click that was taken loads Loading.script at once, so a retry after
     # 20 s cannot launch twice.
     Invoke-Ui 'Instant Action > LAUNCH' (Click $ui.IaLaunch) 'script: load Loading\.script' 20 3 | Out-Null
-    $company = Wait-Log 'campaign: mission \d+ lancemates \d+ -> 7' $mark 30 -NoThrow
+    # No second 30 s wait for the list here. Launch only reads it.
     Wait-Log '^gos_SetScreenMode \d+x\d+ -> (?!800x600)\d+x\d+x\d+' $mark 120 | Out-Null
-    # Running: aim traces with the mech's twist limits.
-    Wait-Log '^aim: t=.* limit=' $mark 120 | Out-Null
+    # THR-1 (lance-20261218): Eaton emits one zero-heading trace during
+    # the intro, before W can move the throttle. Wait for the same nonzero
+    # heading Get-StartHeading needs in both missions.
+    Wait-Log '^aim: t=.* limit=.* heading=[+-](?!0\.0000 )\d+\.\d+ ' $mark 120 | Out-Null
     Start-Sleep -Seconds 4
     Send-Game @('activate') | Out-Null
-    return [pscustomobject]@{ Mark = $mark; Company = $company }
+    return [pscustomobject]@{ Mark = $mark }
 }
 
 # Exit Mission from the pause menu, then close the results screen. Returns
@@ -1034,7 +1048,6 @@ function Get-StartHeading([int]$Mark) {
 function Invoke-MissionA {
     $m = Start-Mission
     $missionMark = $m.Mark
-    $script:company = $m.Company
 
     # The new look's one switch (owner 2026-12-11): Ctrl+F10 turns the
     # lighting and the upscaled textures off and on together. The automation
@@ -1044,14 +1057,16 @@ function Invoke-MissionA {
         $lines = {
             if (-not (Test-Path -LiteralPath $ddraw)) { return @() }
             $s = [IO.File]::Open($ddraw, 'Open', 'Read', 'ReadWrite')
-            try { @([IO.StreamReader]::new($s).ReadToEnd() -split "`r?`n") } finally { $s.Dispose() }
+            # LOOK-1 (20261216-145502): counting the trailing empty line
+            # skipped the first new log entry, often the toggle itself.
+            try { @([IO.StreamReader]::new($s).ReadToEnd().TrimEnd() -split "`r?`n") } finally { $s.Dispose() }
         }
         $all = & $lines
         Assert ($all -match '^hdtex: pack loaded') 'the upscaled textures did not load (no "hdtex: pack loaded")'
-        Assert ($all -match 'new look''s switch') 'the textures are not on the new look''s switch (hd_textures_key set?)'
+        Assert ($all -match '^hdtex: pack loaded, shown 1, on the new look''s switch \(ctrl\+f10\)') 'the textures did not start on with Ctrl+F10'
         Assert ($all -match '^effects: lighting 1') 'the per-pixel lighting is not on'
         $req = Join-Path $install 'mw4hook-effects.req'
-        foreach ($step in @(@('off', '^effects: off', '^hdtex: original textures'), @('on', '^effects: on', '^hdtex: upscaled textures'))) {
+        foreach ($step in @(@('off', '^effects: off \(remastered off\)', '^hdtex: original textures'), @('on', '^effects: on \(remastered on\)', '^hdtex: upscaled textures'))) {
             $from = (& $lines).Count
             New-Item -ItemType File -Force -Path $req | Out-Null
             $deadline = (Get-Date).AddSeconds(15)
@@ -1203,7 +1218,12 @@ function Invoke-MissionB {
             Start-Sleep -Seconds 2
         }
         Invoke-LanceSetup -Fresh
+        # COMP-1 (lance-final-20261218): the shell can reuse the list built
+        # after mission A. Take Eaton's last expansion before this launch,
+        # then count only the lancemates actually placed on this drop.
+        $script:company = Read-Log | Where-Object { $_ -match '^campaign: mission 31323 lancemates 3 -> 7 \(Instant Action\)' } | Select-Object -Last 1
         $m = Start-Mission
+        $script:companySpawns = @(Get-LogSince $m.Mark | Where-Object { $_ -match '^campaign: (player lance position|drop zone has no positions; .Mech placed)' }).Count
         $heading0 = Get-StartHeading $m.Mark
         $started = Get-Date
         # Full speed for $DriveSeconds s: the 100 % preset (MW5 layout:
@@ -1395,6 +1415,16 @@ try {
         Copy-Item -LiteralPath (Join-Path $install $f) -Destination $sessionStart -Force
     }
     $sessionPilots = Join-Path $install 'RESOURCE\Pilots'
+    # CAMO-1 (lance-ready-20261218): reset restores saved pilots, including
+    # an earlier regtest. Pick an unused default once for all replay attempts.
+    if ('Pilot' -notin $Skip -and -not $PSBoundParameters.ContainsKey('PilotName')) {
+        $suffix = 0
+        while (Test-Path -LiteralPath (Join-Path $sessionPilots $PilotName)) {
+            $suffix++
+            $PilotName = "regtest$suffix"
+        }
+        if ($suffix) { Write-Step "Using unused pilot name $PilotName" }
+    }
     if (Test-Path -LiteralPath $sessionPilots) { Copy-Item -LiteralPath $sessionPilots -Destination (Join-Path $sessionStart 'Pilots') -Recurse -Force }
     $sessionIds = @($scenarios.Keys | Where-Object { $_ -notlike 'INST-*' })
     $sessionSkip = $Skip
@@ -1491,7 +1521,21 @@ try {
             # In physical pixels, as the game (DPI aware) sees the monitor.
             $screenWidth = [int]([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width * [Mw4Test.Win]::DpiScale())
             Assert ($bw -eq $screenWidth) "mission borderless frame is $bw wide (monitor $screenWidth)"
-            'checkbox off + saved, Alt+Enter on + saved (menus); Alt+Enter off/on in the mission'
+            # Send the title bar's WM_SYSCOMMAND / SC_MAXIMIZE to the game
+            # this session started. Native maximization alone must not pass.
+            Assert-GameHealthy
+            $hwnd = (Get-Process -Id $script:gamePid).MainWindowHandle
+            Assert ($hwnd -ne [IntPtr]::Zero) 'menus: game window missing'
+            $opts = Join-Path $install 'options.ini'
+            $mark = Get-LogMark
+            Assert ([Mw4Test.Win]::PostMessageW($hwnd, 0x0112, [IntPtr]0xF030, [IntPtr]::Zero)) 'menus: could not post Maximize'
+            Wait-Log "^main window \(borderless\): client=$($screenWidth)x" $mark 10 | Out-Null
+            Assert ((Get-IniValue $opts 'graphics options' 'windowed') -eq 'false') 'menus: Maximize did not save borderless mode'
+            $mark = Get-LogMark
+            Send-Game @('altenter', 'wait 2500', 'activate') | Out-Null
+            Wait-Log '^main window \(windowed\): client=' $mark 10 | Out-Null
+            Assert ((Get-IniValue $opts 'graphics options' 'windowed') -eq 'true') 'menus: Alt+Enter after Maximize did not save framed mode'
+            'checkbox and Maximize each saved borderless, Alt+Enter restored framed after each; Alt+Enter both ways in the mission'
         } | Out-Null
         Test-Scenario 'CTRL-1' {
             $log = Read-Log
@@ -1553,9 +1597,9 @@ try {
         if ($script:missionB) { Test-Scenario 'COMP-1' {
             $last = $script:missionB[-1]
             $summary = ($script:missionB | ForEach-Object { "attempt $($_.Attempt): $($_.Result) after $($_.Minutes) min" }) -join '; '
-            # Logged when Instant Action builds the mission's lance (screen open).
-            $company = Read-Log | Where-Object { $_ -match '^campaign: mission \d+ lancemates \d+ -> 7' } | Select-Object -Last 1
+            $company = $script:company
             Assert ($company) 'full company hook did not raise the mission to 7 lancemates'
+            Assert ($script:companySpawns -eq 7) "Eaton spawned $script:companySpawns lancemates, expected 7"
             Assert ($last.Result -eq 'complete') "no mission complete: $summary"
             "$summary; $company$(if ($script:driveNote) { "; $script:driveNote" })"
         } | Out-Null }

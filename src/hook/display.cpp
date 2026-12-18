@@ -440,7 +440,7 @@ void ApplyDisplay() {
 
 // A script string argument: a pointer to the characters, or to a pointer to
 // them. Returns nullptr if neither reads as a short printable string.
-const char* ScriptString(int arg) {
+const char* ScriptString(int arg, bool indirectFirst = false) {
     auto printable = [](const char* s) {
         if (!s || IsBadReadPtr(s, 1)) {
             return false;
@@ -459,7 +459,7 @@ const char* ScriptString(int arg) {
         return false;
     };
     const char* direct = reinterpret_cast<const char*>(arg);
-    if (printable(direct)) {
+    if (!indirectFirst && printable(direct)) {
         return direct;
     }
     if (arg > 0x10000 && !IsBadReadPtr(direct, 4)) {
@@ -468,7 +468,7 @@ const char* ScriptString(int arg) {
             return indirect;
         }
     }
-    return nullptr;
+    return indirectFirst && printable(direct) ? direct : nullptr;
 }
 
 int CallOriginal(DWORD a1, DWORD a2, int cmd, int option, int* value) {
@@ -520,7 +520,10 @@ void TraceShellCall(int cmd, const int* args, int count, int result) {
             break;
         }
         const int v = args[i];
-        const char* text = ScriptString(v);
+        // ShellIASetLancemateMech passes a pointer to the name pointer.
+        // Its four address bytes can themselves look like a short string
+        // (IA-1, remastered-20261218). Decode the name first in this trace.
+        const char* text = ScriptString(v, cmd == 56 && i == 3);
         if (text) {
             used += sprintf_s(line + used, sizeof(line) - used, " '%.48s'", text);
         } else if (v > 0x10000 && !IsBadReadPtr(reinterpret_cast<void*>(v), 4)) {
@@ -578,6 +581,16 @@ int __stdcall Hook_ShellCallback(DWORD a1, DWORD a2, int* args) {
         traced = -1;  // logged as mechlab: lines
     }
     const int result = ShellCallbackBody(a1, a2, args);
+    // InstantAction.script resubmits the mission row (71) at launch only
+    // for Mission Play. Reset on a change of mode, results or campaign.
+    if (cmd == 54 || cmd == 88 || cmd == 30) {
+        SetLanceDrop(cmd == 30 && GetConfig().full_company);
+    } else if (cmd == 71 && result > 0) {
+        const auto* row = reinterpret_cast<const int*>(args[2]);
+        if (!IsBadReadPtr(row, sizeof(*row))) {
+            SetLanceDrop(true, SoloMissionPlayMap(*row));
+        }
+    }
     if (traced >= 0) {
         TraceShellCall(cmd, args, traced, result);
     }

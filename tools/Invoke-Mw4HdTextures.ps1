@@ -11,7 +11,7 @@ touched): Main Menu, Instant Action, its MechLab (once as it is, once with
 the 2-Ops - Gold camouflage, which the game paints at run time; saved for
 the mission, the variant file is put back afterwards), then LAUNCH into the
 mission. At the MechLab and in the mission the textures are switched
-(through the automation request file, as the Ctrl+F11 hotkey would) and a
+(through the automation request file, as Ctrl+F10 would) and a
 capture is taken each way: <name>-hd.png and <name>-orig.png.
 
 -MadCat (2026-12-04, the owner's test case) skips the MechLab and plays

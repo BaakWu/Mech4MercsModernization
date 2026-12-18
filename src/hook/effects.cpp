@@ -1,16 +1,9 @@
 // New shader effects (issue #71) and the game's lighting (per-pixel lighting
 // groundwork). Part of the ddraw proxy; Direct3D 11 backend only.
 //
-// The switch: every effect that makes the game look different from the
-// original is drawn only while it is switched on with [graphics]
-// effects_key (default Ctrl+F10). Switched off, the picture is the game's
-// own. Since 3.0.0 (owner 2026-12-11) it is the one switch of the whole new
-// look: the upscaled textures follow it too, unless [graphics]
-// hd_textures_key gives them a key of their own. A square in the top-left
-// corner shows the state for a moment: green = the new look, grey = the
-// original (amber, next to the textures' square, when they have their own
-// key).
-//
+// Ctrl+F10 toggles all configured graphics enhancements together. The
+// texture and anti-aliasing paths read the same state as the lighting.
+
 // The game's lighting: the MidLevelRenderer lights the vertices of its lit
 // meshes itself (MLR_I_L_*: the same renderer as MechCommander 2) and hands
 // Direct3D pre-lit screen-space vertices, so the normals and lights never
@@ -52,11 +45,8 @@ bool g_shown = true;     // effects drawn (the hotkey flips it)
 bool g_lighting = false; // [graphics] lighting: per-pixel lighting (in progress)
 bool g_light_log = false;
 bool g_light_tint = false; // [debug] light_tint
-bool g_light_views = false; // [debug] light_views: Ctrl+Shift+F9 cycles diagnostic views
 int g_debug_view = 0;
 long g_resid_meshes = 0, g_resid_failed = 0;  // the other light's runs (ComputeResiduals)
-bool g_f9_down = false;
-bool g_comparison = true;  // Ctrl+F9, remembered across Ctrl+F10 switches
 float g_strength = 0.6f;    // [graphics] lighting_strength
 float g_relief = 1.0f;      // [graphics] lighting_relief
 float g_specular = 1.0f;    // [graphics] lighting_specular
@@ -92,8 +82,6 @@ constexpr float kCosSlack = 0.02f;
 constexpr float kResidualFloor = 0.04f;  // "other light" below this is dropped  // the cosine's error from an 8-bit normal (and interpolation)
 constexpr int kTrialCalls = 4;  // transforms watched before a lit class is trusted
 bool g_automation = false;
-UINT g_vk = VK_F10;
-bool g_need_ctrl = true;
 bool g_key_down = false;
 DWORD g_badge_until = 0;
 
@@ -110,21 +98,6 @@ std::wstring GameDir() {
     return path;
 }
 
-// "ctrl+f10" -> VK_F10 with Ctrl.
-void ParseKey(const wchar_t* text, UINT* vk, bool* ctrl) {
-    wchar_t key[64] = {};
-    wcsncpy_s(key, text, _TRUNCATE);
-    _wcslwr_s(key);
-    *ctrl = wcsstr(key, L"ctrl+") != nullptr;
-    const wchar_t* f = wcsrchr(key, L'f');
-    if (f && f[1] >= L'1' && f[1] <= L'9') {
-        const int n = _wtoi(f + 1);
-        if (n >= 1 && n <= 24) {
-            *vk = VK_F1 + n - 1;
-        }
-    }
-}
-
 void InstallLighting();
 void ResetWritten();
 
@@ -137,7 +110,8 @@ void Init() {
     g_lighting = GetPrivateProfileIntW(L"graphics", L"lighting", 0, ini.c_str()) != 0;
     g_light_log = GetPrivateProfileIntW(L"debug", L"light_log", 0, ini.c_str()) != 0;
     g_light_tint = GetPrivateProfileIntW(L"debug", L"light_tint", 0, ini.c_str()) != 0;
-    g_light_views = GetPrivateProfileIntW(L"debug", L"light_views", 0, ini.c_str()) != 0;
+    const UINT view = GetPrivateProfileIntW(L"debug", L"light_view", 0, ini.c_str());
+    g_debug_view = view <= 4 ? static_cast<int>(view) : 0;
     {
         wchar_t text[32] = {};
         GetPrivateProfileStringW(L"graphics", L"lighting_strength", L"0.6", text, 32, ini.c_str());
@@ -152,16 +126,12 @@ void Init() {
         GetPrivateProfileStringW(L"graphics", L"lighting_specular", L"1", text, 32, ini.c_str());
         const float spec = static_cast<float>(_wtof(text));
         g_specular = spec > 0.0f ? min(spec, 2.0f) : 0.0f;
-        g_comparison = GetPrivateProfileIntW(L"graphics", L"comparison_shown", 1, ini.c_str()) != 0;
     }
     g_automation = GetPrivateProfileIntW(L"debug", L"automation", 0, ini.c_str()) != 0;
-    g_any = g_lighting || GetPrivateProfileIntW(L"graphics", L"view_distance", 1, ini.c_str()) > 1;
+    g_any = g_lighting || g_light_tint || g_view > 1.0f;
     g_shown = GetPrivateProfileIntW(L"graphics", L"effects_shown", 1, ini.c_str()) != 0;
-    wchar_t key[64] = {};
-    GetPrivateProfileStringW(L"graphics", L"effects_key", L"ctrl+f10", key, 64, ini.c_str());
-    ParseKey(key, &g_vk, &g_need_ctrl);
     if (g_any || g_light_log) {
-        Log("effects: lighting %d, shown %d, key %ls%s\n", g_lighting ? 1 : 0, g_shown ? 1 : 0, key,
+        Log("effects: lighting %d, shown %d, key ctrl+f10%s\n", g_lighting ? 1 : 0, g_shown ? 1 : 0,
             g_light_log ? ", logging the game's lighting" : "");
     }
     if (g_light_log || g_light_tint || g_lighting || g_view > 1.0f) {
@@ -753,7 +723,7 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
     }
     // Light amplification clears the mesh lighting bits but still supplies
     // the mission lights. Keep the game's amplified colours intact.
-    g_pending.shadows_only = !(mode & kLightModes) && g_lit_camera_frame != g_frame_id && Comparison();
+    g_pending.shadows_only = !(mode & kLightModes) && g_lit_camera_frame != g_frame_id && SceneLighting();
     if (!g_pending.shadows_only && (mode & (0x20 | kVertexLighting)) != (0x20 | kVertexLighting)) return;
     BYTE* sun = nullptr;
     int sun_type = 0;
@@ -788,7 +758,7 @@ void Capture(BYTE* mesh, BYTE** lights, int count, const LitClass& c) {
         } else {
             ++others;
         }
-        if (type == 3 || ((type == 4 || type == 6) && Comparison())) {
+        if (type == 3 || ((type == 4 || type == 6) && SceneLighting())) {
             // MLRPointLight: position = lightToShape's translation; falloff
             // 1 inside +0x80, (+0x84 - d) * +0x88 up to +0x84.
             Pending::Point pt{};
@@ -1340,7 +1310,7 @@ bool FullTriangles(const BYTE* mesh, int nv, const BYTE** indices, int* count) {
 }
 
 void CaptureCaster(const BYTE* mesh, const LitClass& c, const BYTE* vb, int nb, const WORD* ib, int ni) {
-    if (!g_pending.main_camera || !Comparison() || ni < 3 || ni % 3 || !ib) return;
+    if (!g_pending.main_camera || !SceneLighting() || ni < 3 || ni % 3 || !ib) return;
     const float* coords = *reinterpret_cast<const float* const*>(mesh + kCoords);
     const int nv = *reinterpret_cast<const int*>(mesh + kCoords + 4);
     const MeshId id = (static_cast<MeshId>(reinterpret_cast<uintptr_t>(mesh)) << 32) |
@@ -2240,15 +2210,15 @@ void InstallLighting() {
 
 void Start() { Init(); }
 
-bool Shown() { return g_any && g_shown; }
+bool Remastered() { return g_shown; }
 
 bool LightLog() { return g_light_log; }
 
 bool Lighting() { return g_lighting && g_shown; }
 
 float Relief() { return g_relief; }
-bool Comparison() { return Lighting() && g_comparison && !DebugView(); }
-float Specular() { return Comparison() ? g_specular : 0.0f; }
+bool SceneLighting() { return Lighting() && !DebugView(); }
+float Specular() { return SceneLighting() ? g_specular : 0.0f; }
 
 bool IdentifyCasters(const BYTE* vertices, UINT stride, DWORD count, bool structure) {
     if (g_mesh_keys.empty()) return false;
@@ -2279,7 +2249,7 @@ void ShadowMapSize(UINT* width, UINT* height) {
     *height = g_shm.height;
 }
 
-int DebugView() { return g_light_views && g_shown ? g_debug_view : 0; }
+int DebugView() { return g_shown ? g_debug_view : 0; }
 
 
 int ShadowLights(const PointLight** out) {
@@ -2451,40 +2421,50 @@ void NoteVertices(const DWORD* specular, UINT stride, DWORD count) {
     }
 }
 
-// Two batched draws using the same solid rectangles as the look badge.
-// Spell out the state so it is readable without distinguishing colours.
-static void ComparisonBadge(mw4d3d11::GpuTexture* frame, const RECT& area, const RECT& badge, bool on) {
-    static const char enabled[][23] = {
-        "#### ####   ###  #   #",
-        "#    #  #  #   # ##  #",
-        "###  ####  #   # # # #",
-        "#       #  #   # #  ##",
-        "#    ####   ###  #   #",
+constexpr char kStatusOn[] = "remastered on";
+constexpr char kStatusOff[] = "remastered off";
+static const char* StatusText() { return g_shown ? kStatusOn : kStatusOff; }
+
+// Five-bit rows, drawn with the existing solid-rectangle overlay. Batch
+// horizontal runs so the entire label takes just two draws including its backing.
+static void DrawStatus(mw4d3d11::GpuTexture* frame, const RECT& area) {
+    static constexpr char letters[] = "remastd onf";
+    static constexpr BYTE rows[][7] = {
+        {0, 0, 22, 25, 16, 16, 16},   // r
+        {0, 0, 14, 17, 31, 16, 14},   // e
+        {0, 0, 26, 21, 21, 21, 21},   // m
+        {0, 0, 14, 1, 15, 17, 15},    // a
+        {0, 0, 15, 16, 14, 1, 30},    // s
+        {8, 8, 30, 8, 8, 9, 6},       // t
+        {1, 1, 15, 17, 17, 17, 15},   // d
+        {0, 0, 0, 0, 0, 0, 0},        // space
+        {0, 0, 14, 17, 17, 17, 14},   // o
+        {0, 0, 30, 17, 17, 17, 17},   // n
+        {6, 9, 8, 30, 8, 8, 8},       // f
     };
-    static const char disabled[][27] = {
-        "#### ####   ###  #### ####",
-        "#    #  #  #   # #    #",
-        "###  ####  #   # ###  ###",
-        "#       #  #   # #    #",
-        "#    ####   ###  #    #",
-    };
-    const int scale = max(2L, (badge.bottom - badge.top) / 9);
-    const int x = badge.right + 3 * scale;
-    const int y = (badge.top + badge.bottom - 5 * scale) / 2;
-    RECT bg = {x, y, x + (on ? 22 : 26) * scale, y + 5 * scale};
-    mw4d3d11::FillRects(frame, area, &bg, 1, 2 * scale, 0x101010);
-    RECT ink[5 * 26];
-    int count = 0;
-    for (int row = 0; row < 5; ++row) {
-        const char* line = on ? enabled[row] : disabled[row];
-        for (int col = 0; line[col]; ++col) {
-            if (line[col] == '#') {
-                const int left = x + col * scale;
-                ink[count++] = {left, y + row * scale, left + scale, y + (row + 1) * scale};
+    const int scale = max(2L, (area.bottom - area.top + 180) / 360);
+    const int x = area.left + 6 * scale, y = area.top + 6 * scale;
+    static_assert(sizeof(rows) / sizeof(rows[0]) == sizeof(letters) - 1, "Missing status glyph");
+    RECT ink[max(sizeof(kStatusOn), sizeof(kStatusOff)) * 7 * 3];  // at most three runs per row
+    int count = 0, pen = x;
+    for (const char* c = StatusText(); *c; ++c, pen += 6 * scale) {
+        const char* letter = strchr(letters, *c);
+        if (!letter) continue;
+        const BYTE* glyph = rows[letter - letters];
+        for (int row = 0; row < 7; ++row) {
+            for (int col = 0; col < 5;) {
+                const int first = col;
+                while (col < 5 && (glyph[row] & (16 >> col))) ++col;
+                if (first != col) {
+                    ink[count++] = {pen + first * scale, y + row * scale, pen + col * scale, y + (row + 1) * scale};
+                }
+                ++col;
             }
         }
     }
-    mw4d3d11::FillRects(frame, area, ink, count, 0, on ? 0x70FF90 : 0xDDDDDD);
+    RECT bg = {x, y, pen - scale, y + 7 * scale};
+    mw4d3d11::FillRects(frame, area, &bg, 1, 2 * scale, 0x101010);
+    mw4d3d11::FillRects(frame, area, ink, count, 0, g_shown ? 0x70FF90 : 0xDDDDDD);
 }
 
 void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
@@ -2495,81 +2475,42 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
     g_seen_casters.clear();
     std::swap(g_complete, g_capturing);
     g_complete_light = g_frame;
-    g_complete_count = Comparison() ? GetPointLights(g_complete_points, false) : 0;
+    g_complete_count = SceneLighting() ? GetPointLights(g_complete_points, false) : 0;
     for (auto* batch : {&g_capturing.units, &g_capturing.structures}) {
         batch->vertices.clear();
         batch->indices.clear();
     }
     ++g_frame_id;
     ApplyView();
-    // The upscaled textures on the same switch (no hd_textures_key).
-    const bool textures = mw4hdtex::Linked() && mw4hdtex::PackLoaded();
+    const bool textures = mw4hdtex::PackLoaded();
     if (!g_any && !textures) {
         return;
     }
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-    const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(g_vk) & 0x8000) &&
-                      (!g_need_ctrl || (GetAsyncKeyState(VK_CONTROL) & 0x8000));
+    const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F10) & 0x8000) &&
+                      (GetAsyncKeyState(VK_CONTROL) & 0x8000);
     bool requested = false;
-    bool compare_requested = false;
     if (g_automation) {
-        const std::wstring comparison = GameDir() + L"mw4hook-comparison.req";
-        compare_requested = GetFileAttributesW(comparison.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                            DeleteFileW(comparison.c_str());
-        // With the textures linked, their request file switches the look too.
+        // Both capture tools request the same toggle without pressing real keys.
         for (const wchar_t* name : {L"mw4hook-effects.req", L"mw4hook-hdtex.req"}) {
-            if (!textures && wcscmp(name, L"mw4hook-hdtex.req") == 0) {
-                continue;  // the textures' own switch: hdtex_pack.cpp
-            }
             const std::wstring req = GameDir() + name;
-            if (GetFileAttributesW(req.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                DeleteFileW(req.c_str());
+            if (GetFileAttributesW(req.c_str()) != INVALID_FILE_ATTRIBUTES && DeleteFileW(req.c_str())) {
                 requested = true;
             }
         }
     }
-    const bool f9 = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F9) & 0x8000) &&
-                    (GetAsyncKeyState(VK_CONTROL) & 0x8000);
-    if ((f9 && !g_f9_down && g_vk != VK_F9) || compare_requested) {
-        if (!compare_requested && g_light_views && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
-            static const char* const kNames[] = {"lighting", "normals", "sun term", "other light",
-                                                 "terrain shadow"};
-            g_debug_view = (g_debug_view + 1) % 5;
-            g_badge_until = GetTickCount() + 2500;
-            Log("effects: debug view %d (%s)\n", g_debug_view, kNames[g_debug_view]);
-        } else {
-            if (Lighting() && !DebugView()) g_comparison = !g_comparison;
-            g_badge_until = GetTickCount() + 2500;
-            Log("effects: F9 lighting and shadows %s\n", Comparison() ? "on" : "off");
-        }
-    }
-    g_f9_down = f9;
     if ((down && !g_key_down) || requested) {
         g_shown = !g_shown;
         g_badge_until = GetTickCount() + 2500;
-        Log("effects: %s\n", g_shown ? "on" : "off (the original look)");
+        Log("effects: %s (%s)\n", g_shown ? "on" : "off", StatusText());
+        if (textures) mw4hdtex::LogSelection();
     }
     g_key_down = down;
-    if (textures) {
-        mw4hdtex::FollowLook(g_shown);
-    }
-    // A small square for a moment after a switch. One switch for the whole
-    // look: top-left, green = on, grey = off. Effects alone: right of the
-    // textures' square, amber = on.
-    if (static_cast<LONG>(g_badge_until - GetTickCount()) > 0) {
-        const int s = (area.bottom - area.top) / 30 + 8;
-        const int x = textures ? area.left + s / 2 : area.left + s / 2 + s + s / 2;
-        RECT r = {x, area.top + s / 2, x + s, area.top + s / 2 + s};
-        mw4d3d11::FillRects(frame, area, &r, 1, 2, 0x101010);
-        mw4d3d11::FillRects(frame, area, &r, 1, 0,
-                            !g_shown ? 0x909090 : textures ? 0x40FF40 : 0xFFB030);
-        ComparisonBadge(frame, area, r, Comparison());
-        // The debug view's number: that many small squares under the badge.
-        for (int k = 0; k < DebugView(); ++k) {
-            RECT d = {x + k * (s / 4 + 2), r.bottom + 4, x + k * (s / 4 + 2) + s / 4, r.bottom + 4 + s / 4};
-            mw4d3d11::FillRects(frame, area, &d, 1, 0, 0x30B0FF);
-        }
+    if (g_badge_until && static_cast<LONG>(g_badge_until - GetTickCount()) > 0) {
+        DrawStatus(frame, area);
+    } else {
+        g_badge_until = 0;
     }
 }
 

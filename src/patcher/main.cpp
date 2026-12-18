@@ -41,7 +41,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"3.0.3";
+constexpr const wchar_t* kToolVersion = L"3.1.0";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -255,9 +255,10 @@ bool ReadFileAll(const std::wstring& path, std::vector<BYTE>& out) {
     return true;
 }
 
-bool WriteFileAll(const std::wstring& path, const void* data, size_t size) {
+bool WriteFileAll(const std::wstring& path, const void* data, size_t size,
+                  DWORD disposition = CREATE_ALWAYS) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                              disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         return false;
     }
@@ -270,6 +271,9 @@ bool WriteFileAll(const std::wstring& path, const void* data, size_t size) {
         if (!WriteFile(file, bytes + offset, chunk, &written, nullptr) ||
             written == 0) {
             CloseHandle(file);
+            if (disposition == CREATE_NEW) {
+                DeleteFileW(path.c_str());
+            }
             return false;
         }
         offset += written;
@@ -3040,6 +3044,48 @@ int CommandMoviesPack(const std::wstring& folder, const std::wstring& out_dir,
 // 2026-12-11, release 3.0.0).
 std::wstring ExeDir();
 
+// Check both images before changing the installation. A successful file copy
+// alone does not tell us whether Windows will allow the game to map a DLL.
+struct StagedHook {
+    std::wstring path;
+
+    ~StagedHook() {
+        if (!path.empty()) {
+            DeleteFileW(path.c_str());
+        }
+    }
+
+    bool Prepare(const std::wstring& target, const std::vector<BYTE>& bytes) {
+        const std::wstring temp = target + L".mw4patch-new-" +
+                                  std::to_wstring(GetCurrentProcessId()) + L".dll";
+        if (!WriteFileAll(temp, bytes.data(), bytes.size(), CREATE_NEW)) {
+            PrintError(L"error: could not stage %ls\n", target.c_str());
+            return false;
+        }
+        path = temp;
+        // Map as executable code for the policy check, but never run the
+        // game's hooks inside Setup or resolve their imports.
+        HMODULE image = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        if (!image) {
+            const DWORD error = GetLastError();
+            PrintError(L"error: Windows could not load %ls (error %lu). "
+                       L"No installed files were replaced.\n", target.c_str(), error);
+            return false;
+        }
+        FreeLibrary(image);
+        return true;
+    }
+
+    bool Install(const std::wstring& target) {
+        if (!MoveFileExW(path.c_str(), target.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return false;
+        }
+        path.clear();
+        return true;
+    }
+};
+
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
                    int movies = -1, int textures = -1, bool no_download = false,
                    const std::wstring& manifest_url = kManifestUrl) {
@@ -3475,6 +3521,11 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
               L"install put there stay\n");
     }
 
+    StagedHook inputHook, drawHook;
+    if (!inputHook.Prepare(dinputPath, dinput) || !drawHook.Prepare(ddrawPath, ddraw)) {
+        return 4;
+    }
+
     RollbackState state;
     state.optionsBackup = backupOptions;
     state.dinputBackup = backupDinput;
@@ -3508,22 +3559,14 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         state.optionsPatched = true;
     }
 
-    const std::wstring dinputTemp = dinputPath + L".mw4patch-new";
-    if (!WriteFileAll(dinputTemp, dinput.data(), dinput.size()) ||
-        !MoveFileExW(dinputTemp.c_str(), dinputPath.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(dinputTemp.c_str());
+    if (!inputHook.Install(dinputPath)) {
         PrintError(L"error: could not install dinput.dll\n");
         Rollback(install, state);
         return 1;
     }
     state.dinputWritten = true;
 
-    const std::wstring ddrawTemp = ddrawPath + L".mw4patch-new";
-    if (!WriteFileAll(ddrawTemp, ddraw.data(), ddraw.size()) ||
-        !MoveFileExW(ddrawTemp.c_str(), ddrawPath.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(ddrawTemp.c_str());
+    if (!drawHook.Install(ddrawPath)) {
         PrintError(L"error: could not install ddraw.dll\n");
         Rollback(install, state);
         return 1;
@@ -4560,7 +4603,9 @@ void Finished(int result, int action) {
         return;
     }
     if (result != 0) {
-        const wchar_t* why = result == 3 ? L"Close MechWarrior 4 and try again."
+        const wchar_t* why = result == 4 ? L"Could not prepare the new DLLs. No installed files "
+                                           L"were replaced. See the log for details."
+                           : result == 3 ? L"Close MechWarrior 4 and try again."
                            : result == 2 ? L"This is not an unmodified MechWarrior 4: "
                                            L"Mercenaries 3.1c install. Nothing was changed."
                                          : L"See the log for details. Nothing was left half "
@@ -4579,8 +4624,8 @@ void Finished(int result, int action) {
                 L"for an existing pilot press DEFAULT in Options > Controls, then OK";
     }
     if (SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-        text += L"\n\x2022 Full company: campaign missions with lancemates take up to 7; "
-                L"the Secondary Lance needs a lance commander";
+        text += L"\n\x2022 Full company allows 7 lancemates except on solo missions and Checkmate "
+                L"(3). The Secondary Lance needs a lance commander.";
     }
     if (SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
@@ -4649,8 +4694,8 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                       WS_TABSTOP | BS_AUTOCHECKBOX, 30, 372, 550, 20, kIdCompany);
     SendMessageW(g_company, BM_SETCHECK, initial_company ? BST_CHECKED : BST_UNCHECKED, 0);
     Child(L"STATIC",
-          L"Campaign missions that allow lancemates allow 7 (the Secondary Lance too), so you "
-          L"field 8 'Mechs. Missions are not rebalanced for it.",
+          L"Field 8 'Mechs in campaign missions. Checkmate stays at 4 and solo missions stay "
+          L"solo. Instant Action Mission Play allows 8 with either setting.",
           0, 50, 393, 530, 32, 0);
     std::wstring movies_label;
     if (!g_mov.path.empty()) {

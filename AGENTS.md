@@ -76,8 +76,10 @@ or asks for the game folder, verifies 3.1c, and installs:
 - optionally the MechWarrior 5-style controls (`[controls] mw5`), for players
   who want them; unticked keeps MW4's controls.
 - optionally the full company in campaign missions (`[campaign]
-  full_company`, issue #21, experimental): 7 lancemates where a mission
-  allows any.
+  full_company`, issue #21, experimental) allows seven lancemates except
+  on solo missions and Checkmate (three). Instant Action Mission Play allows
+  seven on all 55 scenarios regardless of this option. Wave and Basic Training
+  keep their original limits.
 - optionally (ticked by default) the upscaled movies (issue #52): installed
   from the movies pack (`...Movies-<pack>.mw4mov`) next to the Setup exe or
   downloaded from the release host (`docs/PATCHER.md`, "HD packs").
@@ -244,9 +246,11 @@ Reforged (MW4Engine, #64) is tabled: its look clashed with
 the original art.
 
 The owner accepted the lighting and shadow work (#177) as complete on
-2026-12-14 after play review on Eaton – Bandit Hideaway. Ctrl+F9 toggles
-skin highlights, terrain lighting, per-pixel spot and projector lights,
-firelight and shadows together. Ctrl+F10 remains the master switch.
+2026-12-14 after play review on Eaton – Bandit Hideaway. On 2026-12-18
+the owner unified all graphics switches under Ctrl+F10. Skin highlights,
+terrain lighting, spot and projector lights, firelight and shadows follow
+the same switch as textures and anti-aliasing. The status reads
+`remastered on` or `remastered off`.
 The single directional shadow map includes 'Mechs, vehicles and foliage.
 Opaque buildings also cast shadows in the separate local-light atlas
 used for searchlights, explosions and weapon flashes. Smoke sprites can

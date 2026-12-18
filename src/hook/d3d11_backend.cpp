@@ -1431,8 +1431,7 @@ HRESULT Surface::Blt(LPRECT dst_rect, LPDIRECTDRAWSURFACE7 src7, LPRECT src_rect
                 FillRects(from, aim.area, aim.dots, G::kDots, 0, G::kGreen);
             }
             if (src->kind == Kind::RenderTarget) {
-                mw4hdtex::OnPresent(from, sr);  // upscaled textures: hotkey, badge
-                mw4fx::OnPresent(from, sr);     // new effects: hotkey, badge
+                mw4fx::OnPresent(from, sr);  // Ctrl+F10 and the remastered status
             }
             return Present(PresentWindow(this), from, sr);
         }
