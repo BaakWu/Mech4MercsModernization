@@ -35,6 +35,7 @@ if ($Destination.TrimEnd('\') -eq $repoFull) {
 if (-not $Destination.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
     throw "Destination must be inside the repository: $repoFull"
 }
+$Destination = & (Join-Path $PSScriptRoot 'Get-Mw4TestRoot.ps1') -Root $Destination
 
 if (-not $SevenZipPath) {
     $candidates = @(
@@ -92,13 +93,22 @@ try {
     # anything is deleted and restore them into the fresh install, so a
     # reset can never eat them (the regression test has always done this;
     # 2026-12-11: a reset run without it lost two pilot profiles).
-    $pilots = Join-Path $Destination 'Mechwarrior Mercenaries - Mektek Mekpak\RESOURCE\Pilots'
+    $install = Join-Path $Destination 'Mechwarrior Mercenaries - Mektek Mekpak'
+    $pilots = Join-Path $install 'RESOURCE\Pilots'
+    $records = Join-Path $install 'mw4hook-pilots.ini'
     $restoreFrom = $null
     if (Test-Path -LiteralPath $pilots -PathType Container) {
-        if (Get-ChildItem -LiteralPath $pilots -Directory -ErrorAction SilentlyContinue) {
+        if (Get-ChildItem -LiteralPath $pilots -Directory -Force) {
             $pilotBackup = Join-Path $artifacts ('reset-pilots-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-            if (Test-Path -LiteralPath $pilotBackup) { throw "pilot backup already exists: $pilotBackup" }
+            if ((Test-Path -LiteralPath $pilotBackup) -or (Test-Path -LiteralPath "$pilotBackup.ini")) {
+                throw "pilot backup already exists: $pilotBackup"
+            }
             Copy-Item -LiteralPath $pilots -Destination $pilotBackup -Recurse -Force
+            # Keep the hook's Vanilla and camouflage choices alongside the
+            # matching snapshot, outside the game's Pilots directory.
+            if (Test-Path -LiteralPath $records -PathType Leaf) {
+                Copy-Item -LiteralPath $records -Destination "$pilotBackup.ini"
+            }
             $restoreFrom = $pilotBackup
             $n = @(Get-ChildItem -LiteralPath $pilotBackup -Recurse -File).Count
             Write-Output "Pilot saves backed up ($n file(s)) -> $pilotBackup"
@@ -107,6 +117,9 @@ try {
         }
     }
     if (-not $restoreFrom) {
+        if (Test-Path -LiteralPath $records) {
+            throw "Found $records without a roster. Refusing to discard pilot settings."
+        }
         # A reset that failed after the wipe may have left an empty roster;
         # its backup survives in artifacts\, so bring the newest one back
         # instead of silently finishing with an empty roster.
@@ -145,7 +158,6 @@ try {
 
     Move-Item -LiteralPath $extractedRoot -Destination $Destination
 
-    $install = Join-Path $Destination 'Mechwarrior Mercenaries - Mektek Mekpak'
     $exe = Join-Path $install 'MW4Mercs.exe'
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "Extracted install does not contain MW4Mercs.exe: $install"
@@ -188,11 +200,19 @@ Actual:   $exeHash
     if ($restoreFrom) {
         if (Test-Path -LiteralPath $pilots) { Remove-Item -LiteralPath $pilots -Recurse -Force }
         Copy-Item -LiteralPath $restoreFrom -Destination $pilots -Recurse -Force
+        if (Test-Path -LiteralPath "$restoreFrom.ini" -PathType Leaf) {
+            Copy-Item -LiteralPath "$restoreFrom.ini" -Destination $records -Force
+            Write-Output 'Per-pilot settings restored'
+        }
         $n = @(Get-ChildItem -LiteralPath $pilots -Recurse -File).Count
         Write-Output "Pilot saves restored ($n file(s)) into the fresh install"
         Get-ChildItem -LiteralPath $artifacts -Directory -Filter 'reset-pilots-*' -ErrorAction SilentlyContinue |
             Sort-Object Name | Select-Object -SkipLast 3 |
-            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+            ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+                $oldRecords = $_.FullName + '.ini'
+                if (Test-Path -LiteralPath $oldRecords) { Remove-Item -LiteralPath $oldRecords -Force }
+            }
     } else {
         Write-Output 'No pilot saves to restore (the roster had none).'
     }

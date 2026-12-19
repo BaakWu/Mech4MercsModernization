@@ -30,11 +30,11 @@ usable, but **do not start the game yourself while it runs** (it would be
 driven too, and the test refuses to start while `MW4Mercs.exe` is running
 unless `-Force` closes it).
 
-1. Backs up `RESOURCE\Pilots` (the test install holds real pilot saves) to
-   the output folder, resets the test install from `MekTek.rar`
-   (`Reset-Mw4TestInstall.ps1`, core manifest verified — the reset tool
-   itself also backs up and restores the pilot saves since 2026-12-11)
-   and installs the
+1. Resets the test install from `MekTek.rar`. The reset helper finds the
+   game under `MekTek\` or `MekTek\MekTek\`, backs up `RESOURCE\Pilots`
+   and the matching `mw4hook-pilots.ini` (Vanilla and camouflage choices),
+   verifies the core manifest and restores both. The test copies the
+   restored roster and settings to the output folder, then installs the
    release candidate with the GUI installer (MW5 controls and full company
    ticked), clicking it through window messages.
 2. Adds `[debug] automation=1` and the intro skip (test only), starts the game
@@ -44,7 +44,8 @@ unless `-Force` closes it).
    An explicit `-PilotName` still takes precedence.
 3. Removes the test settings, runs the installer again (update), uninstalls,
    compares the folder with `manifests/mw4-mercs-3.1c-full.sha256`, and puts
-   the pilot saves back.
+   the pilot saves and their matching settings back. The clean uninstall
+   check runs before this restore.
 
 It never leaves `MW4Mercs.exe` running. Everything is written to
 `artifacts\regression\<time>\`:
@@ -92,7 +93,7 @@ first aim trace can appear during the intro, while the controls are inactive.
 | DISP-1 | launch | `main window created`: client 1024x768, framed, centred in the primary monitor's work area; `-window` from the shortcut |
 | CAMO-1 | new pilot camouflage (#19) | Roster > New > Kell Hounds, Camouflage `1-Ops - Red`, Vanilla Campaign ticked; the campaign's 'Mechs read skin `1`, never `7` (Pink); MechLab frame |
 | LAB-3 | campaign MechLab filter (#28) | Class Light lists only class-0 rows (`mechlab:` trace) |
-| VAN-1 | vanilla campaign (#48) | the new pilot is created with Vanilla Campaign ticked; the campaign Free Market's Chassis and Weapons pages report the filter (`vanilla: free market page N items -> M`); MekTek's Dasher is removed from the 'Mechs (fresh Kell Hounds market: 7 -> 6) |
+| VAN-1 | vanilla campaign (#48) | Create a Vanilla pilot, check that the Command Center script received the indicator and capture `command-center-vanilla.png` for visual review. Verify the Free Market filter on Chassis and Weapons. The fresh Kell Hounds market drops from 7 'Mechs to 6 when it excludes MekTek's Dasher. |
 | DISP-2 | resolution above 2048 (#38) | Options > Video `2560 x 1080` (row 23); mission mode `2560x1080x32`; the mission frame has content to its edges |
 | DISP-3 | Windowed (#1) | In menus, test the checkbox and Maximize separately. Each must save borderless mode, and Alt+Enter must restore and save framed mode after each. Check monitor width after Maximize and when switching both ways with Alt+Enter in a mission. |
 | LAB-1 | Instant Action MechLab filter (#28) | each class lists only rows of that class; All lists them all |

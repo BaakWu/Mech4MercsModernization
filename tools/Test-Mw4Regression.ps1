@@ -14,9 +14,9 @@ calls, screen script loads, display, throttle and aim traces) or from a frame
 capture, so a run is either right or reports exactly where it went wrong.
 
 Order (each phase depends on the previous one):
-  1. back up RESOURCE\Pilots (real pilot saves), reset the test install from
-     MekTek.rar (Reset-Mw4TestInstall.ps1), install the release candidate with
-     MW5 controls and full company on
+  1. reset from MekTek.rar (Reset-Mw4TestInstall.ps1 preserves RESOURCE\Pilots
+     and mw4hook-pilots.ini), snapshot both, install the release candidate
+     with MW5 controls and full company on
   2. game session 1: launch from the patch's shortcut; new pilot; Instant Action
      lance (player in a Vulture, 7 Expert lancemates in Archers, Eaton - Merc
      Alley, Regular, Day); mission A (decay and Gyro Aim off): throttle, mouse
@@ -28,7 +28,7 @@ Order (each phase depends on the previous one):
      (15 min, up to 3 attempts), then the Gyro Aim and Throttle Decay checks;
      the Instant Action MechLab class filter last
   3. re-run the installer (update keeps the player's choices), uninstall,
-     compare with the full 3.1c manifest, put the pilot saves back
+     compare with the full 3.1c manifest, put the pilot saves and settings back
 
 Results, logs, frame captures and the installer logs are written to
 -OutDir (default artifacts\regression\<time>). The script exits 0 only if
@@ -71,7 +71,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 1   # undefined variables only; .Count on one or no result is fine
 $repo = Split-Path -Parent $PSScriptRoot
-$install = Join-Path $repo 'MekTek\Mechwarrior Mercenaries - Mektek Mekpak'
+$testRoot = & (Join-Path $PSScriptRoot 'Get-Mw4TestRoot.ps1')
+$install = Join-Path $testRoot 'Mechwarrior Mercenaries - Mektek Mekpak'
 $started = Get-Date
 if (-not $OutDir) { $OutDir = Join-Path $repo ('artifacts\regression\' + $started.ToString('yyyyMMdd-HHmmss')) }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
@@ -836,6 +837,8 @@ function Invoke-CampaignMechLab {
     # and one MekTek weapon (32 -> 31).
     Test-Scenario 'VAN-1' {
         Assert $script:vanillaPilot "the new pilot was not recorded as a vanilla-campaign pilot"
+        $center = Save-Shot 'command-center-vanilla'
+        Assert ((Get-LogSince $campaignMark) -match 'Vanilla campaign indicator added to CommandCenter\.script') 'Command Center indicator missing'
         Invoke-Ui 'Command Center > Free Market' (Click $ui.CommandFreeMarket) 'script: load FreeMarket\.script' 30 | Out-Null
         $pages = @{}
         try {
@@ -854,7 +857,7 @@ function Invoke-CampaignMechLab {
         $c = $pages['Chassis']; $w = $pages['Weapons']
         Assert ($c[1] -gt 0 -and $c[1] -lt $c[0]) "'Mechs $($c[0]) -> $($c[1]) (expected MekTek's Dasher removed)"
         Assert ($w[1] -gt 0 -and $w[1] -le $w[0]) "weapons $($w[0]) -> $($w[1])"
-        "market 'Mechs $($c[0]) -> $($c[1]), weapons $($w[0]) -> $($w[1]); frame $([IO.Path]::GetFileName($shot))"
+        "market 'Mechs $($c[0]) -> $($c[1]), weapons $($w[0]) -> $($w[1]); frames $([IO.Path]::GetFileName($center)), $([IO.Path]::GetFileName($shot))"
     } | Out-Null
     Invoke-Ui 'Command Center > Main Menu' (Click $ui.CommandMainMenu) 'script: load MainMenu\.script' 30 | Out-Null
     Start-Sleep -Seconds 2
@@ -1340,6 +1343,16 @@ function Invoke-MissionBChecks {
 # Main
 # ---------------------------------------------------------------------------
 $userPilots = Join-Path $OutDir 'user-pilots'
+$records = Join-Path $install 'mw4hook-pilots.ini'
+$savedRecords = Join-Path $OutDir 'mw4hook-pilots.ini'
+function Restore-PilotRecords {
+    if (Test-Path -LiteralPath $savedRecords) {
+        Copy-Item -LiteralPath $savedRecords -Destination $records -Force
+    } elseif (Test-Path -LiteralPath $records) {
+        Remove-Item -LiteralPath $records -Force
+    }
+}
+$rosterSaved = $false
 $exitCode = 1
 try {
     Write-Step "Regression test, output in $OutDir"
@@ -1358,15 +1371,19 @@ try {
 
     if (-not $GameOnly) {
         # 1. Pilot saves, fresh extraction, install.
-        $pilots = Join-Path $install 'RESOURCE\Pilots'
-        if (Test-Path -LiteralPath $pilots) {
-            Copy-Item -LiteralPath $pilots -Destination $userPilots -Recurse -Force
-            Write-Step "Pilot saves backed up to $userPilots"
-        }
+        Assert (-not ((Test-Path -LiteralPath $userPilots) -or (Test-Path -LiteralPath $savedRecords))) 'Use a fresh output folder for the pilot backup'
         Write-Step 'Resetting the test install from MekTek.rar'
         $reset = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'Reset-Mw4TestInstall.ps1') -Force 2>&1
         $reset | Set-Content -LiteralPath (Join-Path $OutDir 'reset.log')
         Assert ($LASTEXITCODE -eq 0 -and ($reset -match 'reset complete')) 'Reset-Mw4TestInstall.ps1 failed (see reset.log)'
+        # Include any roster recovered by reset. Uninstall removes the
+        # hook's pilot file, so restore it after checking the clean tree.
+        Copy-Item -LiteralPath (Join-Path $install 'RESOURCE\Pilots') -Destination $userPilots -Recurse -Force
+        if (Test-Path -LiteralPath $records) {
+            Copy-Item -LiteralPath $records -Destination $savedRecords -Force
+        }
+        $rosterSaved = $true
+        Write-Step "Pilot saves backed up to $userPilots"
 
         $imagehlp = Join-Path $install 'Assets\Binaries\imagehlp.dll'
         $ok = Test-Scenario 'INST-1' {
@@ -1438,6 +1455,7 @@ try {
         if (Test-Path -LiteralPath (Join-Path $sessionStart 'Pilots')) {
             if (Test-Path -LiteralPath $sessionPilots) { Remove-Item -LiteralPath $sessionPilots -Recurse -Force }
             Copy-Item -LiteralPath (Join-Path $sessionStart 'Pilots') -Destination $sessionPilots -Recurse -Force
+            if ($rosterSaved) { Restore-PilotRecords }
         }
         # The Instant Action MechLab phase is last and stands alone: skip it
         # once its scenarios have passed.
@@ -1954,10 +1972,11 @@ try {
     Add-Content -LiteralPath $transcript -Value $_.ScriptStackTrace
 } finally {
     Stop-Game
-    if (-not $GameOnly -and (Test-Path -LiteralPath $userPilots)) {
+    if ($rosterSaved) {
         $pilots = Join-Path $install 'RESOURCE\Pilots'
         if (Test-Path -LiteralPath $pilots) { Remove-Item -LiteralPath $pilots -Recurse -Force }
         Copy-Item -LiteralPath $userPilots -Destination $pilots -Recurse -Force
+        Restore-PilotRecords
         Write-Step 'Pilot saves restored'
     }
     if (Get-GameProcesses) { Write-Step 'WARNING: MW4Mercs.exe is still running' }

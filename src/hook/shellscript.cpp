@@ -36,6 +36,7 @@ constexpr char kMainMenuTarget[] = "mercsshellscripts\\MainMenu.script";
 constexpr char kListBoxSuffix[] = "\\cm_listboxes.script";
 constexpr char kChassisSuffix[] = "\\chassis.script";
 constexpr char kMarketTarget[] = "mercsshellscripts\\mechbay\\FreeMarket.script";
+constexpr char kCommandTarget[] = "mercsshellscripts\\CommandCenter.script";
 constexpr char kMarker[] = "MW4HOOK_WINDOWED";
 
 // Entry layout (3.1c, matches the retail oracle's FUN_00413480/00413830).
@@ -834,6 +835,28 @@ void InjectClassChoice(char* data, size_t size) {
 }
 
 // ---------------------------------------------------------------------------
+// Recheck the same option as the Free Market when the company panel opens.
+// Match the company name's gold and keep the regiment's centered margins.
+void InjectVanillaIndicator(char* data, size_t size) {
+    std::string text(data, size);
+    if (text.compare(0, sizeof(kMarker) + 1, std::string("//") + kMarker) == 0) {
+        return;
+    }
+    char query[100];
+    sprintf_s(query, "callback($$Shell_CallbackHandler$$,50,%d,mwVanilla)\r\n", kMwoPilotVanilla);
+    if (!InsertAfterLine(&text, "int sponsorRegID", "int mwVanilla = 0\r\n") ||
+        !InsertAfterLine(&text, "callback($$GetCompanyName$$, companyName)", query) ||
+        !InsertAfterLine(&text, "print3d regiment",
+                         "if (mwVanilla == 1)\r\n{\r\n"
+                         "print3d_attributes = microStyle10BoldExtFont, 0xFFF5BA5C, 1, 1, 1, 0, 0, just_center\r\n"
+                         "print3d_position = 31, 340\r\n"
+                         "print3d \"Vanilla Campaign\"\r\n}\r\n")) {
+        Log("script: CommandCenter.script anchor not found; Vanilla indicator not added\n");
+        return;
+    }
+    WriteBack(data, size, text, "CommandCenter.script", "Vanilla campaign indicator");
+}
+
 // Vanilla campaign free market (issue #48).
 //
 // The campaign's Free Market (mechbay\FreeMarket.script) fills each list
@@ -1132,7 +1155,9 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         const bool chassis = GetConfig().mechlab_filter && EndsWithI(name, len, kChassisSuffix);
         const bool market = GetConfig().vanilla_campaign && len == sizeof(kMarketTarget) - 1 &&
                             _stricmp(name, kMarketTarget) == 0;
-        if (!video && !controls && !game && !join && !menu && !list && !chassis && !market) {
+        const bool command = GetConfig().vanilla_campaign && len == sizeof(kCommandTarget) - 1 &&
+                             _stricmp(name, kCommandTarget) == 0;
+        if (!video && !controls && !game && !join && !menu && !list && !chassis && !market && !command) {
             return;
         }
         const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
@@ -1157,6 +1182,8 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             InjectListFilter(data, size);
         } else if (market) {
             InjectVanillaMarket(data, size);
+        } else if (command) {
+            InjectVanillaIndicator(data, size);
         } else {
             InjectClassChoice(data, size);
         }

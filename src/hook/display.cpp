@@ -721,7 +721,7 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
             return 1;
         }
         if (option == kMwoPilotVanilla) {
-            // FreeMarket.script: filter the market for this pilot.
+            // Command Center indicator and Free Market filter for this pilot.
             if (cmd == kShellGetOptionValue) {
                 *value = GetConfig().vanilla_campaign && CurrentPilotVanilla() ? 1 : 0;
             }

@@ -1345,6 +1345,19 @@ created without the box, and every pilot made before the patch, are stock.
 The box is not offered in Roster > Update: the choice is made once, at
 creation. `[campaign] vanilla=0` removes the box and the filter.
 
+The Command Center shows **Vanilla Campaign** below Sponsor Regiment when
+the selected pilot has the filter enabled. Standard campaigns leave that
+line blank. The hook rewrites `mercsshellscripts\CommandCenter.script` in
+memory. The company panel reads the market's option 210 during initialization
+and draws the label below the regiment in the same gold as the company
+name and MRBC Rating.
+
+The pilot's choice lives in `mw4hook-pilots.ini` beside the executable.
+Keep that file with any backup of `RESOURCE\Pilots`. Restoring the saves
+alone loses the choice. An in-place patch update keeps the file, while
+uninstall removes it. Restoring the matching file with the game closed
+reinstates the filter the next time the pilot is selected.
+
 What counts as original (spec in the issue): the 44 'Mechs of the retail
 game and its two 'Mech Paks, and Microsoft's 71 weapons. MekTek numbers them
 first in `mercsshellscripts\MechLabHeaders_MERCS.h`, so the market's item ids
@@ -1399,6 +1412,11 @@ without the box sees 7 'Mechs including MekTek's **Dasher** and 32 weapons.
 After quitting and restarting the game the vanilla pilot's market is still
 filtered, and Roster > Update shows no checkbox. Regression scenario VAN-1
 (`docs/REGRESSION.md`).
+
+Verified on 2026-12-19 with a saved campaign restored into a fresh 3.1c
+extraction. The Command Center showed the label only with Vanilla enabled.
+The market kept 18 of 31 chassis, 62 of 70 weapons and all 15 personnel.
+The same campaign in standard mode showed no label and no filtering.
 
 ### Selected resolution
 
