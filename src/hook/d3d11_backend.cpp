@@ -350,6 +350,34 @@ class Surface final : public IDirectDrawSurface7 {
         if (!g || kind == Kind::VidTexture) {
             return false;
         }
+        if (g->scale > 1) {
+            // The shell's high-resolution target: box-filter down to the
+            // logical 800x600 picture GameOS expects.
+            const UINT sw = g->width, sh = g->height, sc = g->scale;
+            const UINT dw = sw / sc, dh = sh / sc;
+            std::vector<BYTE> hi(static_cast<size_t>(sw) * sh * 4);
+            if (!ReadBgra(g, hi.data(), sw * 4)) {
+                return false;
+            }
+            std::vector<BYTE> lo(static_cast<size_t>(dw) * dh * 4);
+            const UINT n = sc * sc;
+            for (UINT y = 0; y < dh; ++y) {
+                for (UINT x = 0; x < dw; ++x) {
+                    unsigned sum[4] = {};
+                    for (UINT yy = y * sc; yy < (y + 1) * sc; ++yy) {
+                        for (UINT xx = x * sc; xx < (x + 1) * sc; ++xx) {
+                            const BYTE* p = &hi[(static_cast<size_t>(yy) * sw + xx) * 4];
+                            for (int c = 0; c < 4; ++c) sum[c] += p[c];
+                        }
+                    }
+                    BYTE* q = &lo[(static_cast<size_t>(y) * dw + x) * 4];
+                    for (int c = 0; c < 4; ++c) q[c] = static_cast<BYTE>((sum[c] + n / 2) / n);
+                }
+            }
+            FromBgra(desc.ddpfPixelFormat, lo.data(), static_cast<LONG>(dw) * 4, dw, dh, dst,
+                     dst_pitch);
+            return true;
+        }
         std::vector<BYTE> bgra(static_cast<size_t>(g->width) * g->height * 4);
         if (!ReadBgra(g, bgra.data(), g->width * 4)) {
             return false;
@@ -370,7 +398,24 @@ class Surface final : public IDirectDrawSurface7 {
         const BYTE* origin = src + static_cast<size_t>(src_pitch) * r.top + r.left * (Bpp() / 8);
         ToBgra(desc.ddpfPixelFormat, origin, src_pitch, w, h, bgra.data(), w * 4);
         if (kind == Kind::VidTexture || kind == Kind::RenderTarget) {
-            UploadBgra(&root->gpu, level, &r, bgra.data(), w * 4);
+            const UINT sc = kind == Kind::RenderTarget ? root->gpu.scale : 1;
+            if (sc > 1) {
+                const UINT pw = static_cast<UINT>(w) * sc, ph = static_cast<UINT>(h) * sc;
+                std::vector<BYTE> up(static_cast<size_t>(pw) * ph * 4);
+                for (UINT y = 0; y < ph; ++y) {
+                    const UINT sy = y / sc;
+                    for (UINT x = 0; x < pw; ++x) {
+                        const UINT sx = x / sc;
+                        memcpy(&up[(static_cast<size_t>(y) * pw + x) * 4],
+                               &bgra[(static_cast<size_t>(sy) * w + sx) * 4], 4);
+                    }
+                }
+                const RECT pr = {r.left * static_cast<LONG>(sc), r.top * static_cast<LONG>(sc),
+                                 r.right * static_cast<LONG>(sc), r.bottom * static_cast<LONG>(sc)};
+                UploadBgra(&root->gpu, level, &pr, up.data(), pw * 4);
+            } else {
+                UploadBgra(&root->gpu, level, &r, bgra.data(), w * 4);
+            }
             mw4hdtex::OnChanged(&root->gpu, level);
         }
     }
@@ -877,6 +922,54 @@ DDPIXELFORMAT Xrgb32() {
     return f;
 }
 
+UINT ShellScale(HWND hwnd, UINT fallback) {
+    RECT client{};
+    if (!hwnd || IsIconic(hwnd) || !GetClientRect(hwnd, &client) ||
+        client.right <= 0 || client.bottom <= 0) {
+        return fallback;
+    }
+    const RECT view = mw4ddraw::FitAspect(client.right, client.bottom, 800, 600);
+    const LONG width = view.right - view.left;
+    return width > 1600 ? 3 : width > 800 ? 2 : 1;
+}
+
+// Alt+Enter and Maximize resize the window without recreating GameOS'
+// logical surfaces. Replace their backing stores together between frames.
+void ResizeShell(Surface* target, HWND hwnd) {
+    if (!mw4ddraw::NativeRes() || target->kind != Kind::RenderTarget ||
+        target->Width() != 800 || target->Height() != 600 || mw4ddraw::ShellMode() != 1) {
+        return;
+    }
+    GpuTexture& old = target->gpu;
+    Surface* z = target->zbuffer;
+    const UINT scale = ShellScale(hwnd, old.scale);
+    if (scale == old.scale && (!z || z->gpu.scale == scale)) {
+        return;
+    }
+    if (target->locked || target->dc || (z && (z->Width() != 800 || z->Height() != 600))) {
+        return;
+    }
+    const UINT w = 800 * scale, h = 600 * scale;
+    GpuTexture color, depth;
+    if (!CreateGpuTexture(GpuKind::RenderTarget, w, h, 1, &color)) {
+        return;
+    }
+    if (z && !CreateGpuTexture(GpuKind::Depth, w, h, 1, &depth)) {
+        ReleaseGpuTexture(&color);
+        return;
+    }
+    color.scale = depth.scale = scale;
+    // Preserve panels that the next frame may only partially repaint.
+    BltQuad(&color, target->Full(), &old, target->Full(), true);
+    ReleaseGpuTexture(&old);
+    old = color;
+    if (z) {
+        ReleaseGpuTexture(&z->gpu);
+        z->gpu = depth;
+    }
+    Log("d3d11: shell resized %ux%u at %ux (depth %s)\n", w, h, scale, z ? "attached" : "none");
+}
+
 HRESULT DirectDraw::CreateSurfaceImpl(const DDSURFACEDESC2& in, Surface** out) {
     Guard g;
     *out = nullptr;
@@ -1008,9 +1101,22 @@ HRESULT DirectDraw::CreateSurfaceImpl(const DDSURFACEDESC2& in, Surface** out) {
                 const GpuKind gk = kind == Kind::Depth           ? GpuKind::Depth
                                    : kind == Kind::RenderTarget ? GpuKind::RenderTarget
                                                                 : GpuKind::Texture;
-                if (!CreateGpuTexture(gk, w, h, levels, &s->gpu)) {
+                // [frontend] native_res (issue #172): the 800x600 shell
+                // target and its depth buffer get N times the pixels; GameOS
+                // still sees (and addresses) 800x600.
+                UINT scale = 1;
+                if (mw4ddraw::NativeRes() && mw4ddraw::ShellMode() == 1 && w == 800 && h == 600 &&
+                    (kind == Kind::RenderTarget || kind == Kind::Depth)) {
+                    scale = ShellScale(coop_hwnd, 1);
+                }
+                if (!CreateGpuTexture(gk, w * scale, h * scale, levels, &s->gpu)) {
                     delete s;
                     return DDERR_OUTOFVIDEOMEMORY;
+                }
+                s->gpu.scale = scale;
+                if (scale > 1) {
+                    Log("d3d11: shell %s %ux%u at %ux (logical %ux%u)\n",
+                        kind == Kind::Depth ? "depth" : "target", w * scale, h * scale, scale, w, h);
                 }
             }
         }
@@ -1287,12 +1393,26 @@ bool SourceBgra(Surface* src, const RECT& sr, int dst_w, int dst_h, std::vector<
         if (!g || src->kind == Kind::VidTexture) {
             return false;
         }
-        whole.resize(static_cast<size_t>(g->width) * g->height * 4);
-        if (!ReadBgra(g, whole.data(), g->width * 4)) {
-            return false;
+        if (g->scale > 1) {
+            // A scaled shell target: read the logical 800x600 picture.
+            const int bytes = src->Bpp() / 8;
+            std::vector<BYTE> fmt(static_cast<size_t>(src->Width()) * src->Height() * bytes);
+            if (!src->ReadPixels(fmt.data(), static_cast<LONG>(src->Width()) * bytes)) {
+                return false;
+            }
+            whole.resize(static_cast<size_t>(src->Width()) * src->Height() * 4);
+            ToBgra(src->desc.ddpfPixelFormat, fmt.data(), static_cast<LONG>(src->Width()) * bytes,
+                   src->Width(), src->Height(), whole.data(), static_cast<LONG>(src->Width()) * 4);
+            pixels = whole.data();
+            pixels_pitch = static_cast<int>(src->Width()) * 4;
+        } else {
+            whole.resize(static_cast<size_t>(g->width) * g->height * 4);
+            if (!ReadBgra(g, whole.data(), g->width * 4)) {
+                return false;
+            }
+            pixels = whole.data();
+            pixels_pitch = static_cast<int>(g->width) * 4;
         }
-        pixels = whole.data();
-        pixels_pitch = static_cast<int>(g->width) * 4;
     }
     out->resize(static_cast<size_t>(dst_w) * dst_h * 4);
     if (from.right - from.left == dst_w && from.bottom - from.top == dst_h) {
@@ -1433,7 +1553,10 @@ HRESULT Surface::Blt(LPRECT dst_rect, LPDIRECTDRAWSURFACE7 src7, LPRECT src_rect
             if (src->kind == Kind::RenderTarget) {
                 mw4fx::OnPresent(from, sr);  // Ctrl+F10 and the remastered status
             }
-            return Present(PresentWindow(this), from, sr);
+            HWND hwnd = PresentWindow(this);
+            const HRESULT hr = Present(hwnd, from, sr);
+            ResizeShell(src, hwnd);
+            return hr;
         }
         case Kind::RenderTarget: {
             GpuTexture* from = src->Gpu();

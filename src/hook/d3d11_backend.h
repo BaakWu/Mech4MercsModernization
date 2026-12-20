@@ -40,6 +40,7 @@ bool CaptureEnabled();
 bool TakeShotRequest(wchar_t* out_path, size_t cch);
 bool AimMarker(const RECT& area, AimGeometry* out);  // false: nothing to draw
 bool MenuLanczos();  // [frontend] stretch=1 and filter=lanczos
+bool NativeRes();  // [frontend] native_res=1: the 800x600 shell drawn at N x its size
 }  // namespace mw4ddraw
 
 // menu_scaler.cpp and hdmovie.cpp: the same code the Direct3D 7 path uses.
@@ -48,6 +49,7 @@ bool ScaleLanczos(const unsigned char* src, int src_pitch, int sw, int sh, unsig
                   int dst_pitch, int dw, int dh);
 }
 namespace mw4movie {
+bool HasMovieThisFrame();
 bool Present(unsigned char* dst, int w, int h, const RECT& content, const unsigned char* frame,
              int frame_pitch, bool full);
 }
@@ -72,6 +74,12 @@ struct GpuTexture {
     ID3D11DepthStencilView* dsv = nullptr;
     UINT width = 0;
     UINT height = 0;
+    // [frontend] native_res (issue #172): the shell's 800x600 render target
+    // and depth buffer are allocated at |scale| times that size; the surface
+    // keeps its logical 800x600 size for GameOS.
+    UINT scale = 1;
+    UINT LogicalWidth() const { return scale > 1 ? width / scale : width; }
+    UINT LogicalHeight() const { return scale > 1 ? height / scale : height; }
     UINT levels = 0;
     GpuKind kind = GpuKind::Texture;
     // Upscaled copy of this texture's picture (issue #69, hdtex_pack.cpp);

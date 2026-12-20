@@ -53,6 +53,7 @@ HMODULE g_real_ddraw = nullptr;
 HANDLE g_log = INVALID_HANDLE_VALUE;
 bool g_stretch_enabled = true;
 bool g_filter_lanczos = true;  // [frontend] filter=lanczos (default) | halftone
+bool g_native_res = false;     // [frontend] native_res: shell at N x resolution (#172)
 bool g_capture_enabled = false;
 bool g_clear_fix = true;
 bool g_zbuffer_fix = true;
@@ -165,6 +166,7 @@ void LoadConfig() {
     wchar_t filter[32] = {};
     GetPrivateProfileStringW(L"frontend", L"filter", L"lanczos", filter, 32, path);
     g_filter_lanczos = _wcsicmp(filter, L"halftone") != 0;
+    g_native_res = GetPrivateProfileIntW(L"frontend", L"native_res", 0, path) != 0;
     g_capture_enabled =
         GetPrivateProfileIntW(L"debug", L"automation", 0, path) != 0;
     g_clear_fix = GetPrivateProfileIntW(L"display", L"clear_fix", 1, path) != 0;
@@ -2512,4 +2514,5 @@ bool CaptureEnabled() { return g_capture_enabled; }
 bool TakeShotRequest(wchar_t* out_path, size_t cch) { return ::TakeShotRequest(out_path, cch); }
 bool AimMarker(const RECT& area, AimGeometry* out) { return ::ComputeAimMarker(area, out); }
 bool MenuLanczos() { return g_stretch_enabled && g_filter_lanczos; }
+bool NativeRes() { return g_native_res; }
 }  // namespace mw4ddraw

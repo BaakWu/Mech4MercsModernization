@@ -27,10 +27,12 @@ memory after the PECompact stub has unpacked the image.
   setting.
 - The setting is stored as `windowed=true|false` under `[graphics options]`
   in `options.ini` (missing means `true`) and applied at the next launch.
-- **Menus, MechLab and movies render at their native 800x600**, exactly as
-  designed, and are scaled into the window (aspect kept, black bars where the
-  window is not 4:3). Their layout, the MechLab mech view and the intro movies
-  are therefore positioned as in the original game.
+- **Menus, MechLab and movies keep their 800x600 layout** and scale into the
+  window with black bars outside the 4:3 picture. The default render size
+  is 800x600. For a sharper MechLab preview on Direct3D 11, set
+  `[frontend] native_res=1` before launch. The shell then follows the
+  window size up to 2400x1800, with GPU scaling on frames without HD
+  movies. See [the native-resolution shell](D3D11.md#native-resolution-shell-frontend-native_res1-issue-172).
 - **Missions render at the selected resolution.** In a framed window they fill
   the client 1:1; in borderless fullscreen DirectDraw scales them to the
   monitor (aspect kept).
@@ -1432,6 +1434,33 @@ keeps the game's copy (`0x0081B9EC/F0`) in sync, and writes `screenwidth` /
 `MWO_USEEXTENDEDVISIBILITY` case and overwrites that option with the
 resolution index. The hook preserves Use Extended Visibility across the call.
 
+### MechLab preview rotation (`[mechlab] rotation_seconds=10`)
+
+The preview makes one revolution every ten seconds by default. The game
+adds 0.02 radians on each update, which makes the model spin faster when
+the menu frame rate rises. The hook advances the current yaw by one turn
+times the elapsed fraction of the configured period. It skips gaps longer
+than half a second to avoid a jump when returning to the bay. Set
+`rotation_seconds=0` before launch to restore the original per-update step.
+
+On `MW4Mercs.exe` 51.03.01.0030 (SHA-256
+`72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41`),
+the MechLab update at `0x00615E30` extracts the angles from the model's
+transform, advances yaw and normalizes the angles. `display.cpp` requires
+the unique `mechlab_preview_yaw` pattern including the normalization and
+matrix construction calls. At `0x00615E8F` it replaces only
+`D9 44 24 0C D8 05 D8 67 78 00` with
+`8D 4C 24 0C E8 <rel32 to PreviewYaw> 90` in memory. The original
+`fstp` stores the result. The shared constant, mission controls and
+frame rate are unchanged.
+
+On 2026-12-19, a fresh 3.1c install in Instant Action → MechLab measured
+10.00 seconds per turn in both 1024×768 windowed mode (520 updates per
+second) and 2256×1504 borderless mode (258 updates per second). The
+measurements used the model's yaw over 20 and 13 seconds respectively.
+Frames captured about 0.2 seconds apart showed the first matching
+orientation after 9.96 seconds.
+
 ### MechLab weight-class filter (`[mechlab] class_filter=1`; issue #28)
 
 The MechLab's Chassis tab gets a **Class** droplist beside the chassis list,
@@ -1610,6 +1639,7 @@ marker=1        ; small circle at the aim point (always shown in aim mode)
 gyro=0          ; Gyro Aim (Options > Game; written there)
 gyro_carry=1    ; with Gyro Aim: legs turning toward the aim point carry the torso (#57)
 [mechlab]
+rotation_seconds=10 ; seconds per preview turn, 0 restores the stock spin
 class_filter=1 ; MechLab Class droplist (All/Light/Medium/Heavy/Assault)
 default_camo=None ; a new pilot's camouflage (code char, or None; empty = Pink)
 [campaign]
@@ -1638,6 +1668,7 @@ other_devices=0 ; (default, not in the shipped ini) also offer other HID devices
 [frontend]
 stretch=1     ; scale the picture into the window
 badge=1       ; Main Menu "MODERNIZED / PATCH vX.Y.Z" badge (bottom left)
+native_res=0  ; D3D11 only, off: draw the 800x600 shell at 2x/3x resolution (#172)
 [log]
 enabled=1     ; mw4hook-<pid>.log and mw4hook-ddraw-<pid>.log in mw4hook-logs\
 ```

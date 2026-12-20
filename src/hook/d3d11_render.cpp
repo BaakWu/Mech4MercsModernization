@@ -52,6 +52,7 @@ ID3D11InputLayout* g_caster_layout = nullptr;
 ID3D11PixelShader* g_ps_gouraud = nullptr;
 ID3D11PixelShader* g_ps_flat = nullptr;
 ID3D11PixelShader* g_ps_blt = nullptr;
+ID3D11PixelShader* g_ps_menu = nullptr;
 ID3D11PixelShader* g_ps_fill = nullptr;
 ID3D11PixelShader* g_ps_camo = nullptr;
 ID3D11PixelShader* g_ps_shadow = nullptr;  // 'Mech shadows at 4x (issue #69)
@@ -770,6 +771,25 @@ QuadOut vs_quad(uint id : SV_VertexID) {
 }
 
 float4 ps_blt(QuadOut i) : SV_Target { return tex0.Sample(smp0, i.uv); }
+// One axis of Lanczos-3. Widen the kernel by the reduction ratio so
+// detail above the output Nyquist limit is filtered before decimation.
+// quad_color.xy = axis in UV per texel, z = source length, w = filter scale.
+float4 ps_menu(QuadOut i) : SV_Target {
+    float center = (quad_color.x > 0 ? i.uv.x : i.uv.y) * quad_color.z - 0.5;
+    float radius = 3.0 * quad_color.w;
+    float first = ceil(center - radius) - center;
+    float3 sum = 0;
+    float total = 0;
+    [loop] for (int k = 0; k < 12; ++k) {
+        float offset = first + k;
+        if (offset >= radius) break;
+        float x = 3.14159265 * offset / quad_color.w;
+        float weight = abs(x) < 0.0001 ? 1.0 : 3.0 * sin(x) * sin(x / 3.0) / (x * x);
+        sum += weight * tex0.SampleLevel(smp0, i.uv + offset * quad_color.xy, 0).rgb;
+        total += weight;
+    }
+    return float4(sum / total, 1);
+}
 float4 ps_fill(QuadOut i) : SV_Target { return quad_color; }
 // A painted 'Mech skin again from upscaled parts (issue #69): the game's own
 // mix, camouflage (tex0) where the base (tex1) is transparent.
@@ -921,6 +941,16 @@ bool CreateShaders() {
     ID3DBlob* psg = Compile(compile, "ps_main", "ps_4_0", false);
     ID3DBlob* psf = Compile(compile, "ps_main", "ps_4_0", true);
     ID3DBlob* psb = Compile(compile, "ps_blt", "ps_4_0", false);
+    if (mw4ddraw::NativeRes()) {
+        if (ID3DBlob* menu = Compile(compile, "ps_menu", "ps_4_0", false)) {
+            g_device->CreatePixelShader(menu->GetBufferPointer(), menu->GetBufferSize(), nullptr,
+                                        &g_ps_menu);
+            menu->Release();
+        }
+        if (!g_ps_menu) {
+            Log("d3d11: GPU menu filter unavailable, using CPU Lanczos\n");
+        }
+    }
     ID3DBlob* psl = Compile(compile, "ps_fill", "ps_4_0", false);
     ID3DBlob* psc = Compile(compile, "ps_camo", "ps_4_0", false);
     if (ID3DBlob* psk = Compile(compile, "ps_compost", "ps_4_0", false)) {
@@ -1472,6 +1502,17 @@ void DrawQuad(const RECT& rect, UINT width, UINT height, const float* uv, const 
 void UnbindTextures() {
     ID3D11ShaderResourceView* none[2] = {};
     g_ctx->PSSetShaderResources(0, 2, none);
+}
+
+// [frontend] native_res (issue #172): rectangles the backend handles in the
+// game's logical pixels on a shell render target that has |t->scale| times
+// the pixels.
+RECT ScaledRect(const GpuTexture* t, const RECT& r) {
+    if (!t || t->scale <= 1) {
+        return r;
+    }
+    const LONG k = static_cast<LONG>(t->scale);
+    return {r.left * k, r.top * k, r.right * k, r.bottom * k};
 }
 
 bool ClipRect(RECT* r, UINT width, UINT height) {
@@ -3176,7 +3217,8 @@ struct InsetDepth {
     bool Bounds(const DrawState& s, const Vertex* v, DWORD count, RECT& out) const {
         const auto& vp = s.viewport;
         if (s.target && vp.dwWidth && vp.dwHeight &&
-            (vp.dwWidth < .9f * s.target->width || vp.dwHeight < .9f * s.target->height)) {
+            (vp.dwWidth < .9f * s.target->LogicalWidth() ||
+             vp.dwHeight < .9f * s.target->LogicalHeight())) {
             out = {LONG(vp.dwX), LONG(vp.dwY), LONG(vp.dwX + vp.dwWidth), LONG(vp.dwY + vp.dwHeight)};
             return true;
         }
@@ -3265,7 +3307,10 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         g_bound.depth = nullptr;
         g_bound.raster = nullptr;
     }
-    float frame[20] = {static_cast<float>(rt->width), static_cast<float>(rt->height)};
+    // The vertex shader maps the game's screen vertices with the logical
+    // 800x600 size; the physical viewport and target rasterize them at N x.
+    float frame[20] = {static_cast<float>(rt->LogicalWidth()),
+                       static_cast<float>(rt->LogicalHeight())};
     if (projected) {
         frame[4] = light.fx;
         frame[5] = light.fy;
@@ -3279,12 +3324,18 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
     }
     // Viewport: Direct3D 7 clips pre-transformed primitives to it.
     D3D11_RECT sc;
-    sc.left = static_cast<LONG>(s->viewport.dwX);
-    sc.top = static_cast<LONG>(s->viewport.dwY);
-    sc.right = static_cast<LONG>(s->viewport.dwX + s->viewport.dwWidth);
-    sc.bottom = static_cast<LONG>(s->viewport.dwY + s->viewport.dwHeight);
+    const LONG k = static_cast<LONG>(rt->scale > 1 ? rt->scale : 1);
+    sc.left = static_cast<LONG>(s->viewport.dwX) * k;
+    sc.top = static_cast<LONG>(s->viewport.dwY) * k;
+    sc.right = static_cast<LONG>(s->viewport.dwX + s->viewport.dwWidth) * k;
+    sc.bottom = static_cast<LONG>(s->viewport.dwY + s->viewport.dwHeight) * k;
     if (s->viewport.dwWidth == 0 || s->viewport.dwHeight == 0) {
         sc = {0, 0, static_cast<LONG>(rt->width), static_cast<LONG>(rt->height)};
+    } else if (k > 1) {
+        sc.left = sc.left < 0 ? 0 : sc.left;
+        sc.top = sc.top < 0 ? 0 : sc.top;
+        sc.right = sc.right > static_cast<LONG>(rt->width) ? static_cast<LONG>(rt->width) : sc.right;
+        sc.bottom = sc.bottom > static_cast<LONG>(rt->height) ? static_cast<LONG>(rt->height) : sc.bottom;
     }
     if (memcmp(&sc, &g_bound.scissor, sizeof(sc)) != 0) {
         g_ctx->RSSetScissorRects(1, &sc);
@@ -3895,13 +3946,15 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
     if (IsRectEmpty(&dr)) {
         return;
     }
+    dr = ScaledRect(dst, dr);
     Resolve(src);
     Resolve(dst);
     Touched(dst);
-    const float uv[4] = {static_cast<float>(src_rect.left) / src->width,
-                         static_cast<float>(src_rect.top) / src->height,
-                         static_cast<float>(src_rect.right) / src->width,
-                         static_cast<float>(src_rect.bottom) / src->height};
+    const UINT sw = src->LogicalWidth(), sh = src->LogicalHeight();
+    const float uv[4] = {static_cast<float>(src_rect.left) / sw,
+                         static_cast<float>(src_rect.top) / sh,
+                         static_cast<float>(src_rect.right) / sw,
+                         static_cast<float>(src_rect.bottom) / sh};
     g_ctx->OMSetRenderTargets(1, &dst->rtv, nullptr);
     SetViewport(dst->width, dst->height);
     g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
@@ -4235,7 +4288,7 @@ void FillRect(GpuTexture* dst, const RECT& rect, DWORD argb) {
     if (!dst->rtv) {
         return;
     }
-    RECT r = rect;
+    RECT r = ScaledRect(dst, rect);
     if (!ClipRect(&r, dst->width, dst->height)) {
         return;
     }
@@ -4268,23 +4321,26 @@ void ClearDepth(GpuTexture* depth, const RECT* rect, float z) {
     if (!depth->dsv) {
         return;
     }
-    RECT r = rect ? *rect : RECT{0, 0, static_cast<LONG>(depth->width),
-                                 static_cast<LONG>(depth->height)};
-    if (!ClipRect(&r, depth->width, depth->height)) {
+    RECT logical = rect ? *rect : RECT{0, 0, static_cast<LONG>(depth->LogicalWidth()),
+                                       static_cast<LONG>(depth->LogicalHeight())};
+    if (!ClipRect(&logical, depth->LogicalWidth(), depth->LogicalHeight())) {
         return;
     }
-    if (r.right-r.left < .9f * depth->width || r.bottom-r.top < .9f * depth->height)
-        g_inset_depth = {depth, r};
+    if (logical.right - logical.left < .9f * static_cast<LONG>(depth->LogicalWidth()) ||
+        logical.bottom - logical.top < .9f * static_cast<LONG>(depth->LogicalHeight()))
+        g_inset_depth = {depth, logical};
     else if (g_inset_depth.depth == depth)
         g_inset_depth = {};
-    if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(depth->width) &&
-        r.bottom == static_cast<LONG>(depth->height)) {
+    if (logical.left == 0 && logical.top == 0 &&
+        logical.right == static_cast<LONG>(depth->LogicalWidth()) &&
+        logical.bottom == static_cast<LONG>(depth->LogicalHeight())) {
         g_ctx->ClearDepthStencilView(depth->dsv, D3D11_CLEAR_DEPTH, z, 0);
         if (depth->ms_dsv) {
             g_ctx->ClearDepthStencilView(depth->ms_dsv, D3D11_CLEAR_DEPTH, z, 0);
         }
         return;
     }
+    const RECT r = ScaledRect(depth, logical);
     // The anti-aliasing twin (issue #71) too.
     for (ID3D11DepthStencilView* view : {depth->dsv, depth->ms_dsv}) {
         if (!view) {
@@ -4672,7 +4728,7 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
     // arrow's tip) where the scaled frame puts it, so clicks land where
     // they did.
     if (g_flat_icon && (vertex_count == 4 || vertex_count == 6) && mw4ddraw::ShellMode() != 0 &&
-        s->target && s->target->width == 800 && s->target->height == 600) {
+        s->target && s->target->LogicalWidth() == 800 && s->target->LogicalHeight() == 600) {
         float x0 = tv[0].x, x1 = tv[0].x, y0 = tv[0].y, y1 = tv[0].y;
         float u0 = tv[0].u, u1 = tv[0].u, v0 = tv[0].v, v1 = tv[0].v;
         for (DWORD i = 1; i < vertex_count; ++i) {
@@ -4874,7 +4930,8 @@ HRESULT Clear(DrawState* s, DWORD count, const D3DRECT* rects, DWORD flags, DWOR
                static_cast<LONG>(s->viewport.dwX + s->viewport.dwWidth),
                static_cast<LONG>(s->viewport.dwY + s->viewport.dwHeight)};
     if (s->viewport.dwWidth == 0 || s->viewport.dwHeight == 0) {
-        vp = {0, 0, static_cast<LONG>(s->target->width), static_cast<LONG>(s->target->height)};
+        vp = {0, 0, static_cast<LONG>(s->target->LogicalWidth()),
+              static_cast<LONG>(s->target->LogicalHeight())};
     }
     const DWORD n = (count && rects) ? count : 1;
     for (DWORD i = 0; i < n; ++i) {
@@ -4889,8 +4946,11 @@ HRESULT Clear(DrawState* s, DWORD count, const D3DRECT* rects, DWORD flags, DWOR
             FillRect(s->target, r, color);
         }
         if ((flags & D3DCLEAR_ZBUFFER) && s->depth) {
-            if (s->target == g_beam_ground.target && r.right-r.left >= .9f*s->target->width &&
-                r.bottom-r.top >= .9f*s->target->height) g_beam_ground.Reset();
+            if (s->target == g_beam_ground.target &&
+                r.right - r.left >= .9f * s->target->LogicalWidth() &&
+                r.bottom - r.top >= .9f * s->target->LogicalHeight()) {
+                g_beam_ground.Reset();
+            }
             ClearDepth(s->depth, &r, z);
         }
     }
@@ -4907,42 +4967,129 @@ namespace {
 // result is uploaded and drawn 1:1 into |view|.
 std::vector<BYTE> g_menu_full;
 std::vector<BYTE> g_menu_src;
+std::vector<BYTE> g_menu_logic;
 std::vector<BYTE> g_menu_view;
 GpuTexture g_menu_tex;
+
+// Native shell frames stay on the GPU. The horizontal pass keeps the
+// source height and the vertical pass writes directly to the fitted view.
+bool PresentNativeMenu(GpuTexture* src, const RECT& view) {
+    const UINT w = view.right - view.left, h = view.bottom - view.top;
+    const bool exact = src->width == w && src->height == h;
+    static GpuTexture temp;
+    if (!exact) {
+        if (!g_ps_menu || !w || !h) {
+            return false;
+        }
+        if (temp.width != w || temp.height != src->height) {
+            ReleaseGpuTexture(&temp);
+            if (!CreateGpuTexture(GpuKind::RenderTarget, w, src->height, 1, &temp)) {
+                return false;
+            }
+        }
+    }
+    static UINT last_w, last_h, last_src;
+    if (last_w != w || last_h != h || last_src != src->width) {
+        Log("d3d11: menu present GPU %s %ux%u -> %ux%u\n", exact ? "copy" : "Lanczos",
+            src->width, src->height, w, h);
+        last_w = w;
+        last_h = h;
+        last_src = src->width;
+    }
+    const float uv[] = {0, 0, 1, 1};
+    g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetSamplers(0, 1, &g_smp_point);
+    g_ctx->PSSetShader(exact ? g_ps_blt : g_ps_menu, nullptr, 0);
+    // The smallest N covering the fitted view reduces by at most 2:1.
+    // Bound the kernel on the last frame before a window resize takes effect.
+    const auto filter = [](UINT in, UINT out) {
+        return (std::min)(2.0f, (std::max)(1.0f, float(in) / out));
+    };
+    if (!exact) {
+        const float horizontal[] = {1.0f / src->width, 0, float(src->width), filter(src->width, w)};
+        const RECT full = {0, 0, LONG(w), LONG(src->height)};
+        g_ctx->OMSetRenderTargets(1, &temp.rtv, nullptr);
+        SetViewport(w, src->height);
+        g_ctx->PSSetShaderResources(0, 1, &src->srv);
+        DrawQuad(full, w, src->height, uv, horizontal, 0);
+        UnbindTextures();
+    }
+    const float vertical[] = {0, 1.0f / src->height, float(src->height), filter(src->height, h)};
+    g_ctx->OMSetRenderTargets(1, &g_swap.rtv, nullptr);
+    SetViewport(g_swap.width, g_swap.height);
+    g_ctx->PSSetShaderResources(0, 1, exact ? &src->srv : &temp.srv);
+    DrawQuad(view, g_swap.width, g_swap.height, uv, vertical, 0);
+    UnbindTextures();
+    Invalidate();
+    return true;
+}
 
 bool PresentMenu(GpuTexture* src, const RECT& content, const RECT& view) {
     const int sw = content.right - content.left;
     const int sh = content.bottom - content.top;
     const int vw = view.right - view.left;
     const int vh = view.bottom - view.top;
-    if (sw <= 0 || sh <= 0 || vw <= 0 || vh <= 0 || content.right > static_cast<LONG>(src->width) ||
-        content.bottom > static_cast<LONG>(src->height)) {
+    const UINT scale = src->scale > 1 ? src->scale : 1;
+    const int hw = sw * static_cast<int>(scale);
+    const int hh = sh * static_cast<int>(scale);
+    const LONG cx0 = content.left * static_cast<LONG>(scale);
+    const LONG cy0 = content.top * static_cast<LONG>(scale);
+    if (sw <= 0 || sh <= 0 || vw <= 0 || vh <= 0 || cx0 < 0 || cy0 < 0 ||
+        cx0 + hw > static_cast<LONG>(src->width) || cy0 + hh > static_cast<LONG>(src->height)) {
         return false;
+    }
+    if (scale > 1 && hw == static_cast<int>(src->width) && hh == static_cast<int>(src->height) &&
+        !mw4movie::HasMovieThisFrame() && PresentNativeMenu(src, view)) {
+        return true;
     }
     g_menu_full.resize(static_cast<size_t>(src->width) * src->height * 4);
     if (!ReadBgra(src, g_menu_full.data(), src->width * 4)) {
         return false;
     }
-    g_menu_src.resize(static_cast<size_t>(sw) * sh * 4);
-    for (int y = 0; y < sh; ++y) {
-        memcpy(&g_menu_src[static_cast<size_t>(y) * sw * 4],
-               &g_menu_full[(static_cast<size_t>(content.top + y) * src->width + content.left) * 4],
-               static_cast<size_t>(sw) * 4);
+    // The content in the render target's own (possibly N x) pixels.
+    g_menu_src.resize(static_cast<size_t>(hw) * hh * 4);
+    for (int y = 0; y < hh; ++y) {
+        memcpy(&g_menu_src[static_cast<size_t>(y) * hw * 4],
+               &g_menu_full[(static_cast<size_t>(cy0 + y) * src->width + cx0) * 4],
+               static_cast<size_t>(hw) * 4);
+    }
+    // The HD movie overlay and its snapshot comparisons work in the game's
+    // 800x600 coordinates; at N x give them a box-filtered 800x600 copy.
+    const unsigned char* logic = g_menu_src.data();
+    if (scale > 1) {
+        g_menu_logic.resize(static_cast<size_t>(sw) * sh * 4);
+        const UINT n = scale * scale;
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                unsigned sum[4] = {};
+                for (UINT yy = 0; yy < scale; ++yy) {
+                    for (UINT xx = 0; xx < scale; ++xx) {
+                        const BYTE* p = &g_menu_src[(static_cast<size_t>(y * scale + yy) * hw +
+                                                     x * scale + xx) * 4];
+                        for (int c = 0; c < 4; ++c) sum[c] += p[c];
+                    }
+                }
+                BYTE* q = &g_menu_logic[(static_cast<size_t>(y) * sw + x) * 4];
+                for (int c = 0; c < 4; ++c) q[c] = static_cast<BYTE>((sum[c] + n / 2) / n);
+            }
+        }
+        logic = g_menu_logic.data();
     }
     g_menu_view.resize(static_cast<size_t>(vw) * vh * 4);
     const bool hd_frame =
-        mw4movie::Present(g_menu_view.data(), vw, vh, content, g_menu_src.data(), sw * 4, true);
-    if (!hd_frame && !mw4scale::ScaleLanczos(g_menu_src.data(), sw * 4, sw, sh,
+        mw4movie::Present(g_menu_view.data(), vw, vh, content, logic, sw * 4, true);
+    if (!hd_frame && !mw4scale::ScaleLanczos(g_menu_src.data(), hw * 4, hw, hh,
                                              g_menu_view.data(), vw * 4, vw, vh)) {
         return false;
     }
-    mw4movie::Present(g_menu_view.data(), vw, vh, content, g_menu_src.data(), sw * 4, false);
+    mw4movie::Present(g_menu_view.data(), vw, vh, content, logic, sw * 4, false);
     if (g_menu_tex.width != static_cast<UINT>(vw) || g_menu_tex.height != static_cast<UINT>(vh)) {
         ReleaseGpuTexture(&g_menu_tex);
         if (!CreateGpuTexture(GpuKind::Upload, vw, vh, 1, &g_menu_tex)) {
             return false;
         }
-        Log("d3d11: menu present Lanczos %dx%d -> %dx%d\n", sw, sh, vw, vh);
+        Log("d3d11: menu present Lanczos %dx%d -> %dx%d\n", hw, hh, vw, vh);
     }
     UploadBgra(&g_menu_tex, 0, nullptr, g_menu_view.data(), vw * 4);
     const float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
@@ -4975,7 +5122,7 @@ void DrawSolid(GpuTexture* dst, const RECT& clip, const Vertex* vertices, UINT c
         ready = true;
     }
     RECT r = clip;
-    if (!ClipRect(&r, dst->width, dst->height)) {
+    if (!ClipRect(&r, dst->LogicalWidth(), dst->LogicalHeight())) {
         return;
     }
     state.target = dst;
@@ -5091,10 +5238,11 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
     const bool menu = !same && mw4ddraw::MenuLanczos() && mw4ddraw::ShellMode() != 0 &&
                       PresentMenu(src, src_rect, view);
     if (!menu) {
-    const float uv[4] = {static_cast<float>(src_rect.left) / src->width,
-                         static_cast<float>(src_rect.top) / src->height,
-                         static_cast<float>(src_rect.right) / src->width,
-                         static_cast<float>(src_rect.bottom) / src->height};
+    const RECT psrc = ScaledRect(src, src_rect);
+    const float uv[4] = {static_cast<float>(psrc.left) / src->width,
+                         static_cast<float>(psrc.top) / src->height,
+                         static_cast<float>(psrc.right) / src->width,
+                         static_cast<float>(psrc.bottom) / src->height};
     g_ctx->OMSetRenderTargets(1, &g_swap.rtv, nullptr);
     SetViewport(g_swap.width, g_swap.height);
     g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
@@ -5137,7 +5285,8 @@ HRESULT Present(HWND hwnd, GpuTexture* src, const RECT& src_rect) {
             // "<name>.raw.bmp": the render target 1:1, as the Direct3D 7 path.
             const size_t len = wcslen(pending);
             const bool raw = len > 8 && _wcsicmp(pending + len - 8, L".raw.bmp") == 0;
-            WriteShot(pending, raw ? src->tex : nullptr, raw ? src_rect : RECT{});
+            const RECT raw_rect = ScaledRect(src, src_rect);
+            WriteShot(pending, raw ? src->tex : nullptr, raw ? raw_rect : RECT{});
             pending[0] = L'\0';
         }
     }

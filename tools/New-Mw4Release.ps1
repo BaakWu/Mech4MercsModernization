@@ -60,7 +60,7 @@ if (-not $NoBuild) {
 # renderer, its per-pixel lighting and the upscaled textures are on.
 $ini = Get-Content (Join-Path $repo 'artifacts\hook\mw4hook.ini') -Raw
 if ($ini -match '(?im)^\s*\[debug\]') { throw 'mw4hook.ini contains a [debug] section.' }
-if ($ini -match '(?im)^\s*(mw5|decay|track_pointer|gyro|full_company)\s*=\s*1') { throw 'mw4hook.ini enables an opt-in feature by default.' }
+if ($ini -match '(?im)^\s*(mw5|decay|track_pointer|gyro|full_company|native_res)\s*=\s*1') { throw 'mw4hook.ini enables an opt-in feature by default.' }
 if ($ini -notmatch '(?im)^\s*backend\s*=\s*d3d11') { throw 'mw4hook.ini does not turn on the Direct3D 11 backend.' }
 if ($ini -notmatch '(?im)^\s*lighting\s*=\s*1') { throw 'mw4hook.ini does not turn on the per-pixel lighting.' }
 if ($ini -match '(?im)^\s*view_distance\s*=\s*([2-9]|\d\d)') { throw 'mw4hook.ini turns on the shelved view distance (#174).' }

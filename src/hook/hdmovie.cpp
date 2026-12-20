@@ -592,6 +592,24 @@ void Rect(void* stream, const float* r, IDirectDrawSurface7* dest) {
     LeaveCriticalSection(&g_lock);
 }
 
+// A loaded player may be idle or on another screen. Only an actual movie
+// draw needs the CPU compositor and its snapshot of the finished picture.
+bool HasMovieThisFrame() {
+    if (!g_lock_init) {
+        return false;
+    }
+    EnterCriticalSection(&g_lock);
+    bool drawn = false;
+    for (const Player& p : g_players) {
+        if (p.used && !p.closing && p.has_rect && p.rect_present == g_presents) {
+            drawn = true;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    return drawn;
+}
+
 // Called by the menu present with its view-size BGRX buffer |dst| (|w| x
 // |h|) showing |content| of the render surface. |full| is the call before
 // the scale: returns true when a full-screen movie covered the whole view

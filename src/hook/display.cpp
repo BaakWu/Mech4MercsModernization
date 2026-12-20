@@ -35,6 +35,7 @@
 //   screenwidth/screenheight the selected resolution (existing keys)
 #include "hook.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -844,6 +845,55 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
     return result;
 }
 
+// The MechLab extracts the preview's angles from its current transform
+// every update. Keep that orientation and change only the automatic yaw.
+float __fastcall PreviewYaw(const float* angles) {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point previous;
+    const auto now = Clock::now();
+    const double dt = std::chrono::duration<double>(now - previous).count();
+    previous = now;
+    // Don't catch up on time spent outside the bay or loading a chassis.
+    if (dt > 0.5) {
+        return angles[0];
+    }
+    const auto& config = GetConfig();
+    if (config.debug_automation) {
+        static Clock::time_point last_log;
+        static unsigned updates = 0;
+        ++updates;
+        if (now - last_log >= std::chrono::seconds(1)) {
+            Log("mechlab: preview %.6f s yaw %.6f rad (%u updates)\n",
+                std::chrono::duration<double>(now.time_since_epoch()).count(), angles[0], updates);
+            last_log = now;
+            updates = 0;
+        }
+    }
+    constexpr double turn = 6.283185307179586;
+    return static_cast<float>(angles[0] + dt * turn / config.mechlab_rotation_seconds);
+}
+
+void PatchPreviewRotation() {
+    const UINT seconds = GetConfig().mechlab_rotation_seconds;
+    if (!seconds) {
+        return;
+    }
+    // 3.1c MechLab update, between matrix extraction and angle normalization.
+    // Replace fld [esp+0Ch] / fadd [0.02f] with lea ecx,[esp+0Ch] / call / nop.
+    // The original fstp consumes the result in ST(0). No shared constant changes.
+    unsigned char* site = FindUnique("mechlab_preview_yaw",
+        "D9 44 24 0C D8 05 D8 67 78 00 8D 4C 24 0C D9 5C 24 0C "
+        "E8 8A 9D E0 FF 8D 44 24 0C 8D 4C 24 18 50 E8 2C 97 E0 FF");
+    if (!site) {
+        return;
+    }
+    unsigned char code[] = {0x8D, 0x4C, 0x24, 0x0C, 0xE8, 0, 0, 0, 0, 0x90};
+    const LONG rel = static_cast<LONG>(reinterpret_cast<unsigned char*>(&PreviewYaw) - (site + 9));
+    memcpy(code + 5, &rel, sizeof(rel));
+    Log("mechlab: preview rotation %u seconds per turn (%s)\n", seconds,
+        WriteCode(site, code, sizeof(code)) ? "ok" : "failed");
+}
+
 void Patch16BitFallbacks() {
     static const unsigned char k32[4] = {0x20, 0, 0, 0};
     unsigned char* renderer = FindUnique(
@@ -1160,6 +1210,7 @@ bool InstallDisplayHooks() {
         g_fullscreen, g_mission_width, g_mission_height, g_resolutions);
 
     SyncGameSelectedSize();
+    PatchPreviewRotation();
     Patch16BitFallbacks();
     SkipTextureMemoryTest();
     AcceptDeviceCaps();
