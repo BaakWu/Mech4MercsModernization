@@ -314,6 +314,7 @@ int GetPointLights(PointLight* out, bool ground);
 int ShadowLights(const PointLight** out);
 // Scene lighting and shadows are suppressed in diagnostic views.
 bool SceneLighting();
+float TerrainRelief();  // lighting_strength on remastered terrain
 // Last complete main-camera geometry. Each vertex supplies either a mesh position
 // (w = 0) and mesh-to-view rows, or the clipped GameOS XYZRHW fallback.
 struct CasterVertex { float pos[4], view[3][4]; };

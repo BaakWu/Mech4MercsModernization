@@ -2218,6 +2218,7 @@ bool Lighting() { return g_lighting && g_shown; }
 
 float Relief() { return g_relief; }
 bool SceneLighting() { return Lighting() && !DebugView(); }
+float TerrainRelief() { return SceneLighting() ? g_strength : 0.0f; }
 float Specular() { return SceneLighting() ? g_specular : 0.0f; }
 
 bool IdentifyCasters(const BYTE* vertices, UINT stride, DWORD count, bool structure) {

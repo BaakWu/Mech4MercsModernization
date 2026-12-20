@@ -152,6 +152,8 @@ Texture2D<float> localDepth : register(t4);
 Texture2D<float> lightDepth : register(t5);
 Texture2D<float> modelDepth : register(t6);   // foliage-only sun shadows for models (no self-shadow)
 SamplerComparisonState depthSampler : register(s3);
+Texture2D beamGround : register(t7); // ground colour under a projected headlamp
+SamplerState reliefSampler : register(s4); // trilinear, clamped independently of the colour pass
 
 struct VSIn {
     float4 pos : POSITION;
@@ -225,7 +227,7 @@ cbuffer Stages : register(b0) {
     float4 lsun;
     float4 lcol;
     float4 lamb; // w: residual includes MLRShadowLight
-    float4 lrelief;  // x: normal-map strength, y: a map is bound (t2), z: point lights
+    float4 lrelief;  // x: relief strength, y: model normal map, z: point lights
     float4 lpt[24];  // local lights: [2i] view position, outer; [2i+1] colour, inner
     float4 lsm0;     // terrain shadow map: u = (x0 - world x) * kx, v = (z0 - world z) * kz
     float4 lsm1;     // view to world x
@@ -401,7 +403,35 @@ float PointShadow(float occlusion) {
     return 1.0 - 0.58 * saturate(occlusion);
 }
 
-float3 LocalLights(float3 pos, float3 shadowPos, float3 n, float3 v, float detail, inout float3 highlight,
+// #180: two centred differences in the ground's UV axes. Convert back
+// to view space once, independent of the number of lights. The offset
+// is in world units so it follows the surface through zoom and mip changes.
+float3 GroundDetail(Texture2D colour, VSOut i) {
+    float3 dx = ddx(i.vpos), dy = ddy(i.vpos);
+    float3 face = cross(dx, dy);
+    float3 inv = face / max(dot(face, face), 1e-20);
+    float3 sx = cross(dy, inv), sy = cross(inv, dx);
+    float2 du = ddx(i.uv), dv = ddy(i.uv);
+    float3 u = sx * du.x + sy * dv.x, v = sx * du.y + sy * dv.y;
+    float2 stepUV = 0.4 * max(float2(length(u), length(v)), 1e-7);
+    // Average across the bump scale before taking differences. The original
+    // colour sampler preserves grain that turns into speckle in a bright beam.
+    // Clamp at the tile border instead of fading out a stripe of ground.
+    float2 width = max(1.25 * stepUV, max(abs(du), abs(dv)));
+    float2 gx = float2(width.x, 0), gy = float2(0, width.y);
+    float2 a = float2(stepUV.x, 0), b = float2(0, stepUV.y);
+    float3 x = colour.SampleGrad(reliefSampler, i.uv - a, gx, gy).rgb -
+               colour.SampleGrad(reliefSampler, i.uv + a, gx, gy).rgb;
+    float3 y = colour.SampleGrad(reliefSampler, i.uv - b, gx, gy).rgb -
+               colour.SampleGrad(reliefSampler, i.uv + b, gx, gy).rgb;
+    float3 lum = float3(0.299, 0.587, 0.114);
+    float3 bump = u * (dot(x, lum) / stepUV.x) + v * (dot(y, lum) / stepUV.y);
+    bump *= 0.4 * 2.8 * lrelief.x;
+    // Roll off strong edges smoothly, with at most 15% light modulation.
+    return bump * rsqrt(1 + dot(bump, bump) / (0.15 * 0.15));
+}
+
+float3 LocalLights(float3 pos, float3 shadowPos, float3 n, float3 v, float detail, float3 bump, inout float3 highlight,
                    out float occlusion) {
     float3 sum = 0;
     float3 fire = 0;
@@ -453,6 +483,9 @@ float3 LocalLights(float3 pos, float3 shadowPos, float3 n, float3 v, float detai
             lit_fall *= visible;
         }
         float3 light = lpt[2*q+1].rgb * lit_fall;
+        // Preserve shadow coverage and attenuation. Only the light that
+        // actually reaches this pixel picks up the small-scale relief.
+        if (misc2.w == 1) ndl *= 1 + dot(bump, l);
         if (effect) fire += light * ndl;
         else sum += light * ndl;
         if (lskin.w > 0.0) highlight += light * SkinHighlight(n, v, l, detail);
@@ -493,8 +526,13 @@ float2 Blocked(float3 pos, float cosine) {
 
 )HLSL" R"HLSL(
 float4 ps_main(VSOut i) : SV_Target {
-    float4 t0 = tex0.Sample(smp0, i.uv);
-    float4 t1 = tex1.Sample(smp1, i.uv);
+    // During beam replay keep the original ground UVs for relief and
+    // evaluate the fitted headlamp projection at the same position.
+    bool detailedBeam = (misc2.w == 3 || misc2.w == 6) && lrelief.x > 0;
+    float4 beamPos = float4(i.vpos, 1);
+    float2 stageUV = detailedBeam ? float2(dot(lpt[0], beamPos), dot(lpt[1], beamPos)) : i.uv;
+    float4 t0 = tex0.Sample(smp0, stageUV);
+    float4 t1 = tex1.Sample(smp1, stageUV);
     // ps_camo stores a mask in otherwise opaque alpha. Both fixed-function
     // stages must still see opaque skins, including on unlit draws.
     float detail = t0.a;
@@ -576,7 +614,7 @@ float4 ps_main(VSOut i) : SV_Target {
             }
             // The frame's point lights at this pixel (the game's falloff).
             float pointShadow;
-            float3 pointl = LocalLights(i.vpos, i.shadowPos, n, v, detail, highlight, pointShadow);
+            float3 pointl = LocalLights(i.vpos, i.shadowPos, n, v, detail, 0, highlight, pointShadow);
             // Fade at grazing angles where the relief can turn away from
             // the eye. Limit overlapping flashes to preserve the skin art.
             highlight = min(highlight * lskin.w * saturate(4.0 * dot(n, v)), 0.4);
@@ -610,30 +648,56 @@ float4 ps_main(VSOut i) : SV_Target {
         }
     }
     if (misc2.w == 1) {
-        // Keep the game's baked terrain colour. Only the added local
-        // light depends on the triangle normal. Fog still applies below.
+        // Keep the game's baked terrain colour. Fog still applies below.
         float3 normal = cross(ddx(i.vpos), ddy(i.vpos));
         normal *= rsqrt(max(dot(normal, normal), 1e-20));
         if (dot(normal, i.vpos) > 0) normal = -normal;
         float shade = Blocked(i.shadowPos, saturate(dot(normal, lsun.xyz))).x;
+        [branch] if (lrelief.x > 0) {
+            // #180: estimate only the change in sunlight from small bumps.
+            // Project a fixed step toward the sun onto this triangle in UV
+            // space. Its sign must survive mirrored tiles and either winding.
+            float3 dx = ddx(i.vpos), dy = ddy(i.vpos);
+            float2 du = ddx(i.uv), dv = ddy(i.uv);
+            float area = dot(dx, cross(dy, normal));
+            float2 offset = du * dot(lsun.xyz, cross(dy, normal)) +
+                            dv * dot(lsun.xyz, cross(normal, dx));
+            offset *= 0.32 * sign(area) / max(abs(area), 1e-10);
+            // Use the same mip footprint on both sides. Fade before either
+            // sample can wrap onto the opposite edge of a tile or baked page.
+            float2 edge = min(i.uv, 1 - i.uv) / max(abs(offset), 1e-6);
+            float fade = smoothstep(1, 2, min(edge.x, edge.y)) * (1 - shade);
+            float3 away = tex0.SampleGrad(smp0, i.uv - offset, du, dv).rgb;
+            float3 toward = tex0.SampleGrad(smp0, i.uv + offset, du, dv).rgb;
+            float slope = dot(away - toward, float3(0.299, 0.587, 0.114));
+            cur.rgb *= 1 + clamp(slope * 6 * lrelief.x * lcol.rgb, -0.26, 0.26) * fade;
+        }
+        float3 bump = 0;
+        [branch] if (lrelief.x > 0 && lrelief.z > 0) bump = GroundDetail(tex0, i);
         float pointShadow;
-        float3 local = LocalLights(i.vpos, i.shadowPos, normal, 0, 0, highlight, pointShadow);
+        float3 local = LocalLights(i.vpos, i.shadowPos, normal, 0, 0, bump, highlight, pointShadow);
         cur.rgb = saturate(cur.rgb * (1 - 0.48 * shade) * PointShadow(pointShadow) + t0.rgb * local);
     } else if (misc2.w == 2) {
         cur.a *= 1 - Blocked(i.shadowPos, 1).y;
     } else if (misc2.w == 3 || misc2.w == 6) {
         // Only attenuate this additive beam. The underlying ground
         // already contains the directional light and its own shadows.
-        if (any(i.uv < 0) || any(i.uv > 1)) discard;
+        if (any(stageUV < 0) || any(stageUV > 1)) discard;
         // The game's projected texture already supplies the bright core.
         // Feather its perimeter without moving the pool or adding a second cone.
-        cur.rgb *= 1 - smoothstep(0.78, 1, length(2 * i.uv - 1));
+        cur.rgb *= 1 - smoothstep(0.78, 1, length(2 * stageUV - 1));
+        [branch] if (detailedBeam) {
+            // The native beam starts near (0.5, 0.07) in projector space.
+            float3 toLamp = (0.5 - stageUV.x) * lpt[0].xyz + (0.07 - stageUV.y) * lpt[1].xyz;
+            toLamp *= rsqrt(max(dot(toLamp, toLamp), 1e-12));
+            cur.rgb *= 1 + dot(GroundDetail(beamGround, i), toLamp);
+        }
         if (misc2.w == 3) cur.rgb *= LightVisibility(lightTile[0].x - 1, i.shadowPos);
     } else if (misc2.w == 4) {
         // Preserve the game's vertex light, transparency and fog. Limit
         // added light where the original foliage is already bright.
         float pointShadow;
-        float3 local = LocalLights(i.shadowPos, i.shadowPos, 0, 0, 0, highlight, pointShadow);
+        float3 local = LocalLights(i.shadowPos, i.shadowPos, 0, 0, 0, 0, highlight, pointShadow);
         cur.rgb *= PointShadow(pointShadow);
         cur.rgb += (1 - saturate(cur.rgb)) * t0.rgb * clamp(local, 0, 0.45);
     } else if (misc2.w == 7) {
@@ -2856,6 +2920,15 @@ struct BeamProjection {
 };
 
 struct BeamGround {
+    // The projector pass needs the original terrain
+    // textures. Keep the bound views alive until this frame's last beam.
+    struct Tile {
+        size_t end;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colour;
+    };
+    struct Run { size_t end, tile; };
+    std::vector<Tile> tiles;
+    std::vector<Run> runs;
     GpuTexture* target = nullptr;
     GpuTexture* depth = nullptr;
     std::vector<Vertex> triangles, projected;
@@ -2867,6 +2940,8 @@ struct BeamGround {
     void Reset() {
         target = depth = nullptr;
         triangles.clear();
+        tiles.clear();
+        runs.clear();
         beam_count = 0;
         pending = false;
         overflow = false;
@@ -2884,12 +2959,16 @@ struct BeamGround {
             overflow = true;
             return;
         }
+        const size_t first = triangles.size();
         for (DWORD i = 0; i + 2 < count; i += strip ? 1 : 3) {
             DWORD a = indices ? indices[i] : i, b = indices ? indices[i+1] : i+1, c = indices ? indices[i+2] : i+2;
             if (a >= nv || b >= nv || c >= nv || a == b || b == c || a == c) continue;
             if (!(v[a].rhw > 0 && v[b].rhw > 0 && v[c].rhw > 0)) continue;
             if (strip && (i & 1)) std::swap(a, b);
             for (DWORD j : {a,b,c}) triangles.push_back(v[j]);
+        }
+        if (triangles.size() > first && mw4fx::TerrainRelief() > 0) {
+            tiles.push_back({triangles.size(), g_bound.srv[0]});
         }
     }
 };
@@ -3190,6 +3269,8 @@ int ProjectGround(BeamGround& ground, const Vertex& a, const Vertex& b, const mw
     if (beam.covered == ground.triangles.size()) return -1;
     auto& out = ground.projected;
     out.clear();
+    ground.runs.clear();
+    size_t tile = 0;
     out.reserve(ground.triangles.size() - beam.covered);
     for (size_t i = beam.covered; i < ground.triangles.size(); i += 3) {
         Vertex tri[3];
@@ -3202,7 +3283,21 @@ int ProjectGround(BeamGround& ground, const Vertex& a, const Vertex& b, const mw
             p.specular = (p.specular & 0xff000000u) | (a.specular & 0xffffffu);
             outside &= (p.u < 0) | ((p.u > 1) << 1) | ((p.v < 0) << 2) | ((p.v > 1) << 3);
         }
-        if (!outside) out.insert(out.end(), tri, tri + 3);
+        if (outside) continue;
+        if (!ground.tiles.empty()) {
+            while (tile < ground.tiles.size() && i >= ground.tiles[tile].end) ++tile;
+            if (tile == ground.tiles.size()) return 0;
+            // The pixel shader applies the beam transform. Reuse the
+            // captured UVs to sample precisely the tile drawn underneath.
+            for (int j = 0; j < 3; ++j) {
+                tri[j].u = ground.triangles[i+j].u;
+                tri[j].v = ground.triangles[i+j].v;
+            }
+            if (ground.runs.empty() || ground.runs.back().tile != tile)
+                ground.runs.push_back({0, tile});
+            ground.runs.back().end = out.size() + 3;
+        }
+        out.insert(out.end(), tri, tri + 3);
     }
     return out.empty() ? (beam.covered ? -1 : 0) : index + 1;
 }
@@ -3296,6 +3391,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         g_ctx->VSSetShader(g_vs_main, nullptr, 0);
         g_ctx->VSSetConstantBuffers(0, 1, &g_cb_frame);
         g_ctx->PSSetConstantBuffers(0, 1, &g_cb_stages);
+        g_ctx->PSSetSamplers(4, 1, g_smp_clamp_mip ? &g_smp_clamp_mip : &g_smp_linear);
         UINT stride = sizeof(Vertex);
         UINT offset = 0;
         g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &offset);
@@ -3475,6 +3571,11 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
             if (coverage) {
                 c.misc2[3] = 6;
                 auto& beam = batch.beams[coverage-1];
+                if (!batch.runs.empty()) {
+                    c.lrelief[0] = mw4fx::TerrainRelief();
+                    memcpy(c.lpt[0], beam.u, sizeof(beam.u));
+                    memcpy(c.lpt[1], beam.v, sizeof(beam.v));
+                }
                 if (!beam.covered) {
                     beam.state = *s;
                     beam.samples[0] = a;
@@ -3536,7 +3637,9 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
                 logged = true;
             }
         } else if (ground) {
-            c.misc2[3] = (np || shadows) ? 1 : 0;
+            c.lrelief[0] = mw4fx::TerrainRelief();
+            c.misc2[3] = (np || shadows || c.lrelief[0] > 0) ? 1 : 0;
+            memcpy(c.lcol, light.sun, sizeof(float) * 3);
             memcpy(c.lsun, light.to_sun, sizeof(float) * 3);
             memcpy(c.lskin, light.up, sizeof(float) * 3);
             static bool logged = false;
@@ -4507,6 +4610,24 @@ static bool SubmitVertices(const void* data, DWORD vertex_count, const WORD* ind
     return true;
 }
 
+static bool SubmitBeam() {
+    auto& batch = g_beam_ground;
+    const auto topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    if (batch.runs.empty())
+        return SubmitVertices(batch.projected.data(), static_cast<DWORD>(batch.projected.size()), nullptr, 0, topology);
+    size_t start = 0;
+    for (const auto& run : batch.runs) {
+        const auto& tile = batch.tiles[run.tile];
+        g_ctx->PSSetShaderResources(7, 1, tile.colour.GetAddressOf());
+        if (!SubmitVertices(batch.projected.data() + start, static_cast<DWORD>(run.end - start), nullptr, 0, topology))
+            break;
+        start = run.end;
+    }
+    ID3D11ShaderResourceView* none = nullptr;
+    g_ctx->PSSetShaderResources(7, 1, &none);
+    return start == batch.projected.size();
+}
+
 // MW4 interleaves ground and lamps. Far pages and even some nearby
 // triangles can arrive after the last draw of a particular projector.
 // Finish those before drawing other objects over the terrain.
@@ -4522,8 +4643,7 @@ static void FinishTerrainLights() {
         int coverage = 0;
         if (ApplyState(&beam.state, &twin, false, false, true, false, false,
                        beam.samples, 2, nullptr, 0, coverage) && coverage == i + 1 &&
-            SubmitVertices(batch.projected.data(), static_cast<DWORD>(batch.projected.size()),
-                           nullptr, 0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)) {
+            SubmitBeam()) {
             if (twin) batch.target->ms_newer = true;
             else Touched(batch.target);
             static bool logged = false;
@@ -4899,12 +5019,8 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
         }
     }
     if (coverage) {
-        data = g_beam_ground.projected.data();
-        vertex_count = static_cast<DWORD>(g_beam_ground.projected.size());
-        indices = nullptr;
-        topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-    }
-    if (!SubmitVertices(data, vertex_count, indices, index_count, topology, zoomGround)) return D3D_OK;
+        if (!SubmitBeam()) return D3D_OK;
+    } else if (!SubmitVertices(data, vertex_count, indices, index_count, topology, zoomGround)) return D3D_OK;
     if (mainView && ground && solid && s->target && !zoomGround) {
         const size_t first = g_beam_ground.triangles.size();
         g_beam_ground.Capture(*s, tv, vertex_count, indices, index_count, topology);
