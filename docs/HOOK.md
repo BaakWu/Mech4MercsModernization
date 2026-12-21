@@ -1296,6 +1296,31 @@ the Secondary Lance column accepts a commander, and in the mission the HUD's
 lance roster lists the secondary lancemate under the divider (Rufus, Shredder
 | Hannibal).
 
+### Full-strength Solaris opponents (issue #39)
+
+The optional installer checkbox sets `[campaign] solaris_full_strength=1`
+in `mw4hook.ini`. The default is 0. In the Light and Medium matches of
+the Coliseum, Factory and Jungle, the mission script destroys four fuel
+tanks beside the waiting opponents. In Coliseum Light this happens at
+lines 152–155 of `Colsm01_Light.abl`. The next line starts timer 10,
+which `enemies.abl` waits for before teleporting the active round's
+opponents into the arena. Campaign and Mission Play use the same scripts.
+
+On 3.1c the existing archive member hook at `0x00419150` checks the six
+main ABL paths in `RESOURCE\MISSIONS\{colsm,fact,jungle}0{1,2}.mw4`.
+In the decompressed buffer it requires the four consecutive calls
+`Destroy(ebu_boom1);` through `Destroy(ebu_boom4);` followed by
+`StartTimer(10);`. It replaces the first two characters of each call
+with `//`, leaving the timer, line numbers and buffer length intact.
+The log entry `script: Solaris ... skipped 4 opening blasts` identifies
+the mission. No health values, saves or archives are edited.
+
+Offline check on a fresh 3.1c extraction (2026-12-19) ran the compiled
+rewrite on 50 scripts across all 16 Solaris missions. Only the six
+expected scripts changed, eight bytes each. The CLI checks covered the
+default, enabling, updating, disabling and uninstall (1,716/1,716 files
+matched). In-game damage and timing still need play verification.
+
 ### Instant Action Mission Play and drop positions
 
 All 55 Mission Play scenarios allow the player plus seven lancemates,

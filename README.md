@@ -113,6 +113,13 @@ missions that allow lancemates. **Checkmate** keeps its four-'Mech limit
 needs a lance commander, and you supply the pilots and 'Mechs. Mission
 difficulty is unchanged.
 
+### Full-strength Solaris opponents
+
+Tick **Full-strength Solaris opponents** in the installer to skip the fuel
+tank explosions that damage opponents before Light and Medium matches in
+the Coliseum, Factory and Jungle. This applies to campaign and Instant
+Action Mission Play. Leave it unticked for the original fights.
+
 ### Instant Action
 
 All **55 Mission Play scenarios** allow up to eight 'Mechs, including

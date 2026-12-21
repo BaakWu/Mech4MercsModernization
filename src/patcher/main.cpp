@@ -41,7 +41,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"3.1.0";
+constexpr const wchar_t* kToolVersion = L"3.2.0";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -953,6 +953,10 @@ int InstalledMw5(const std::wstring& install) {
 // [campaign] full_company: 7 lancemates in campaign missions (issue #21).
 int InstalledFullCompany(const std::wstring& install) {
     return InstalledIniInt(install, L"campaign", L"full_company");
+}
+
+int InstalledSolaris(const std::wstring& install) {
+    return InstalledIniInt(install, L"campaign", L"solaris_full_strength");
 }
 
 // The upscaled textures (issue #69): 1 / 0 from the install record, -1 when
@@ -3033,7 +3037,8 @@ int CommandMoviesPack(const std::wstring& folder, const std::wstring& out_dir,
 
 // mw5: 1 / 0 = MW5-style controls on / off; -1 = keep the installed value
 // (off on a first install). company: the same for the full company of 7
-// lancemates in campaign missions. The Throttle Decay choice made in the game
+// lancemates in campaign missions, and solaris for skipping the opening blasts.
+// The Throttle Decay choice made in the game
 // (Options > Game, saved in mw4hook.ini) is kept across re-installs.
 // movies / textures: 1 / 0 = the HD component on / off; -1 = keep the
 // installed choice, on for a first install (owner decision 2026-12-11).
@@ -3087,7 +3092,7 @@ struct StagedHook {
 };
 
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
-                   int movies = -1, int textures = -1, bool no_download = false,
+                   int solaris = -1, int movies = -1, int textures = -1, bool no_download = false,
                    const std::wstring& manifest_url = kManifestUrl) {
     Print(L"mw4patch %ls - install\n", kToolVersion);
     Print(L"Install: %ls\n\n", install.c_str());
@@ -3264,6 +3269,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         const bool use_mw5 = mw5 >= 0 ? mw5 != 0 : installed_mw5 == 1;
         const bool use_company =
             company >= 0 ? company != 0 : InstalledFullCompany(install) == 1;
+        const bool use_solaris = solaris >= 0 ? solaris != 0 : InstalledSolaris(install) == 1;
         const std::wstring existing = Join(install, kIniName);
         const int decay = FileExists(existing)
                               ? static_cast<int>(GetPrivateProfileIntW(L"controls", L"decay", 0,
@@ -3282,6 +3288,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
             mw5_unchanged && installed_track >= 0 ? installed_track != 0 : use_mw5;
         SetIniValue(text, "aim", "track_pointer", use_track ? "1" : "0");
         SetIniValue(text, "campaign", "full_company", use_company ? "1" : "0");
+        SetIniValue(text, "campaign", "solaris_full_strength", use_solaris ? "1" : "0");
         SetIniValue(text, "graphics", "backend", "d3d11");
         // [graphics] hd_textures is written below, once the bundles are known.
         // Player tuning kept from an existing install.
@@ -3302,6 +3309,7 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         Print(L"MechWarrior 5-style controls: %ls\n", use_mw5 ? L"on" : L"off");
         Print(L"Mouse aim point and Gyro Aim: %ls\n", use_track ? L"on" : L"off");
         Print(L"Full company in campaign missions: %ls\n", use_company ? L"on" : L"off");
+        Print(L"Full-strength Solaris opponents: %ls\n", use_solaris ? L"on" : L"off");
         Print(L"Direct3D 11 renderer and per-pixel lighting: on (Ctrl+F10 in a mission "
               L"switches the new look)\n");
     }
@@ -4150,6 +4158,7 @@ void PrintUsage() {
     Print(L"Usage:\n");
     Print(L"  mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]\n"
           L"                         [--full-company | --no-full-company]\n"
+          L"                         [--solaris-full-strength | --no-solaris-full-strength]\n"
           L"                         [--hd-movies | --no-hd-movies]\n"
           L"                         [--hd-textures | --no-hd-textures]\n"
           L"                         [--no-download] [--manifest-url <url>]\n");
@@ -4328,6 +4337,7 @@ enum : int {
     kIdMovies,  // after the others: the regression test uses the IDs above
     kIdPlay,
     kIdTextures,  // 113 (was the Direct3D 11 checkbox, always on since 3.0.0)
+    kIdSolaris,
 };
 constexpr UINT kMsgLog = WM_APP + 1;   // lParam: heap string (free())
 constexpr UINT kMsgDone = WM_APP + 2;  // wParam: result, lParam: 1 install, 2 uninstall
@@ -4338,6 +4348,7 @@ HWND g_folder = nullptr;
 HWND g_status = nullptr;
 HWND g_mw5 = nullptr;
 HWND g_company = nullptr;
+HWND g_solaris = nullptr;
 HWND g_movies = nullptr;
 HWND g_textures = nullptr;
 HWND g_play = nullptr;
@@ -4430,6 +4441,8 @@ void UpdateState() {
         SendMessageW(g_mw5, BM_SETCHECK, InstalledMw5(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK,
                      InstalledFullCompany(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_solaris, BM_SETCHECK,
+                     InstalledSolaris(dir) == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK,
                      InstalledHdMovies(dir) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
         // Installed textures stay ticked.
@@ -4439,6 +4452,7 @@ void UpdateState() {
     } else if (new_folder) {
         SendMessageW(g_mw5, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(g_company, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(g_solaris, BM_SETCHECK, BST_UNCHECKED, 0);
         // Both HD components are on by default (owner decision 2026-12-11):
         // missing packs are downloaded from the release host.
         SendMessageW(g_textures, BM_SETCHECK, BST_CHECKED, 0);
@@ -4452,6 +4466,7 @@ void UpdateState() {
     EnableWindow(g_folder, !g_busy);
     EnableWindow(g_mw5, !g_busy);
     EnableWindow(g_company, !g_busy);
+    EnableWindow(g_solaris, !g_busy);
     EnableWindow(g_movies, !g_busy);
     EnableWindow(g_textures, !g_busy);
     EnableWindow(g_play, g_installed && !g_busy);
@@ -4533,6 +4548,8 @@ bool RestartAsAdmin(const std::wstring& dir) {
     if (SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         params += L" --full-company";
     }
+    params += SendMessageW(g_solaris, BM_GETCHECK, 0, 0) == BST_CHECKED
+                  ? L" --solaris-full-strength" : L" --no-solaris-full-strength";
     params += SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-movies"
                                                                        : L" --no-hd-movies";
     params += SendMessageW(g_textures, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-textures"
@@ -4573,6 +4590,7 @@ void Run(int action) {
     }
     const bool mw5 = SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool company = SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool solaris = SendMessageW(g_solaris, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool movies = SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool textures = SendMessageW(g_textures, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_busy = true;
@@ -4580,12 +4598,12 @@ void Run(int action) {
     SetWindowTextW(g_log, L"");
     const bool no_download = g_no_download;
     const std::wstring manifest_url = g_manifest_url.empty() ? kManifestUrl : g_manifest_url;
-    std::thread([dir, mw5, company, movies, textures, no_download, manifest_url, action]() {
+    std::thread([dir, mw5, company, solaris, movies, textures, no_download, manifest_url, action]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         const int result =
             action == 1
-                ? CommandInstall(dir, true, mw5 ? 1 : 0, company ? 1 : 0, movies ? 1 : 0,
-                                 textures ? 1 : 0, no_download, manifest_url)
+                ? CommandInstall(dir, true, mw5, company, solaris, movies, textures,
+                                 no_download, manifest_url)
                 : CommandUninstall(dir, true);
         CoUninitialize();
         PostMessageW(g_wnd, kMsgDone, static_cast<WPARAM>(result), action);
@@ -4626,6 +4644,9 @@ void Finished(int result, int action) {
     if (SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 Full company allows 7 lancemates except on solo missions and Checkmate "
                 L"(3). The Secondary Lance needs a lance commander.";
+    }
+    if (SendMessageW(g_solaris, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        text += L"\n\x2022 Solaris Light and Medium matches skip the opening fuel tank blasts.";
     }
     if (SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
@@ -4670,33 +4691,33 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
     SendMessageW(windowed, BM_SETCHECK, BST_CHECKED, 0);
     EnableWindow(windowed, FALSE);
     Child(L"STATIC",
-          L"Windowed checkbox in Options > Video (framed window or borderless fullscreen, "
-          L"Alt+Enter switches); frame rate, audio, terrain and second-monitor fixes. The game "
-          L"draws through Direct3D 11 with per-pixel lighting (Ctrl+F10 in a mission switches "
-          L"the new look off).",
-          0, 50, 197, 530, 48, 0);
+          L"Alt+Enter switches between windowed and borderless fullscreen. Ctrl+F10 toggles "
+          L"remastered graphics in missions. Includes frame rate, audio and terrain fixes.",
+          0, 50, 197, 530, 32, 0);
     HWND decay = Child(L"BUTTON", L"Throttle Decay setting (included)", BS_AUTOCHECKBOX, 30,
-                       252, 550, 20, kIdDecay);
+                       234, 550, 20, kIdDecay);
     SendMessageW(decay, BM_SETCHECK, BST_CHECKED, 0);
     EnableWindow(decay, FALSE);
     Child(L"STATIC",
           L"Adds a Throttle Decay On/Off switch to Options > Game. Off until you turn it on.", 0,
-          50, 273, 530, 18, 0);
+          50, 255, 530, 18, 0);
     g_mw5 = Child(L"BUTTON", L"MechWarrior 5-style controls (optional)",
-                  WS_TABSTOP | BS_AUTOCHECKBOX, 30, 300, 550, 20, kIdMw5);
+                  WS_TABSTOP | BS_AUTOCHECKBOX, 30, 278, 550, 20, kIdMw5);
     SendMessageW(g_mw5, BM_SETCHECK, initial_mw5 ? BST_CHECKED : BST_UNCHECKED, 0);
     Child(L"STATIC",
-          L"MW5-style key layout (X full stop, P power, numpad throttle presets), faster W/S "
-          L"throttle, and mouse aiming with an aim point the torso turns to. Leave unticked "
-          L"to keep MW4's controls.",
-          0, 50, 321, 530, 48, 0);
+          L"MW5-style keys (X full stop, P power, numpad throttle presets), faster W/S throttle "
+          L"and mouse aiming with an aim point the torso turns to.",
+          0, 50, 299, 530, 32, 0);
     g_company = Child(L"BUTTON", L"Full company in campaign missions (optional, experimental)",
-                      WS_TABSTOP | BS_AUTOCHECKBOX, 30, 372, 550, 20, kIdCompany);
+                      WS_TABSTOP | BS_AUTOCHECKBOX, 30, 336, 550, 20, kIdCompany);
     SendMessageW(g_company, BM_SETCHECK, initial_company ? BST_CHECKED : BST_UNCHECKED, 0);
     Child(L"STATIC",
-          L"Field 8 'Mechs in campaign missions. Checkmate stays at 4 and solo missions stay "
-          L"solo. Instant Action Mission Play allows 8 with either setting.",
-          0, 50, 393, 530, 32, 0);
+          L"Field 8 'Mechs except in Checkmate (4) and solo missions. Mission Play always allows 8.",
+          0, 50, 357, 530, 18, 0);
+    g_solaris = Child(L"BUTTON", L"Full-strength Solaris opponents (optional)",
+                      WS_TABSTOP | BS_AUTOCHECKBOX, 30, 381, 550, 20, kIdSolaris);
+    Child(L"STATIC", L"Skip the opening fuel tank blasts in Light and Medium arena matches.",
+          0, 50, 402, 530, 18, 0);
     std::wstring movies_label;
     if (!g_mov.path.empty()) {
         movies_label = L"Upscaled movies (optional, " + std::to_wstring(g_mov.bytes >> 20) +
@@ -4821,6 +4842,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     std::wstring dir;
     bool mw5 = false;
     bool company = false;
+    int solaris = -1;
     int movies = -1;
     int textures = -1;
     int argc = 0;
@@ -4832,6 +4854,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             mw5 = true;
         } else if (_wcsicmp(argv[i], L"--full-company") == 0) {
             company = true;
+        } else if (_wcsicmp(argv[i], L"--solaris-full-strength") == 0) {
+            solaris = 1;
+        } else if (_wcsicmp(argv[i], L"--no-solaris-full-strength") == 0) {
+            solaris = 0;
         } else if (_wcsicmp(argv[i], L"--hd-movies") == 0) {
             movies = 1;
         } else if (_wcsicmp(argv[i], L"--no-hd-movies") == 0) {
@@ -4911,6 +4937,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     g_output_sink = gui::Sink;
     gui::CreateControls(dir, mw5, company, movies != 0, textures != 0);
     gui::UpdateState();
+    // Explicit choices on an administrator restart override the installed setting.
+    if (solaris >= 0) {
+        SendMessageW(gui::g_solaris, BM_SETCHECK, solaris ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
     ShowWindow(gui::g_wnd, show);
     UpdateWindow(gui::g_wnd);
 
@@ -4972,6 +5002,7 @@ int wmain(int argc, wchar_t** argv) {
     bool assumeYes = false;
     int mw5 = -1;
     int company = -1;
+    int solaris = -1;
     int movies = -1;
     int textures = -1;
     bool no_download = false;
@@ -4989,6 +5020,10 @@ int wmain(int argc, wchar_t** argv) {
             company = 1;
         } else if (arg == L"--no-full-company") {
             company = 0;
+        } else if (arg == L"--solaris-full-strength") {
+            solaris = 1;
+        } else if (arg == L"--no-solaris-full-strength") {
+            solaris = 0;
         } else if (arg == L"--hd-movies") {
             movies = 1;
         } else if (arg == L"--no-hd-movies") {
@@ -5024,7 +5059,7 @@ int wmain(int argc, wchar_t** argv) {
     install = NormalizePath(install);
 
     if (command == L"install") {
-        int result = CommandInstall(install, assumeYes, mw5, company, movies, textures,
+        int result = CommandInstall(install, assumeYes, mw5, company, solaris, movies, textures,
                                      no_download, manifest_url);
         CoUninitialize();
         return result;

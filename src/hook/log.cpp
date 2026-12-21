@@ -192,6 +192,8 @@ void LoadConfig() {
     g_config.aim_gyro_carry = GetPrivateProfileIntW(L"aim", L"gyro_carry", 1, path) != 0;
     g_config.aim_auto_center = GetPrivateProfileIntW(L"aim", L"auto_center", 0, path) != 0;
     g_config.full_company = GetPrivateProfileIntW(L"campaign", L"full_company", 0, path) != 0;
+    g_config.solaris_full_strength =
+        GetPrivateProfileIntW(L"campaign", L"solaris_full_strength", 0, path) != 0;
     g_config.vanilla_campaign = GetPrivateProfileIntW(L"campaign", L"vanilla", 1, path) != 0;
     g_config.ia_all_missions = GetPrivateProfileIntW(L"instant_action", L"all_missions", 1, path) != 0;
     g_config.hud_sharp = GetPrivateProfileIntW(L"hud", L"sharp", 1, path) != 0;

@@ -43,6 +43,10 @@ One window:
     allow seven, except Checkmate, which keeps three (issue #21). Instant
     Action Mission Play allows seven lancemates on all 55 scenarios with
     either checkbox setting. Wave and Basic Training are unchanged.
+  - *Full-strength Solaris opponents* (optional, off by default, issue #39)
+    writes `[campaign] solaris_full_strength=1`. Skips the opening fuel
+    tank blasts in Solaris Light and Medium matches in both campaign and
+    Instant Action Mission Play. Update remembers the installed choice.
   - *Upscaled movies* (optional, ticked by default; issue #52): the 21
     AI-upscaled movies (`tools/hdmovies/`, about 270 MB) into `mw4patch-hd\`,
     which the ddraw proxy shows in place of the game's movies
@@ -77,7 +81,8 @@ One window:
 Install/uninstall run on a worker thread; the result is shown in a message
 box. If the folder is not writable (Program Files), the installer offers to
 restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
-`--full-company`, `--hd-movies` / `--no-hd-movies`, `--hd-textures` /
+`--full-company`, `--solaris-full-strength` / `--no-solaris-full-strength`,
+`--hd-movies` / `--no-hd-movies`, `--hd-textures` /
 `--no-hd-textures`, and, when set, `--no-download` and `--manifest-url`).
 
 **Update** re-runs install over an existing install:
@@ -126,7 +131,8 @@ On install it:
    update keeps the player's values,
 6. extracts `dinput.dll`, `ddraw.dll`, and `mw4hook.ini` (with `[controls]
    mw5` set from the MW5 choice, `[campaign] full_company` from the full
-   company choice, `[graphics] backend=d3d11`, `[graphics] hd_textures`
+   company choice, `[campaign] solaris_full_strength` from the Solaris
+   choice, `[graphics] backend=d3d11`, `[graphics] hd_textures`
    from whether the textures are installed, and `decay` carried over from
    an existing install),
 7. creates `MechWarrior 4 Mercenaries (Windowed).lnk` and updates the existing
@@ -297,6 +303,7 @@ The console waits for Enter before closing so the result can be read.
 ```text
 mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]
                        [--full-company | --no-full-company]
+                       [--solaris-full-strength | --no-solaris-full-strength]
                        [--hd-movies | --no-hd-movies]
                        [--hd-textures | --no-hd-textures]
                        [--no-download] [--manifest-url <url>]
@@ -310,7 +317,8 @@ mw4patch.exe moviespack <folder> <out-dir> [<pack version>]  (movies pack)
 
 If `install-dir` is omitted, the current directory is used. Without `--mw5` /
 `--no-mw5`, install keeps the installed MW5 setting (off on a first install);
-the same for `--full-company` / `--no-full-company`. Without `--hd-movies` /
+the same for `--full-company` / `--no-full-company` and
+`--solaris-full-strength` / `--no-solaris-full-strength`. Without `--hd-movies` /
 `--no-hd-movies` and `--hd-textures` / `--no-hd-textures`, each HD component
 keeps the installed choice, on for a first install (owner decision
 2026-12-11): the installer takes what it needs from next to `mw4patch.exe`

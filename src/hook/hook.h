@@ -86,6 +86,7 @@ struct Config {
     bool aim_gyro_carry = true;      // [aim] gyro_carry: legs' turn carries the torso to the aim (#57)
     bool aim_auto_center = false;    // [aim] auto_center: keep auto-centering in aim mode (#31)
     bool full_company = false;  // [campaign] full_company: expand non-solo missions except Checkmate
+    bool solaris_full_strength = false;  // Skip the scripted opening blasts in Light and Medium.
     bool vanilla_campaign = true;  // [campaign] vanilla: Join Regiment's Vanilla Campaign box (#48)
     bool ia_all_missions = true;   // [instant_action] all_missions: the 4 campaign missions IA leaves out (#88)
     bool hud_sharp = true;          // [hud] sharp: 4x HUD images (#27)

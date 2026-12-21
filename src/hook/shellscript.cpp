@@ -1130,6 +1130,49 @@ void ExtendInstantAction(unsigned char* entry, void* archive) {
         count + static_cast<DWORD>(_countof(kIaMissing)), static_cast<unsigned>(_countof(kIaMissing)));
 }
 
+bool IsSolarisScript(const char* name, size_t len) {
+    static const char* const paths[] = {
+        "missions\\colsm01_light\\scripts\\Colsm01_Light.abl",
+        "missions\\colsm02_medium\\scripts\\Colsm02_medium.abl",
+        "missions\\fact01_light\\scripts\\Fact01_Light.abl",
+        "missions\\fact02_medium\\scripts\\fact02_medium.abl",
+        "missions\\jungle01_light\\scripts\\Jungle01_Light.abl",
+        "missions\\jungle02_medium\\scripts\\Jungle02_Medium.abl",
+    };
+    for (const char* path : paths) {
+        if (len == strlen(path) && _strnicmp(name, path, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// #39: the tanks explode beside the waiting opponents. enemies.abl needs
+// timer 10 to teleport the active round into the arena, even without the blasts.
+bool SkipSolarisBlasts(char* data, size_t size) {
+    constexpr char block[] =
+        "\r\n\t\tDestroy(ebu_boom1);"
+        "\r\n\t\tDestroy(ebu_boom2);"
+        "\r\n\t\tDestroy(ebu_boom3);"
+        "\r\n\t\tDestroy(ebu_boom4);"
+        "\r\n\t\tStartTimer(10);";
+    const std::string script(data, size);
+    const size_t pos = script.find(block);
+    if (pos == std::string::npos) {
+        return false;
+    }
+    constexpr char call[] = "Destroy(ebu_boom";
+    const size_t end = pos + sizeof(block) - 1;
+    if (script.find(call) < pos || script.find(call, end) != std::string::npos) {
+        return false;
+    }
+    // Comment out just these four statements without moving any source lines.
+    for (size_t i = script.find(call, pos); i < end; i = script.find(call, i + 1)) {
+        data[i] = data[i + 1] = '/';
+    }
+    return true;
+}
+
 void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive) {
     g_member_fetch(entry, edx, archive);
     __try {
@@ -1157,7 +1200,9 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
                             _stricmp(name, kMarketTarget) == 0;
         const bool command = GetConfig().vanilla_campaign && len == sizeof(kCommandTarget) - 1 &&
                              _stricmp(name, kCommandTarget) == 0;
-        if (!video && !controls && !game && !join && !menu && !list && !chassis && !market && !command) {
+        const bool solaris = GetConfig().solaris_full_strength && IsSolarisScript(name, len);
+        if (!video && !controls && !game && !join && !menu && !list && !chassis && !market &&
+            !command && !solaris) {
             return;
         }
         const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
@@ -1168,7 +1213,10 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             Log("script: %s not in a private buffer; skipped\n", name);
             return;
         }
-        if (video) {
+        if (solaris) {
+            Log("script: Solaris %s: %s\n", name,
+                SkipSolarisBlasts(data, size) ? "skipped 4 opening blasts" : "unchanged");
+        } else if (video) {
             InjectWindowedCheckbox(data, size);
         } else if (controls) {
             InjectJoystickNone(data, size);
