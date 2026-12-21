@@ -28,11 +28,10 @@ memory after the PECompact stub has unpacked the image.
 - The setting is stored as `windowed=true|false` under `[graphics options]`
   in `options.ini` (missing means `true`) and applied at the next launch.
 - **Menus, MechLab and movies keep their 800x600 layout** and scale into the
-  window with black bars outside the 4:3 picture. The default render size
-  is 800x600. For a sharper MechLab preview on Direct3D 11, set
-  `[frontend] native_res=1` before launch. The shell then follows the
-  window size up to 2400x1800, with GPU scaling on frames without HD
-  movies. See [the native-resolution shell](D3D11.md#native-resolution-shell-frontend-native_res1-issue-172).
+  window with black bars outside the 4:3 picture. New installs render
+  menus and the MechLab at up to 2400x1800 to fit the window. Set
+  `[frontend] native_res=0` before launch to render at 800x600.
+  See [the native-resolution shell](D3D11.md#native-resolution-shell-frontend-native_res1-issue-172).
 - **Missions render at the selected resolution.** In a framed window they fill
   the client 1:1; in borderless fullscreen DirectDraw scales them to the
   monitor (aspect kept).
@@ -1693,7 +1692,7 @@ other_devices=0 ; (default, not in the shipped ini) also offer other HID devices
 [frontend]
 stretch=1     ; scale the picture into the window
 badge=1       ; Main Menu "MODERNIZED / PATCH vX.Y.Z" badge (bottom left)
-native_res=0  ; D3D11 only, off: draw the 800x600 shell at 2x/3x resolution (#172)
+native_res=1  ; D3D11 only, render the shell at up to 3x resolution (#76, #172)
 [log]
 enabled=1     ; mw4hook-<pid>.log and mw4hook-ddraw-<pid>.log in mw4hook-logs\
 ```

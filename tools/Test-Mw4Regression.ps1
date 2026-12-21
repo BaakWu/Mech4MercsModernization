@@ -1393,7 +1393,7 @@ try {
             Assert (-not (Test-Path -LiteralPath $imagehlp)) 'Assets\Binaries\imagehlp.dll is still in place'
             Assert (Test-Path -LiteralPath "$imagehlp.mw4patch-disabled") 'imagehlp.dll.mw4patch-disabled missing'
             $ini = Join-Path $install 'mw4hook.ini'
-            foreach ($k in @(@('controls', 'mw5', '1'), @('aim', 'track_pointer', '1'), @('campaign', 'full_company', '1'), @('controls', 'decay', '0'), @('graphics', 'backend', 'd3d11'), @('graphics', 'hd_textures', '1'), @('graphics', 'lighting', '1'))) {
+            foreach ($k in @(@('controls', 'mw5', '1'), @('aim', 'track_pointer', '1'), @('campaign', 'full_company', '1'), @('controls', 'decay', '0'), @('graphics', 'backend', 'd3d11'), @('graphics', 'hd_textures', '1'), @('graphics', 'lighting', '1'), @('frontend', 'native_res', '1'))) {
                 $v = Get-IniValue $ini $k[0] $k[1]
                 Assert ($v -eq $k[2]) "mw4hook.ini [$($k[0])] $($k[1])=$v (expected $($k[2]))"
             }
@@ -1417,7 +1417,7 @@ try {
             $texMissing = @($texFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $install $_)) })
             Assert ($texFiles.Count -gt 10000 -and -not $texMissing) "$($texFiles.Count) texture files listed, $($texMissing.Count) missing (e.g. $($texMissing | Select-Object -First 3))"
             Assert (Test-Path -LiteralPath (Join-Path $install 'mw4patch-hd-textures\index.txt')) 'mw4patch-hd-textures\index.txt missing'
-            "installed $(Get-IniValue $record '' 'tool_version'); imagehlp.dll set aside; mw5=1 track_pointer=1 full_company=1 decay=0 backend=d3d11 lighting=1; 21 upscaled movies; $($texFiles.Count) upscaled texture files"
+            "installed $(Get-IniValue $record '' 'tool_version'); imagehlp.dll set aside; mw5=1 track_pointer=1 full_company=1 decay=0 backend=d3d11 lighting=1 native_res=1; 21 upscaled movies; $($texFiles.Count) upscaled texture files"
         }
         if (-not $ok) { throw 'install failed; nothing else can run' }
     }
@@ -1942,13 +1942,18 @@ try {
                 }
             }
             $before = @{ decay = Get-IniValue $ini 'controls' 'decay'; gyro = Get-IniValue $ini 'aim' 'gyro' }
+            # After the gameplay checks, opt out to distinguish preservation from a reset.
+            $text = Get-Content -LiteralPath $ini -Raw
+            Set-Content -LiteralPath $ini -Value ($text -replace '(?m)^native_res=1\b', 'native_res=0') -NoNewline
+            Assert ((Get-IniValue $ini 'frontend' 'native_res') -eq '0') 'could not disable native_res before update'
             Invoke-Installer install 'update'
+            Assert ((Get-IniValue $ini 'frontend' 'native_res') -eq '0') 'update lost native_res=0'
             $after = @{ decay = Get-IniValue $ini 'controls' 'decay'; gyro = Get-IniValue $ini 'aim' 'gyro'; mw5 = Get-IniValue $ini 'controls' 'mw5'; tp = Get-IniValue $ini 'aim' 'track_pointer' }
             Assert ($before.decay -eq '1' -and $before.gyro -eq '1') "could not set decay=1 / gyro=1 before the update ($($before.decay) / $($before.gyro))"
             Assert ($after.decay -eq $before.decay) "update changed decay $($before.decay) -> $($after.decay)"
             Assert ($after.gyro -eq $before.gyro) "update changed gyro $($before.gyro) -> $($after.gyro)"
             Assert ($after.mw5 -eq '1' -and $after.tp -eq '1') "update: mw5=$($after.mw5) track_pointer=$($after.tp)"
-            "updated in place; decay=$($after.decay) gyro=$($after.gyro) kept$(if ($setByTest) { ' (' + $setByTest.Trim(' ;') + ')' })"
+            "updated in place; decay=$($after.decay) gyro=$($after.gyro) native_res=0 kept$(if ($setByTest) { ' (' + $setByTest.Trim(' ;') + ')' })"
         } | Out-Null
         Test-Scenario 'INST-3' {
             Invoke-Installer uninstall 'uninstall'

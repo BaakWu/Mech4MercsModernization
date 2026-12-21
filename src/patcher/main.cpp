@@ -3278,6 +3278,10 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         std::string text(ini.begin(), ini.end());
         SetIniValue(text, "controls", "mw5", use_mw5 ? "1" : "0");
         SetIniValue(text, "controls", "decay", decay ? "1" : "0");
+        // A missing key takes the new default. Keep an existing opt-out on update.
+        if (updating && InstalledIniInt(install, L"frontend", L"native_res") == 0) {
+            SetIniValue(text, "frontend", "native_res", "0");
+        }
         // The mouse aim point is part of the MW5-style controls choice, but
         // an update must not turn off a setting the player enabled on its own
         // (it also hides the Gyro Aim switch and the reticle aim). Keep it

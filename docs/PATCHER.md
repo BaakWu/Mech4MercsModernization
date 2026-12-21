@@ -447,8 +447,8 @@ object successfully. The wait now wakes on that object's own state, and a
 
 ## Current limitations
 
-- The frontend is still generated at 800x600 and upscaled by the `ddraw.dll`
-  proxy; the layout is preserved but the menu art is slightly softer.
+- New installs render the menus and MechLab at up to 2400x1800.
+  Updates preserve `[frontend] native_res=0` for players using 800x600 rendering.
 - The install record is a simple key/value file, not a signed manifest.
 - The patcher does not install or remove the test-only intro skip. That helper
   is separate (`tools/Set-Mw4IntroSkip.ps1`).
