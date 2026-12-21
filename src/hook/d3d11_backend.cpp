@@ -353,27 +353,9 @@ class Surface final : public IDirectDrawSurface7 {
         if (g->scale > 1) {
             // The shell's high-resolution target: box-filter down to the
             // logical 800x600 picture GameOS expects.
-            const UINT sw = g->width, sh = g->height, sc = g->scale;
-            const UINT dw = sw / sc, dh = sh / sc;
-            std::vector<BYTE> hi(static_cast<size_t>(sw) * sh * 4);
-            if (!ReadBgra(g, hi.data(), sw * 4)) {
-                return false;
-            }
+            const UINT dw = g->LogicalWidth(), dh = g->LogicalHeight();
             std::vector<BYTE> lo(static_cast<size_t>(dw) * dh * 4);
-            const UINT n = sc * sc;
-            for (UINT y = 0; y < dh; ++y) {
-                for (UINT x = 0; x < dw; ++x) {
-                    unsigned sum[4] = {};
-                    for (UINT yy = y * sc; yy < (y + 1) * sc; ++yy) {
-                        for (UINT xx = x * sc; xx < (x + 1) * sc; ++xx) {
-                            const BYTE* p = &hi[(static_cast<size_t>(yy) * sw + xx) * 4];
-                            for (int c = 0; c < 4; ++c) sum[c] += p[c];
-                        }
-                    }
-                    BYTE* q = &lo[(static_cast<size_t>(y) * dw + x) * 4];
-                    for (int c = 0; c < 4; ++c) q[c] = static_cast<BYTE>((sum[c] + n / 2) / n);
-                }
-            }
+            if (!ReadLogicalBgra(g, lo.data())) return false;
             FromBgra(desc.ddpfPixelFormat, lo.data(), static_cast<LONG>(dw) * 4, dw, dh, dst,
                      dst_pitch);
             return true;
@@ -2307,6 +2289,22 @@ HRESULT Direct3D::CreateDevice(REFCLSID clsid, LPDIRECTDRAWSURFACE7 s, LPDIRECT3
 }
 
 }  // namespace
+
+bool SnapshotMovie(IDirectDrawSurface7* dest, const RECT& area, MovieLayer* layer) {
+    if (!dest || !g_surface_vtable || !mw4ddraw::MenuLanczos()) {
+        return false;
+    }
+    Guard guard;
+    Surface* s = AsSurface(dest);
+    if (!s || s->kind != Kind::RenderTarget || s->Bpp() != 32) {
+        return false;
+    }
+    const RECT full = s->Full();
+    RECT clipped;
+    // Full-screen video uses the existing unmasked movie path.
+    return IntersectRect(&clipped, &area, &full) && !EqualRect(&clipped, &full) &&
+           CopyMovieBox(s->Gpu(), clipped, layer);
+}
 
 HRESULT CreateDirectDraw(GUID* guid, REFIID iid, void** out) {
     if (!out) {

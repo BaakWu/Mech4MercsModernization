@@ -29,6 +29,8 @@
 #include <cwchar>
 #include <vector>
 
+#include "d3d11_backend.h"
+
 void DdrawLog(const char* fmt, ...);
 
 namespace mw4movie {
@@ -39,6 +41,7 @@ constexpr int kPlayers = 8;  // movies open at once
 
 struct Frame {
     LONGLONG time = -1;  // 100 ns from the movie start
+    unsigned serial = 0;
     std::vector<unsigned char> pixels;  // BGRX, top-down, width x height
     bool ready = false;
 };
@@ -63,6 +66,7 @@ struct Player {
     std::vector<DWORD> snap;
     RECT snap_rect{};
     bool snap_ok = false;
+    bool gpu_snapshot = false;
     // Decoding.
     int want_w = 0, want_h = 0;  // decode size asked by the present
     int width = 0, height = 0;   // decode size of the frames
@@ -77,6 +81,9 @@ CONDITION_VARIABLE g_wake;
 bool g_lock_init = false;
 bool g_mf_started = false;
 Player g_players[kPlayers];
+// Slot textures outlive a decoder restart. Only the render thread touches them.
+mw4d3d11::MovieLayer g_layers[kPlayers];
+unsigned g_serial = 0;  // unique even when a loop repeats the same timestamp
 unsigned g_presents = 0;
 
 LONGLONG Clock(const Player& p) {
@@ -323,6 +330,7 @@ DWORD WINAPI DecodeThread(LPVOID param) {
                     }
                     memcpy(slot->pixels.data(), data, static_cast<size_t>(w) * h * 4);
                     slot->time = time;
+                    slot->serial = ++g_serial;
                     slot->ready = true;
                 }
                 LeaveCriticalSection(&g_lock);
@@ -560,13 +568,13 @@ void Rect(void* stream, const float* r, IDirectDrawSurface7* dest) {
         memcpy(p->crop, r + 4, sizeof(p->crop));
         p->rect_present = g_presents;
         p->snap_ok = false;
+        RECT s = {static_cast<LONG>(r[0]), static_cast<LONG>(r[1]), static_cast<LONG>(r[2]),
+                  static_cast<LONG>(r[3])};
+        p->gpu_snapshot = mw4d3d11::SnapshotMovie(dest, s, &g_layers[p - g_players]);
         DDSURFACEDESC2 desc{};
         desc.dwSize = sizeof(desc);
-        if (dest && SUCCEEDED(dest->Lock(nullptr, &desc,
-                                         DDLOCK_READONLY | DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR,
-                                         nullptr))) {
-            RECT s = {static_cast<LONG>(r[0]), static_cast<LONG>(r[1]), static_cast<LONG>(r[2]),
-                      static_cast<LONG>(r[3])};
+        const DWORD flags = DDLOCK_READONLY | DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR;
+        if (!p->gpu_snapshot && dest && SUCCEEDED(dest->Lock(nullptr, &desc, flags, nullptr))) {
             const LONG sw_max = static_cast<LONG>(desc.dwWidth);
             const LONG sh_max = static_cast<LONG>(desc.dwHeight);
             s.left = s.left < 0 ? 0 : s.left;
@@ -592,31 +600,29 @@ void Rect(void* stream, const float* r, IDirectDrawSurface7* dest) {
     LeaveCriticalSection(&g_lock);
 }
 
-// A loaded player may be idle or on another screen. Only an actual movie
-// draw needs the CPU compositor and its snapshot of the finished picture.
-bool HasMovieThisFrame() {
+// Ignore idle players and movies on other screens.
+MenuMovies MoviesThisFrame() {
     if (!g_lock_init) {
-        return false;
+        return MenuMovies::None;
     }
     EnterCriticalSection(&g_lock);
-    bool drawn = false;
+    MenuMovies drawn = MenuMovies::None;
     for (const Player& p : g_players) {
         if (p.used && !p.closing && p.has_rect && p.rect_present == g_presents) {
-            drawn = true;
-            break;
+            drawn = p.gpu_snapshot ? MenuMovies::Gpu : MenuMovies::Cpu;
+            if (!p.gpu_snapshot) break;
         }
     }
     LeaveCriticalSection(&g_lock);
     return drawn;
 }
 
-// Called by the menu present with its view-size BGRX buffer |dst| (|w| x
-// |h|) showing |content| of the render surface. |full| is the call before
-// the scale: returns true when a full-screen movie covered the whole view
-// (then the 800x600 picture need not be scaled). The second call paints the
-// movies drawn in boxes over the scaled picture.
-bool Present(unsigned char* dst, int w, int h, const RECT& content, const unsigned char* frame,
-             int frame_pitch, bool full) {
+// Both paths pick the same decoded frame and crop. The CPU path first
+// checks for a full-screen movie (which can replace scaling altogether).
+// The final pass draws boxes on the scaled picture and advances g_presents.
+static bool Composite(unsigned char* dst, int w, int h, const RECT& content,
+                      const unsigned char* frame, int frame_pitch, bool full,
+                      mw4d3d11::GpuTexture* menu, const RECT& view) {
     if (!g_lock_init) {
         return false;
     }
@@ -666,7 +672,27 @@ bool Present(unsigned char* dst, int w, int h, const RECT& content, const unsign
         if (const Frame* f = FrameFor(p)) {
             // Full-picture movies are copied as they are; in a box only
             // where the movie is still visible.
-            Blit(p, *f, dst, w, h, box, !whole && p.snap_ok && frame ? &source : nullptr);
+            auto& layer = g_layers[&p - g_players];
+            if (menu && p.gpu_snapshot) {
+                const int cx = static_cast<int>(p.crop[0] * mw + 0.5f);
+                const int cy = static_cast<int>(p.crop[1] * mh + 0.5f);
+                mw4d3d11::DrawMovieBox(&layer, menu, view, box, f->pixels.data(),
+                                        mw, mh, cx, cy, f->serial);
+            } else if (dst) {
+                // A crop, mixed movie types or a failed GPU scale can send a
+                // frame to the CPU after the movie was captured on the GPU.
+                if (p.gpu_snapshot && !whole) {
+                    p.snap_rect = layer.area;
+                    const auto width = layer.snapshot.LogicalWidth();
+                    p.snap.resize(static_cast<size_t>(width) * layer.snapshot.LogicalHeight());
+                    auto* pixels = reinterpret_cast<BYTE*>(p.snap.data());
+                    if (!mw4d3d11::ReadLogicalBgra(&layer.snapshot, pixels)) {
+                        continue;  // keep the original movie visible
+                    }
+                    p.snap_ok = true;
+                }
+                Blit(p, *f, dst, w, h, box, !whole && p.snap_ok && frame ? &source : nullptr);
+            }
             covered = covered || whole;
             WakeAllConditionVariable(&g_wake);
         }
@@ -676,6 +702,16 @@ bool Present(unsigned char* dst, int w, int h, const RECT& content, const unsign
     }
     LeaveCriticalSection(&g_lock);
     return covered;
+}
+
+bool Present(unsigned char* dst, int w, int h, const RECT& content, const unsigned char* frame,
+             int frame_pitch, bool full) {
+    return Composite(dst, w, h, content, frame, frame_pitch, full, nullptr, {});
+}
+
+void PresentBoxes(mw4d3d11::GpuTexture* menu, const RECT& view, const RECT& content) {
+    Composite(nullptr, view.right - view.left, view.bottom - view.top, content, nullptr, 0,
+              false, menu, view);
 }
 
 }  // namespace mw4movie

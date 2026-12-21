@@ -53,6 +53,7 @@ ID3D11PixelShader* g_ps_gouraud = nullptr;
 ID3D11PixelShader* g_ps_flat = nullptr;
 ID3D11PixelShader* g_ps_blt = nullptr;
 ID3D11PixelShader* g_ps_menu = nullptr;
+ID3D11PixelShader* g_ps_movie = nullptr;
 ID3D11PixelShader* g_ps_fill = nullptr;
 ID3D11PixelShader* g_ps_camo = nullptr;
 ID3D11PixelShader* g_ps_shadow = nullptr;  // 'Mech shadows at 4x (issue #69)
@@ -835,6 +836,29 @@ QuadOut vs_quad(uint id : SV_VertexID) {
 }
 
 float4 ps_blt(QuadOut i) : SV_Target { return tex0.Sample(smp0, i.uv); }
+// Compare the logical RGB pixels as the read-only surface Lock did. The
+// snapshot (tex1) covers just this movie, the finished menu (tex0) is whole.
+// quad_color = fitted view origin and scale, quad_depth.yzw = box origin
+// and render scale. UVs are pixel coordinates in the decoded HD frame.
+float4 ps_movie(QuadOut i) : SV_Target {
+    int2 logical = int2((i.pos.xy - quad_color.xy) / quad_color.zw);
+    int n = int(quad_depth.w);
+    int2 local = (logical - int2(quad_depth.yz)) * n;
+    uint w, h;
+    tex1.GetDimensions(w, h);
+    if (any(local < 0) || any(local >= int2(w,h))) discard;
+    uint3 before = 0, after = 0;
+    [loop] for (int y = 0; y < n; ++y) {
+        [loop] for (int x = 0; x < n; ++x) {
+            int2 d = int2(x,y);
+            before += uint3(tex1.Load(int3(local + d, 0)).rgb * 255.0 + 0.5);
+            after += uint3(tex0.Load(int3(logical * n + d, 0)).rgb * 255.0 + 0.5);
+        }
+    }
+    uint count = n * n;
+    if (any((before + count/2) / count != (after + count/2) / count)) discard;
+    return float4(tex2.Load(int3(int2(i.uv), 0)).rgb, 1);
+}
 // One axis of Lanczos-3. Widen the kernel by the reduction ratio so
 // detail above the output Nyquist limit is filtered before decimation.
 // quad_color.xy = axis in UV per texel, z = source length, w = filter scale.
@@ -1005,7 +1029,7 @@ bool CreateShaders() {
     ID3DBlob* psg = Compile(compile, "ps_main", "ps_4_0", false);
     ID3DBlob* psf = Compile(compile, "ps_main", "ps_4_0", true);
     ID3DBlob* psb = Compile(compile, "ps_blt", "ps_4_0", false);
-    if (mw4ddraw::NativeRes()) {
+    if (mw4ddraw::NativeRes() || mw4ddraw::MenuLanczos()) {
         if (ID3DBlob* menu = Compile(compile, "ps_menu", "ps_4_0", false)) {
             g_device->CreatePixelShader(menu->GetBufferPointer(), menu->GetBufferSize(), nullptr,
                                         &g_ps_menu);
@@ -1014,6 +1038,12 @@ bool CreateShaders() {
         if (!g_ps_menu) {
             Log("d3d11: GPU menu filter unavailable, using CPU Lanczos\n");
         }
+        if (ID3DBlob* movie = Compile(compile, "ps_movie", "ps_4_0", false)) {
+            g_device->CreatePixelShader(movie->GetBufferPointer(), movie->GetBufferSize(), nullptr,
+                                        &g_ps_movie);
+            movie->Release();
+        }
+        if (!g_ps_movie) Log("d3d11: GPU movie overlay unavailable, using CPU compositor\n");
     }
     ID3DBlob* psl = Compile(compile, "ps_fill", "ps_4_0", false);
     ID3DBlob* psc = Compile(compile, "ps_camo", "ps_4_0", false);
@@ -5073,6 +5103,83 @@ HRESULT Clear(DrawState* s, DWORD count, const D3DRECT* rects, DWORD flags, DWOR
     return D3D_OK;
 }
 
+static void ReduceBgra(const BYTE* src, BYTE* dst, UINT w, UINT h, UINT scale) {
+    const UINT n = scale * scale;
+    for (UINT y = 0; y < h; ++y) {
+        for (UINT x = 0; x < w; ++x) {
+            unsigned sum[4] = {};
+            for (UINT yy = y * scale; yy < (y + 1) * scale; ++yy) {
+                for (UINT xx = x * scale; xx < (x + 1) * scale; ++xx) {
+                    const BYTE* p = src + (static_cast<size_t>(yy) * w * scale + xx) * 4;
+                    for (int c = 0; c < 4; ++c) sum[c] += p[c];
+                }
+            }
+            BYTE* q = dst + (static_cast<size_t>(y) * w + x) * 4;
+            for (int c = 0; c < 4; ++c) q[c] = static_cast<BYTE>((sum[c] + n / 2) / n);
+        }
+    }
+}
+
+bool ReadLogicalBgra(GpuTexture* texture, BYTE* pixels) {
+    if (texture->scale <= 1) return ReadBgra(texture, pixels, texture->width * 4);
+    std::vector<BYTE> hi(static_cast<size_t>(texture->width) * texture->height * 4);
+    if (!ReadBgra(texture, hi.data(), texture->width * 4)) return false;
+    ReduceBgra(hi.data(), pixels, texture->LogicalWidth(), texture->LogicalHeight(), texture->scale);
+    return true;
+}
+
+static bool MovieTexture(GpuTexture* texture, UINT w, UINT h) {
+    if (texture->width == w && texture->height == h) return true;
+    ReleaseGpuTexture(texture);
+    return CreateGpuTexture(GpuKind::Upload, w, h, 1, texture);
+}
+
+// Right after GameOS draws the original movie, before any overlapping UI.
+bool CopyMovieBox(GpuTexture* src, const RECT& area, MovieLayer* layer) {
+    if (!src || !g_ps_movie || !g_ps_menu) return false;
+    const RECT r = ScaledRect(src, area);
+    if (!MovieTexture(&layer->snapshot, r.right - r.left, r.bottom - r.top)) return false;
+    layer->area = area;
+    layer->snapshot.scale = src->scale;
+    Resolve(src);
+    const D3D11_BOX box = {UINT(r.left), UINT(r.top), 0, UINT(r.right), UINT(r.bottom), 1};
+    g_ctx->CopySubresourceRegion(layer->snapshot.tex, 0, 0, 0, 0, src->tex, 0, &box);
+    return true;
+}
+
+// The fitted menu is already in the swap chain. Leave the original movie
+// visible if the resource cannot be made or the shell just changed scale.
+void DrawMovieBox(MovieLayer* layer, GpuTexture* menu, const RECT& view, const RECT& box,
+                  const BYTE* pixels, int w, int h, int crop_x, int crop_y, unsigned serial) {
+    if (menu->scale != layer->snapshot.scale) return;
+    const LONG left = view.left + box.left, top = view.top + box.top;
+    RECT dest = {left, top, view.left + box.right, view.top + box.bottom};
+    const RECT decoded = {left - crop_x, top - crop_y, left - crop_x + w, top - crop_y + h};
+    if (!IntersectRect(&dest, &dest, &view) || !IntersectRect(&dest, &dest, &decoded)) return;
+    if (layer->uploaded != serial) {
+        if (!MovieTexture(&layer->decoded, w, h)) return;
+        UploadBgra(&layer->decoded, 0, nullptr, pixels, w * 4);
+        layer->uploaded = serial;
+    }
+    const float uv[] = {float(dest.left - decoded.left), float(dest.top - decoded.top),
+                        float(dest.right - decoded.left), float(dest.bottom - decoded.top)};
+    const float mapping[] = {float(view.left), float(view.top),
+                             float(view.right - view.left) / menu->LogicalWidth(),
+                             float(view.bottom - view.top) / menu->LogicalHeight()};
+    const float snapshot[] = {float(layer->area.left), float(layer->area.top), float(menu->scale)};
+    ID3D11ShaderResourceView* inputs[] = {menu->srv, layer->snapshot.srv, layer->decoded.srv};
+    g_ctx->PSSetShaderResources(0, 3, inputs);
+    g_ctx->PSSetShader(g_ps_movie, nullptr, 0);
+    DrawQuad(dest, g_swap.width, g_swap.height, uv, mapping, 0, snapshot);
+    ID3D11ShaderResourceView* none[3] = {};
+    g_ctx->PSSetShaderResources(0, 3, none);
+    static bool logged = false;
+    if (!logged) {
+        Log("d3d11: GPU movie overlay %dx%d at %ux\n", w, h, menu->scale);
+        logged = true;
+    }
+}
+
 namespace {
 
 // The 800x600 shell scaled into the window the way the Direct3D 7 path does
@@ -5155,9 +5262,14 @@ bool PresentMenu(GpuTexture* src, const RECT& content, const RECT& view) {
         cx0 + hw > static_cast<LONG>(src->width) || cy0 + hh > static_cast<LONG>(src->height)) {
         return false;
     }
-    if (scale > 1 && hw == static_cast<int>(src->width) && hh == static_cast<int>(src->height) &&
-        !mw4movie::HasMovieThisFrame() && PresentNativeMenu(src, view)) {
-        return true;
+    if (hw == static_cast<int>(src->width) && hh == static_cast<int>(src->height)) {
+        const auto movies = mw4movie::MoviesThisFrame();
+        const bool boxes = movies == mw4movie::MenuMovies::Gpu;
+        if ((boxes || (scale > 1 && movies == mw4movie::MenuMovies::None)) &&
+            PresentNativeMenu(src, view)) {
+            if (boxes) mw4movie::PresentBoxes(src, view, content);
+            return true;
+        }
     }
     g_menu_full.resize(static_cast<size_t>(src->width) * src->height * 4);
     if (!ReadBgra(src, g_menu_full.data(), src->width * 4)) {
@@ -5175,21 +5287,7 @@ bool PresentMenu(GpuTexture* src, const RECT& content, const RECT& view) {
     const unsigned char* logic = g_menu_src.data();
     if (scale > 1) {
         g_menu_logic.resize(static_cast<size_t>(sw) * sh * 4);
-        const UINT n = scale * scale;
-        for (int y = 0; y < sh; ++y) {
-            for (int x = 0; x < sw; ++x) {
-                unsigned sum[4] = {};
-                for (UINT yy = 0; yy < scale; ++yy) {
-                    for (UINT xx = 0; xx < scale; ++xx) {
-                        const BYTE* p = &g_menu_src[(static_cast<size_t>(y * scale + yy) * hw +
-                                                     x * scale + xx) * 4];
-                        for (int c = 0; c < 4; ++c) sum[c] += p[c];
-                    }
-                }
-                BYTE* q = &g_menu_logic[(static_cast<size_t>(y) * sw + x) * 4];
-                for (int c = 0; c < 4; ++c) q[c] = static_cast<BYTE>((sum[c] + n / 2) / n);
-            }
-        }
+        ReduceBgra(g_menu_src.data(), g_menu_logic.data(), sw, sh, scale);
         logic = g_menu_logic.data();
     }
     g_menu_view.resize(static_cast<size_t>(vw) * vh * 4);

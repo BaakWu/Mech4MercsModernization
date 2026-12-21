@@ -48,8 +48,11 @@ namespace mw4scale {
 bool ScaleLanczos(const unsigned char* src, int src_pitch, int sw, int sh, unsigned char* dst,
                   int dst_pitch, int dw, int dh);
 }
+namespace mw4d3d11 { struct GpuTexture; }
 namespace mw4movie {
-bool HasMovieThisFrame();
+enum class MenuMovies { None, Cpu, Gpu };
+MenuMovies MoviesThisFrame();
+void PresentBoxes(mw4d3d11::GpuTexture* menu, const RECT& view, const RECT& content);
 bool Present(unsigned char* dst, int w, int h, const RECT& content, const unsigned char* frame,
              int frame_pitch, bool full);
 }
@@ -123,6 +126,17 @@ struct GpuTexture {
     bool single_newer = false;
 };
 
+// One pair per movie player, reused across frames on the render thread.
+struct MovieLayer {
+    GpuTexture snapshot, decoded;
+    RECT area{};  // logical pixels of the unscaled shell
+    unsigned uploaded = 0;
+};
+bool SnapshotMovie(IDirectDrawSurface7* dest, const RECT& area, MovieLayer* layer);
+bool CopyMovieBox(GpuTexture* src, const RECT& area, MovieLayer* layer);
+void DrawMovieBox(MovieLayer* layer, GpuTexture* menu, const RECT& view, const RECT& box,
+                  const BYTE* pixels, int w, int h, int crop_x, int crop_y, unsigned serial);
+
 // Device state as Direct3D 7 holds it (only what the shaders and state
 // objects read). Indices are the D3D7 enum values.
 struct DrawState {
@@ -147,6 +161,8 @@ void ReleaseGpuTexture(GpuTexture* texture);
 void UploadBgra(GpuTexture* texture, UINT level, const RECT* rect, const void* pixels, UINT pitch);
 // Reads level 0 of |texture| as 32-bit BGRA (width x height).
 bool ReadBgra(GpuTexture* texture, void* pixels, UINT pitch);
+// As above, box-filtered to the surface's logical size, tightly packed.
+bool ReadLogicalBgra(GpuTexture* texture, BYTE* pixels);
 
 // Copies src_rect of |src| (level 0) into dst_rect of |dst| (a render target).
 void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT& src_rect,
