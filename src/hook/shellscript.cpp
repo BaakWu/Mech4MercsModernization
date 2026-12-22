@@ -35,6 +35,7 @@ constexpr char kJoinTarget[] = "mercsshellscripts\\JoinRegimentModal.script";
 constexpr char kMainMenuTarget[] = "mercsshellscripts\\MainMenu.script";
 constexpr char kListBoxSuffix[] = "\\cm_listboxes.script";
 constexpr char kChassisSuffix[] = "\\chassis.script";
+constexpr char kLabTarget[] = "mercsshellscripts\\mechbay\\MechBay_main.script";
 constexpr char kMarketTarget[] = "mercsshellscripts\\mechbay\\FreeMarket.script";
 constexpr char kCommandTarget[] = "mercsshellscripts\\CommandCenter.script";
 constexpr char kMarker[] = "MW4HOOK_WINDOWED";
@@ -601,6 +602,100 @@ int ReplaceAll(std::string* text, const std::string& from, const std::string& to
         ++n;
     }
     return n;
+}
+
+// MechDescriptions.script joins the localized name and prose with a newline.
+// Split only the About draw, so the ComStar and Free Market strings are intact.
+// Compact the two adjacent information panels to fit the original buffer.
+bool AddAboutHeading(std::string* text) {
+    const char begin[] = "\r\nchassis_description\r\n";
+    const char end[] = "\r\nstatic_label\r\n";
+    const size_t start = text->find(begin);
+    const size_t stop = text->find(end);
+    if (start == std::string::npos || stop == std::string::npos || stop <= start ||
+        text->find(begin, start + 1) != std::string::npos ||
+        text->find(end, stop + 1) != std::string::npos) {
+        return false;
+    }
+    std::string panel = text->substr(start, stop - start);
+    // Align both stat columns with the name and cycle cost. Keep the
+    // final Tech row at 578 and use the description font's 12-pixel pitch.
+    for (const char* column : {"15", "50"}) {
+        const std::string pos = std::string("print3d_position = ") + column + ", ";
+        if (ReplaceAll(&panel, pos + "536\r\n", pos + "542\r\n") != 1 ||
+            ReplaceAll(&panel, pos + "550\r\n", pos + "554\r\n") != 1 ||
+            ReplaceAll(&panel, pos + "564\r\n", pos + "566\r\n") != 1) return false;
+    }
+    const char original[] = "\t\t\tprint3d_position = 182, 542\r\n"
+                            "\t\t\tprint3d mechdescription[mech_id2]\r\n";
+    const char heading[] =
+        "string mwInfo\r\n"
+        "mwInfo = mechdescription[mech_id2]\r\n"
+        "int mwEnd\r\n"
+        "int mwLen = length$(mwInfo)\r\n"
+        "for (mwEnd = 0; mwEnd < mwLen; mwEnd++)\r\n{\r\n"
+        "if (equal$(mid$(mwInfo, mwEnd, mwEnd+1), \"\\n\"))\r\n"
+        "{\r\nbreak\r\n}\r\n}\r\n"
+        "if (mwEnd > 0 && mwEnd < mwLen)\r\n{\r\n"
+        "print3d_attributes = descfont, 0xffFFCD62, 1, 0, 1, 0, 0, just_left\r\n"
+        "print3d_margins = 182, 515 to 398, 560\r\n"
+        "print3d_position = 182, 542\r\n"
+        "print3d left$(mwInfo, mwEnd)\r\n"
+        // The normal 12-pixel pitch puts the fourth line under the frame.
+        // Measure with wrapping off. Use ten pixels only for long entries.
+        "print3d_attributes = descfont, COMSTAR_GREEN, 1, 0, 1, 0, 0\r\n"
+        "print3d_margins = 182, 530 to 640, 595\r\n"
+        "int mwStart = mwEnd + 1\r\n"
+        "int mwLine[5]\r\nint mwCount = 0\r\nmwLine[0] = mwStart\r\n"
+        "int mwCut = mwStart\r\n"
+        "int mwSpace\r\n"
+        "for (mwEnd = mwStart; mwEnd <= mwLen; mwEnd++)\r\n{\r\n"
+        "mwSpace = 1\r\n"
+        "if (mwEnd < mwLen)\r\n{\r\n"
+        "mwSpace = equal$(mid$(mwInfo, mwEnd, mwEnd+1), \" \")\r\n}\r\n"
+        "if (mwSpace)\r\n{\r\n"
+        "if (getprint3dwidth(mid$(mwInfo, mwStart, mwEnd)) > 454 && mwCut > mwStart)\r\n{\r\n"
+        "if (mwCount == 3)\r\n{\r\nbreak\r\n}\r\n"
+        "mwStart = mwCut + 1\r\nmwCount++\r\nmwLine[mwCount] = mwStart\r\n}\r\n"
+        "mwCut = mwEnd\r\n}\r\n}\r\n"
+        "mwLine[mwCount+1] = mwLen+1\r\n"
+        "int mwY = 554\r\nint mwStep = 12\r\n"
+        "if (mwCount == 3)\r\n{\r\nmwStep = 10\r\nmwY = 553\r\n}\r\n"
+        "for (mwEnd = 0; mwEnd <= mwCount; mwEnd++)\r\n{\r\n"
+        "print3d_position = 182, mwY\r\n"
+        "print3d mid$(mwInfo, mwLine[mwEnd], mwLine[mwEnd+1]-1)\r\n"
+        "mwY = mwY + mwStep\r\n}\r\n"
+        "}\r\nelse\r\n{\r\nprint3d_position = 182, 542\r\nprint3d mwInfo\r\n}\r\n";
+    if (ReplaceAll(&panel, original, heading) != 1) return false;
+    panel = "\r\n" + Compact(panel) + "\r\n";
+    if (panel.size() > stop - start) return false;
+    panel.resize(stop - start, ' ');
+    text->replace(start, stop - start, panel);
+    return true;
+}
+
+// #189: the numeric row starts at 28 + 15 and runs past the header's
+// bottom margin (50). The About and Chassis panels share an upper bevel
+// extending through row 540. Move the text only, leaving hit regions alone.
+bool FitMechLabText(char* data, size_t size) {
+    std::string text(data, size);
+    if (text.find("o_tonnage_nums[o].locy = 28\r\n") == std::string::npos ||
+        ReplaceAll(&text, "\t\tprint3d_position = locx, locy + 15\r\n",
+                          "\t\tprint3d_position = locx, locy + 11\r\n") != 1 ||
+        ReplaceAll(&text, "\tprint3d_position = 400, 534\r\n",
+                          "\tprint3d_position = 400, 542\r\n") != 1 ||
+        ReplaceAll(&text, "\tprint3d_position = 182, 534\r\n",
+                          "\tprint3d_position = 182, 542\r\n") != 1 ||
+        ReplaceAll(&text, "int row1y \t\t= 12\r\n", "int row1y \t\t= 16\r\n") != 1 ||
+        ReplaceAll(&text, "int row2y \t\t= 30\r\n", "int row2y \t\t= 32\r\n") != 1 ||
+        text.size() != size) {
+        return false;
+    }
+    if (!AddAboutHeading(&text)) {
+        Log("script: About heading skipped, keeping original description style\n");
+    }
+    memcpy(data, text.data(), size);
+    return true;
 }
 
 // Options > Controls > Joystick > None: add a "None" item after the device
@@ -1196,13 +1291,15 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
                           _stricmp(name, kMainMenuTarget) == 0;
         const bool list = GetConfig().mechlab_filter && EndsWithI(name, len, kListBoxSuffix);
         const bool chassis = GetConfig().mechlab_filter && EndsWithI(name, len, kChassisSuffix);
+        const bool lab = GetConfig().mechlab_text && len == sizeof(kLabTarget) - 1 &&
+                         _stricmp(name, kLabTarget) == 0;
         const bool market = GetConfig().vanilla_campaign && len == sizeof(kMarketTarget) - 1 &&
                             _stricmp(name, kMarketTarget) == 0;
         const bool command = GetConfig().vanilla_campaign && len == sizeof(kCommandTarget) - 1 &&
                              _stricmp(name, kCommandTarget) == 0;
         const bool solaris = GetConfig().solaris_full_strength && IsSolarisScript(name, len);
         if (!video && !controls && !game && !join && !menu && !list && !chassis && !market &&
-            !command && !solaris) {
+            !command && !solaris && !lab) {
             return;
         }
         const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
@@ -1216,6 +1313,9 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         if (solaris) {
             Log("script: Solaris %s: %s\n", name,
                 SkipSolarisBlasts(data, size) ? "skipped 4 opening blasts" : "unchanged");
+        } else if (lab) {
+            Log("script: MechBay_main.script: %s\n",
+                FitMechLabText(data, size) ? "adjusted text bounds" : "text bounds unchanged");
         } else if (video) {
             InjectWindowedCheckbox(data, size);
         } else if (controls) {

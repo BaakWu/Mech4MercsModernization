@@ -16,6 +16,7 @@
 #include <d3d11.h>
 #include <ddraw.h>
 #include <d3d.h>
+#include <vector>
 
 namespace mw4ddraw {
 // The aim marker's shapes on a frame (ddraw_proxy.cpp, issue #15).
@@ -41,6 +42,8 @@ bool TakeShotRequest(wchar_t* out_path, size_t cch);
 bool AimMarker(const RECT& area, AimGeometry* out);  // false: nothing to draw
 bool MenuLanczos();  // [frontend] stretch=1 and filter=lanczos
 bool NativeRes();  // [frontend] native_res=1: the 800x600 shell drawn at N x its size
+bool SharpText();
+bool SmoothIcons();
 }  // namespace mw4ddraw
 
 // menu_scaler.cpp and hdmovie.cpp: the same code the Direct3D 7 path uses.
@@ -70,6 +73,11 @@ HRESULT CreateDirectDrawV1(GUID* guid, IDirectDraw** out);
 enum class GpuKind { Texture, RenderTarget, Depth, Upload };
 enum class FireSheet { None, Fx3, Fx45, Blast, Mushroom };
 
+struct MenuCell {
+    RECT rect;
+    UINT index, rows;
+};
+
 struct GpuTexture {
     ID3D11Texture2D* tex = nullptr;
     ID3D11ShaderResourceView* srv = nullptr;
@@ -85,6 +93,8 @@ struct GpuTexture {
     UINT LogicalHeight() const { return scale > 1 ? height / scale : height; }
     UINT levels = 0;
     GpuKind kind = GpuKind::Texture;
+    bool shell_font = false;  // full upload matches a 3.1c .d3f alpha sheet
+    std::vector<MenuCell> menu_cells;  // valid only for the current 256x256 upload
     // Upscaled copy of this texture's picture (issue #69, hdtex_pack.cpp);
     // shared, owned by the pack cache.
     ID3D11ShaderResourceView* hd = nullptr;
@@ -232,6 +242,11 @@ void FromBgra(const DDPIXELFORMAT& format, const BYTE* src, int src_pitch, int w
 
 // hdtex_pack.cpp: upscaled textures (issue #69).
 namespace mw4hdtex {
+// menu_icons.cpp: matches are independent of the current Ctrl+F10 state.
+void LoadMenuIcons(const wchar_t* path);
+bool MenuIconsLoaded();
+void FindMenuIcons(mw4d3d11::GpuTexture* t, const void* pixels, UINT pitch);
+ID3D11ShaderResourceView* MenuIcon(ID3D11Device* device, const mw4d3d11::GpuTexture& t, RECT* area, UINT* rows);
 unsigned long long HdKey(const BYTE* bgra, int width, int height, int pitch);
 // The game wrote |rect| of mip |level| of |t| (BGRA, rect-sized, tightly packed).
 void OnUpload(mw4d3d11::GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra, int bpp);

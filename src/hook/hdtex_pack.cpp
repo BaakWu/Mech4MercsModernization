@@ -548,6 +548,7 @@ void Init() {
         }
     }
     if (GetPrivateProfileIntW(L"graphics", L"hd_textures", 0, ini.c_str()) != 0) {
+        LoadMenuIcons((g_dir + L"menu-icons.bin").c_str());
         LoadIndex();
         if (g_pack) {
             LoadCamo();

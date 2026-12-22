@@ -54,6 +54,8 @@ HANDLE g_log = INVALID_HANDLE_VALUE;
 bool g_stretch_enabled = true;
 bool g_filter_lanczos = true;  // [frontend] filter=lanczos (default) | halftone
 bool g_native_res = true;      // [frontend] native_res: shell at N x resolution (#172)
+bool g_sharp_text = false;
+bool g_smooth_icons = false;
 bool g_capture_enabled = false;
 bool g_clear_fix = true;
 bool g_zbuffer_fix = true;
@@ -167,6 +169,8 @@ void LoadConfig() {
     GetPrivateProfileStringW(L"frontend", L"filter", L"lanczos", filter, 32, path);
     g_filter_lanczos = _wcsicmp(filter, L"halftone") != 0;
     g_native_res = GetPrivateProfileIntW(L"frontend", L"native_res", 1, path) != 0;
+    g_sharp_text = GetPrivateProfileIntW(L"frontend", L"sharp_text", 0, path) != 0;
+    g_smooth_icons = GetPrivateProfileIntW(L"frontend", L"smooth_icons", 0, path) != 0;
     g_capture_enabled =
         GetPrivateProfileIntW(L"debug", L"automation", 0, path) != 0;
     g_clear_fix = GetPrivateProfileIntW(L"display", L"clear_fix", 1, path) != 0;
@@ -2515,4 +2519,6 @@ bool TakeShotRequest(wchar_t* out_path, size_t cch) { return ::TakeShotRequest(o
 bool AimMarker(const RECT& area, AimGeometry* out) { return ::ComputeAimMarker(area, out); }
 bool MenuLanczos() { return g_stretch_enabled && g_filter_lanczos; }
 bool NativeRes() { return g_native_res; }
+bool SharpText() { return g_sharp_text; }
+bool SmoothIcons() { return g_smooth_icons; }
 }  // namespace mw4ddraw

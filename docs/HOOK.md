@@ -1458,6 +1458,54 @@ keeps the game's copy (`0x0081B9EC/F0`) in sync, and writes `screenwidth` /
 `MWO_USEEXTENDEDVISIBILITY` case and overwrites that option with the
 resolution index. The hook preserves Use Extended Visibility across the call.
 
+### MechLab text bounds (`[mechlab] text_bounds=1`, #189)
+
+On 3.1c (`51.03.01.0030`, executable SHA-256
+`72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41`),
+the existing member fetch hook edits the decompressed private copy of
+`mercsshellscripts\mechbay\MechBay_main.script` in memory.
+`RESOURCE\core.mw4` (SHA-256
+`cf6ab4813c23b9883fc4db5dd6f32119ed8f40022ba9a1103ef885e62f267758`)
+stays intact. No new executable patch site is involved.
+
+The original tonnage numbers start at y=28+15. Their 8-point MicroStyle
+digits extend beyond y=50. The offset changes from 15 to 11. The About
+fallback text and cost at x=182 and 400 move from y=534 to 542 to clear
+the upper frame. The three Chassis rows now use offsets 16, 32 and 48
+instead of 12, 30 and 48. Labels, values and hover regions stay paired.
+The five lines must each match once before any edit is applied.
+
+All 128 entries in `MechDescriptions.script` join a localized chassis name
+and a description with a newline. In About, the name at x=182 uses the
+same `descfont` as Per Cycle Cost and the description. Gold `0xffFFCD62`
+distinguishes it from the green text. Its right margin ends at 398 before
+the cost column begins at 400. Class, its value, the name and the cost
+share the first row at y=542. Both stat columns use a 12-pixel pitch,
+keeping Tech at y=578. The six changed stat positions must each match
+once. The script wraps the description at word boundaries within
+454 pixels. Up to three lines start at y=554 with 12 pixels between lines.
+Four lines start at y=553 with 10 pixels between lines so the last line
+clears the bottom border. A missing separator leaves the original text
+together. Only the adjacent `chassis_description` and `chassis_info`
+sections are compacted. If the anchors differ or the edit does not fit,
+the position fixes still apply. ComStar and Free Market use the original
+strings. Set `text_bounds=0` to restore the original positions and style.
+
+Offline checks (2026-12-21) against the original 87,088-byte script
+preserved its length and verified the fallback with a missing section.
+A fresh 3.1c extraction at 1600×1200 in Instant Action showed Catapult
+and Battlemaster IIC with separate gold headings, a clear cost column
+and all two and four lines of their respective descriptions visible.
+Close returned to Instant Action. Campaign still needs a visual check.
+
+The 2026-12-22 alignment update replaces the separate bold title style.
+The original Class value started at y=536, within the panel's upper
+shading. The previous title at y=544 sat below the cost at y=540.
+Focused 1920×1200 checks on a fresh extraction showed the first ink at
+the same screen row for Class, its value, the name and the cycle cost on
+Atlas, Battlemaster IIC and Catapult. The regular font displays literal
+underscores in some MekTek names, including `Battlemaster_IIC`.
+
 ### MechLab preview rotation (`[mechlab] rotation_seconds=10`)
 
 The preview makes one revolution every ten seconds by default. The game

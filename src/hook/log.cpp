@@ -198,6 +198,7 @@ void LoadConfig() {
     g_config.ia_all_missions = GetPrivateProfileIntW(L"instant_action", L"all_missions", 1, path) != 0;
     g_config.hud_sharp = GetPrivateProfileIntW(L"hud", L"sharp", 1, path) != 0;
     g_config.mechlab_filter = GetPrivateProfileIntW(L"mechlab", L"class_filter", 1, path) != 0;
+    g_config.mechlab_text = GetPrivateProfileIntW(L"mechlab", L"text_bounds", 1, path) != 0;
     g_config.mechlab_rotation_seconds =
         GetPrivateProfileIntW(L"mechlab", L"rotation_seconds", 10, path);
     g_config.menu_badge = GetPrivateProfileIntW(L"frontend", L"badge", 1, path) != 0;

@@ -213,9 +213,9 @@ VSOut vs_zoom(VSIn i, float3 ground : TEXCOORD1) {
 
 cbuffer Stages : register(b0) {
     int4 s0c;   // colour op, colour arg 1, colour arg 2, alpha op
-    int4 s0a;   // alpha arg 1, alpha arg 2
+    int4 s0a;   // alpha arg 1, alpha arg 2, shell icon origin or -1 for text, y
     int4 s1c;
-    int4 s1a;
+    int4 s1a;   // alpha args, shell icon right/bottom or negative replacement size
     float4 tfactor;
     float4 fog_color;
     int4 misc;  // alpha test func (0 = off), alpha ref, fog on, specular on
@@ -526,13 +526,36 @@ float2 Blocked(float3 pos, float cosine) {
 }
 
 )HLSL" R"HLSL(
+// Interpolate the original artwork inside its own cell. Ease the blend
+// towards texel centres to keep the short weapon codes and pilot IDs crisp.
+float2 iconUV(float2 uv, float2 lo, float2 hi) {
+    uint w, h;
+    tex0.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float2 p = clamp(uv * size - 0.5, lo, hi - 1);
+    return (floor(p) + smoothstep(0, 1, frac(p)) + 0.5) / size;
+}
+
 float4 ps_main(VSOut i) : SV_Target {
     // During beam replay keep the original ground UVs for relief and
     // evaluate the fitted headlamp projection at the same position.
     bool detailedBeam = (misc2.w == 3 || misc2.w == 6) && lrelief.x > 0;
     float4 beamPos = float4(i.vpos, 1);
     float2 stageUV = detailedBeam ? float2(dot(lpt[0], beamPos), dot(lpt[1], beamPos)) : i.uv;
-    float4 t0 = tex0.Sample(smp0, stageUV);
+    float2 uv0 = stageUV;
+    if (s1a.z < 0) {
+        // The high byte holds the number of visible rows in this list.
+        float2 p = uv0 * 256.0 - float2(s0a.z & 255, s0a.w);
+        uv0 = p / float2(-s1a.zw);
+    }
+#if MENU_ICONS
+    if (s1a.z > 0) uv0 = iconUV(uv0, s0a.zw, s1a.zw);
+#endif
+    float4 t0 = tex0.Sample(smp0, uv0);
+    if (s1a.z < 0 && stageUV.y * 256.0 >= s0a.w + (s0a.z >> 8)) t0 = 0;
+#if MENU_TEXT
+    if (s0a.z < 0) t0.a = saturate((t0.a - 0.5) * 1.25 + 0.5);
+#endif
     float4 t1 = tex1.Sample(smp1, stageUV);
     // ps_camo stores a mask in otherwise opaque alpha. Both fixed-function
     // stages must still see opaque skins, including on unlit draws.
@@ -835,7 +858,13 @@ QuadOut vs_quad(uint id : SV_VertexID) {
     return o;
 }
 
-float4 ps_blt(QuadOut i) : SV_Target { return tex0.Sample(smp0, i.uv); }
+float4 ps_blt(QuadOut i) : SV_Target {
+    float2 uv = i.uv;
+#if MENU_ICONS
+    if (quad_depth.y > 0) uv = iconUV(uv, quad_color.xy, quad_color.zw);
+#endif
+    return tex0.Sample(smp0, uv);
+}
 // Compare the logical RGB pixels as the read-only surface Lock did. The
 // snapshot (tex1) covers just this movie, the finished menu (tex0) is whole.
 // quad_color = fitted view origin and scale, quad_depth.yzw = box origin
@@ -978,6 +1007,8 @@ float4 ps_compost(QuadOut i) : SV_Target {
 
 ID3DBlob* Compile(pD3DCompile compile, const char* entry, const char* target, bool flat) {
     D3D_SHADER_MACRO macros[] = {{"INTERP", flat ? "nointerpolation" : ""}, {"FLAT", flat ? "1" : "0"},
+                                 {"MENU_TEXT", mw4ddraw::SharpText() ? "1" : "0"},
+                                 {"MENU_ICONS", mw4ddraw::SmoothIcons() ? "1" : "0"},
                                  {nullptr, nullptr}};
     ID3DBlob* code = nullptr;
     ID3DBlob* errors = nullptr;
@@ -3357,6 +3388,32 @@ struct InsetDepth {
 };
 InsetDepth g_inset_depth;
 
+// Only resample individual list cells on an enlarged shell target. These
+// are source dimensions, independent of the window and the destination.
+// This size heuristic is only for the optional smoothing fallback.
+bool MenuIconSize(int w, int h) {
+    return (w == 48 && (h == 48 || h == 64)) ||
+           (w == 60 && (h == 30 || h == 58 || h == 86 || h == 114));
+}
+
+bool MenuIconRect(const GpuTexture& tex, const Vertex* v, DWORD n, RECT* cell) {
+    if (n != 4 && n != 6) return false;
+    RECT r{LONG(tex.width), LONG(tex.height), 0, 0};
+    for (DWORD i = 0; i < n; ++i) {
+        const float u = v[i].u * tex.width, t = v[i].v * tex.height;
+        if (!(u >= 0 && u <= tex.width && t >= 0 && t <= tex.height)) return false;
+        const LONG x = LONG(u + .5f), y = LONG(t + .5f);
+        if (std::fabs(u - x) > .01f || std::fabs(t - y) > .01f) return false;
+        r.left = (std::min)(r.left, x);
+        r.top = (std::min)(r.top, y);
+        r.right = (std::max)(r.right, x);
+        r.bottom = (std::max)(r.bottom, y);
+    }
+    if (IsRectEmpty(&r)) return false;
+    *cell = r;
+    return true;
+}
+
 // Binds the device's pipeline for a draw. Returns false when it cannot draw.
 bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool headlamp, bool foliage, bool amplified,
                 const Vertex* vertices, DWORD vertex_count, const WORD* indices, DWORD index_count, int& coverage,
@@ -3518,6 +3575,31 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
     c.s1c[3] = static_cast<int>(t1[D3DTSS_ALPHAOP]);
     c.s1a[0] = static_cast<int>(t1[D3DTSS_ALPHAARG1]);
     c.s1a[1] = static_cast<int>(t1[D3DTSS_ALPHAARG2]);
+    const GpuTexture* sheet = s->texture[0];
+    ID3D11ShaderResourceView* thumbnail = nullptr;
+    if (sheet && (sheet->shell_font || (g_flat_icon && (!sheet->menu_cells.empty() || mw4ddraw::SmoothIcons()))) &&
+        mw4ddraw::ShellMode() == 1 && mw4fx::Remastered()) {
+        RECT cell;
+        if (sheet->shell_font) {
+            if (rt->scale > 1) c.s0a[2] = -1;
+        } else if (MenuIconRect(*sheet, vertices, vertex_count, &cell)) {
+            RECT full = cell;
+            UINT rows = 0;
+            thumbnail = mw4hdtex::MenuIcon(g_device, *sheet, &full, &rows);
+            if (thumbnail) {
+                c.s0a[2] = full.left | (rows << 8);
+                c.s0a[3] = full.top;
+                c.s1a[2] = full.left - full.right;
+                c.s1a[3] = full.top - full.bottom;
+            } else if (rt->scale > 1 && mw4ddraw::SmoothIcons() &&
+                       MenuIconSize(cell.right - cell.left, cell.bottom - cell.top)) {
+                c.s0a[2] = cell.left;
+                c.s0a[3] = cell.top;
+                c.s1a[2] = cell.right;
+                c.s1a[3] = cell.bottom;
+            }
+        }
+    }
     ColorToFloat4(s->rs[D3DRENDERSTATE_TEXTUREFACTOR], c.tfactor);
     ColorToFloat4(s->rs[D3DRENDERSTATE_FOGCOLOR], c.fog);
     if (s->rs[D3DRENDERSTATE_ALPHATESTENABLE]) {
@@ -3751,6 +3833,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
             srv = tex->srv;
             hd = false;
         }
+        if (stage == 0 && thumbnail) srv = thumbnail;
         if (stage == 0 && g_shadow_srv) {
             srv = g_shadow_srv;
         }
@@ -3775,7 +3858,9 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         const DWORD mip = s->tss[stage][D3DTSS_MIPFILTER];
         const bool aniso = tex && mw4hdtex::Enhanced();
         const float terrain_bias = hd && tex->hd_terrain ? mw4hdtex::TerrainLodBias() : 0.0f;
-        if (hd && (mip == D3DTFP_NONE || mip == 0 || tex->hd_alpha || tex->hd_cutout || terrain_bias != 0.0f)) {
+        if (stage == 0 && (c.s0a[2] < 0 || c.s1a[2] != 0)) {
+            smp = g_smp_linear;
+        } else if (hd && (mip == D3DTFP_NONE || mip == 0 || tex->hd_alpha || tex->hd_cutout || terrain_bias != 0.0f)) {
             DWORD t[32];
             memcpy(t, s->tss[stage], sizeof(t));
             const bool smooth_mask = stage == 0 && a2c_mask;  // drawn as coverage (above)
@@ -4004,6 +4089,26 @@ void ReleaseGpuTexture(GpuTexture* t) {
     *t = GpuTexture{};
 }
 
+// FNV-1a of the upper alpha nibble (also survives A4R4G4B4) of each
+// 256-square 3.1c shell .d3f sheet, starting at byte 1625 in props.mw4.
+bool ShellFont(const void* pixels, UINT pitch) {
+    DWORD hash = 2166136261u;
+    for (UINT y = 0; y < 256; ++y) {
+        const BYTE* row = static_cast<const BYTE*>(pixels) + y * pitch;
+        for (UINT x = 0; x < 256; ++x) {
+            hash = (hash ^ (row[4 * x + 3] >> 4)) * 16777619u;
+        }
+    }
+    constexpr DWORD sheets[] = {
+        0xa221f304, 0x8920c68a, 0x4430aaa9, 0x05bf4e3b, 0x9fbafde1, 0xe15ed987,
+        0xe66d8f64, 0x09180653, 0x9c1cdd72, 0xf511354e, 0xf6e6240b, 0x2590fb0e,
+        0xacab1d1e, 0x47a67950, 0x765d0696, 0xcbd11624};
+    for (DWORD id : sheets) {
+        if (hash == id) return true;
+    }
+    return false;
+}
+
 void UploadBgra(GpuTexture* t, UINT level, const RECT* rect, const void* pixels, UINT pitch) {
     if (!t->tex || level >= t->levels) {
         return;
@@ -4022,6 +4127,13 @@ void UploadBgra(GpuTexture* t, UINT level, const RECT* rect, const void* pixels,
         box.top = r.top;
         box.right = r.right;
         box.bottom = r.bottom;
+    }
+    if (level == 0) {
+        t->menu_cells.clear();
+        const bool sheet = lw == 256 && lh == 256 && pitch >= 1024 && box.left == 0 && box.top == 0 &&
+                           box.right == lw && box.bottom == lh && mw4ddraw::ShellMode() != 0;
+        t->shell_font = sheet && mw4ddraw::SharpText() && ShellFont(pixels, pitch);
+        if (sheet && !t->shell_font) mw4hdtex::FindMenuIcons(t, pixels, pitch);
     }
     g_ctx->UpdateSubresource(t->tex, level, &box, pixels, pitch, 0);
 }
@@ -4094,9 +4206,14 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
     g_ctx->OMSetDepthStencilState(g_depth_off, 0);
     g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
     g_ctx->PSSetShaderResources(0, 1, &src->srv);
-    ID3D11SamplerState* smp = linear ? g_smp_linear : g_smp_point;
+    const bool icon = dst->scale > 1 && src->kind == GpuKind::Upload && mw4ddraw::SmoothIcons() &&
+                      MenuIconSize(src_rect.right - src_rect.left, src_rect.bottom - src_rect.top) &&
+                      mw4ddraw::ShellMode() == 1 && mw4fx::Remastered();
+    ID3D11SamplerState* smp = (linear || icon) ? g_smp_linear : g_smp_point;
     g_ctx->PSSetSamplers(0, 1, &smp);
-    DrawQuad(dr, dst->width, dst->height, uv, nullptr, 0.0f);
+    const float cell[] = {float(src_rect.left), float(src_rect.top), float(src_rect.right), float(src_rect.bottom)};
+    const float filter[] = {1, 0, 0};
+    DrawQuad(dr, dst->width, dst->height, uv, icon ? cell : nullptr, 0.0f, icon ? filter : nullptr);
     UnbindTextures();
     Invalidate();
 }

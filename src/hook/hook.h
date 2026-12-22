@@ -91,6 +91,7 @@ struct Config {
     bool ia_all_missions = true;   // [instant_action] all_missions: the 4 campaign missions IA leaves out (#88)
     bool hud_sharp = true;          // [hud] sharp: 4x HUD images (#27)
     bool mechlab_filter = true;     // [mechlab] class_filter: weight-class filter (#28)
+    bool mechlab_text = true;       // [mechlab] text_bounds: keep text inside the panels (#189)
     UINT mechlab_rotation_seconds = 10;  // 0 keeps the original per-frame step
     bool menu_badge = true;         // [frontend] badge: Main Menu patch badge (#24)
     bool hud_names = true;          // [hud] names: roster names from the MicroStyle font

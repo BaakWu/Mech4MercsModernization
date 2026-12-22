@@ -2484,7 +2484,7 @@ void OnPresent(mw4d3d11::GpuTexture* frame, const RECT& area) {
     ++g_frame_id;
     ApplyView();
     const bool textures = mw4hdtex::PackLoaded();
-    if (!g_any && !textures) {
+    if (!g_any && !textures && !mw4hdtex::MenuIconsLoaded()) {
         return;
     }
     DWORD pid = 0;
