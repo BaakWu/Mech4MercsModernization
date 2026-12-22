@@ -4,7 +4,9 @@
 
 - **`MW4Mercs-ModernizationPatch-Setup.exe`** (`MW4PATCH_GUI`, Windows
   subsystem) is the **release**. `tools/New-Mw4Release.ps1` copies it to
-  `dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`.
+  `dist\MW4Mercs-ModernizationPatch-Setup.exe` for GitHub and keeps an
+  identical `dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe` for
+  regression testing and the R2 release host.
 - **`mw4patch.exe`** (console) is the command-line build, for testing.
 
 For a local GUI installer without staging HD content, run
@@ -256,6 +258,16 @@ file, still prints its percentage as it downloads.
 fetching, and `--manifest-url <url>` overrides where the manifest comes
 from (a test helper). HD content that cannot be obtained is a warning,
 never a failed install.
+
+## Publishing to GitHub
+
+After regression testing and owner approval, attach only
+`dist\MW4Mercs-ModernizationPatch-Setup.exe` to the GitHub release.
+Keep the version in the tag, title and installer. Use the same asset
+name on every tag so [the latest installer](https://github.com/BaakWu/Mech4MercsModernization/releases/latest/download/MW4Mercs-ModernizationPatch-Setup.exe)
+always resolves. Verify the download against the installer SHA-256 in
+the regression summary. Release v3.2.0 also keeps its original versioned
+asset for existing links.
 
 ## Publishing to the release host
 

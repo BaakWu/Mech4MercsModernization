@@ -9,18 +9,15 @@
 >
 > — a MechWarrior, probably
 
-**Here's your .exe:** 
+**[Download the latest installer](https://github.com/BaakWu/Mech4MercsModernization/releases/latest/download/MW4Mercs-ModernizationPatch-Setup.exe)** (about 1.3 MB)
 
-1. Open the [latest release](https://github.com/BaakWu/Mech4MercsModernization/releases/latest).
-2. Download `MW4Mercs-ModernizationPatch-Setup-<version>.exe` under **Assets**.
-    That one file (about 1.3 MB) is all you need: when the upscaled movies
-    or textures are ticked, the installer downloads them itself from the
-    patch's own host, checked by checksum — and an update only takes what
-    changed. Offline? Put the movies pack and the `textures\` folder (with
-    the manifest) next to the Setup exe and it uses those instead (links on
-    the release page).
-3. Run it, check that it found your game folder, and click **Install**. Then
-   start the game as usual.
+Run `MW4Mercs-ModernizationPatch-Setup.exe`, check the game folder, and
+click **Install** or **Update**. Setup downloads and verifies the optional
+HD content you select. Updates reuse unchanged files.
+
+For offline installs, put the movie pack, `mw4patch-manifest.ini` and
+`textures\` folder beside Setup. See the [latest release notes](https://github.com/BaakWu/Mech4MercsModernization/releases/latest)
+for download links.
 
 ---
 
@@ -31,9 +28,6 @@ It makes the original game launch and play correctly on modern Windows and
 adds a few optional quality-of-life features, without replacing the engine or
 shipping game files. It has not yet been tested with MekTek AntiHack or in
 multiplayer.
-
-> **Status:** releases are on the GitHub Releases page as a GUI installer,
-> `MW4Mercs-ModernizationPatch-Setup-<version>.exe`.
 
 ## Why this exists
 
@@ -172,7 +166,7 @@ not a visual overhaul.
 
 ## Installing
 
-Run `MW4Mercs-ModernizationPatch-Setup-<version>.exe`:
+Run `MW4Mercs-ModernizationPatch-Setup.exe`.
 
 1. It finds the game folder (or use Browse) and checks that it is
    MechWarrior 4: Mercenaries 3.1c.
@@ -205,7 +199,7 @@ the copy taken at install, so settings changed since then are lost.
 Build the installer with:
 
 ```powershell
-pwsh ./tools/New-Mw4Release.ps1     # dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe
+pwsh ./tools/New-Mw4Release.ps1     # dist\MW4Mercs-ModernizationPatch-Setup.exe
                                      # and dist\mw4patch-manifest.ini (the download manifest)
 # with the texture objects staged too (the packs are built locally, tools/hdtextures):
 pwsh ./tools/New-Mw4Release.ps1 -TexturePack <pack folder> -NormalMaps <normal maps folder>

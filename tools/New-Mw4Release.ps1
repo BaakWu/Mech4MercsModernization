@@ -17,7 +17,8 @@ param(
 )
 
 # Builds the release: the GUI installer with the hook embedded.
-#   dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe
+#   dist\MW4Mercs-ModernizationPatch-Setup.exe (GitHub release asset)
+#   dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe (regression and R2)
 # The version is kToolVersion in src\patcher\main.cpp (shown in the installer
 # window and written to the install record). Since 2026-12-11 the installer
 # is small (about 1 MB): the HD movies ship as one pack file next to it or
@@ -76,8 +77,9 @@ $out = if ($SetupOnly) {
 }
 Copy-Item $setup $out -Force
 
-Write-Host "Release: $out"
-Write-Host ("SHA-256: {0}" -f (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant())
+$setupHash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host "Installer: $out"
+Write-Host "SHA-256: $setupHash"
 foreach ($f in 'dinput.dll', 'ddraw.dll', 'mw4hook.ini') {
     Write-Host ('  {0}  {1} (embedded)' -f (Get-FileHash (Join-Path $repo "artifacts\hook\$f") -Algorithm SHA256).Hash.ToLowerInvariant(), $f)
 }
@@ -162,11 +164,20 @@ $manifestPath = Join-Path $dist 'mw4patch-manifest.ini'
 Set-Content -LiteralPath $manifestPath -Value ($manifest -join "`r`n") -Encoding ascii -NoNewline
 Add-Content -LiteralPath $manifestPath -Value "`r`n"
 
+# GitHub's /releases/latest/download/ URL needs the same asset name on every tag.
+# Stage the exact regression candidate only after checking the HD content.
+$githubSetup = Join-Path $dist 'MW4Mercs-ModernizationPatch-Setup.exe'
+Copy-Item -LiteralPath $out -Destination $githubSetup -Force
+if ((Get-FileHash -LiteralPath $githubSetup -Algorithm SHA256).Hash -ne $setupHash) {
+    throw 'GitHub installer differs from the versioned regression candidate.'
+}
+
 Write-Host ''
 Write-Host "Movies pack: $(Split-Path -Leaf $moviesPack)  id $moviesId  ($moviesCount movies, $([math]::Round($moviesBytes / 1MB)) MB)"
 Write-Host "Textures:    $($texKeys['textures.count']) file(s), $($uniqueShas.Count) object(s) in dist\textures, digest $($texKeys['textures.digest'])"
 Write-Host "Manifest:    $manifestPath"
 Write-Host ''
-Write-Host 'Next: tools\Publish-Mw4Release.ps1 uploads these to the release host'
+Write-Host "GitHub release asset for v$version (after testing and approval): $githubSetup"
+Write-Host 'tools\Publish-Mw4Release.ps1 uploads the versioned installer and HD content to the release host'
 Write-Host '(rclone skips objects that are already there, so a minor patch only'
 Write-Host 'uploads the Setup exe, the manifest and whatever content changed).'

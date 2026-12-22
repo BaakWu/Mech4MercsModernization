@@ -146,6 +146,7 @@ Write-Host "  https://dl.baakwu.com/MW4Mercs-ModernizationPatch-Setup-$Version.e
 Write-Host "  https://dl.baakwu.com/mw4patch-manifest.ini (the installer reads this)"
 Write-Host ''
 Write-Host 'Site copy for https://baakwu.com/Mech4MercsModernization/:'
-Write-Host "  Download $Version (1 MB). On a first install the installer itself"
+Write-Host '  [Download the latest installer](https://github.com/BaakWu/Mech4MercsModernization/releases/latest/download/MW4Mercs-ModernizationPatch-Setup.exe) (1.3 MB).'
+Write-Host '  On a first install the installer itself'
 Write-Host '  fetches the HD movies (about 270 MB) and, ticked, the upscaled'
 Write-Host '  textures (about 8.5 GB); an update takes only what changed.'

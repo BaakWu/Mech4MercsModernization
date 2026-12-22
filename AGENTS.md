@@ -66,7 +66,7 @@ Rebirth. The product is a runtime patch that:
   byte pattern; anything else leaves the game untouched)
 
 The release artifact is a **GUI installer**,
-`MW4Mercs-ModernizationPatch-Setup-<version>.exe` (built by
+`MW4Mercs-ModernizationPatch-Setup.exe` (built by
 `tools/New-Mw4Release.ps1` from `src/patcher/` with `MW4PATCH_GUI`). It finds
 or asks for the game folder, verifies 3.1c, and installs:
 
@@ -108,6 +108,9 @@ uninstalls back to a folder that matches the full 3.1c manifest.
 The product name is **MechWarrior 4 Mercenaries Modernization Patch**. GitHub
 releases are titled `MechWarrior 4 Mercenaries Modernization Patch (x.y.z)`
 with tag `vx.y.z` (2026-11-17: "Windowed Patch" retired; past titles renamed).
+Attach only `dist\MW4Mercs-ModernizationPatch-Setup.exe` to each new
+GitHub release so the website's `releases/latest/download/` link stays
+valid. The versioned copy is for regression testing and R2.
 
 ## 2. Supported baseline
 
@@ -417,7 +420,7 @@ AntiHack.
 A **runtime hook** shipped in a GUI installer:
 
 ```text
-MW4Mercs-ModernizationPatch-Setup-<version>.exe   (src/patcher, MW4PATCH_GUI)
+MW4Mercs-ModernizationPatch-Setup.exe   (src/patcher, MW4PATCH_GUI)
   - verifies the 3.1c build and core files
   - installs dinput.dll, ddraw.dll, mw4hook.ini (embedded), optional MW5 controls
   - backs up options.ini / shortcut / conflicting files, writes an install record
@@ -459,7 +462,7 @@ dinput.dll / ddraw.dll          native runtime hook
 | `templates/options.ini` | Known-good configuration template |
 | `src/hook/` | Native dinput proxy and window/resolution hooks |
 | `src/patcher/` | Installer: GUI release build and command-line `mw4patch.exe` |
-| `tools/New-Mw4Release.ps1` | Builds the release installer (`dist\MW4Mercs-ModernizationPatch-Setup-<version>.exe`, about 1.3 MB: no HD content is embedded) and writes `dist\mw4patch-manifest.ini` from the packs it finds in `dist\` |
+| `tools/New-Mw4Release.ps1` | Builds the GitHub installer (`dist\MW4Mercs-ModernizationPatch-Setup.exe`), its identical versioned copy and `dist\mw4patch-manifest.ini` from the packs it finds in `dist\` |
 | `tools/New-Mw4MoviesPack.ps1` | Builds the movies pack (`dist\MW4Mercs-ModernizationPatch-Movies-<pack>.mw4mov`, about 266 MB) from `hd-movies\` (`mw4patch.exe moviespack`); the installer installs it from next to the Setup exe or downloads it (issue #52) |
 | `tools/New-Mw4TextureFiles.ps1` | Stages the release's texture objects (one per file, named by its SHA-256: `dist\textures\<sha>` + the `dist\manifest-textures.ini` fragment; re-staging compresses only what changed) from the approved pack (`tools/hdtextures/bundle_list.py`, `mw4patch.exe texfiles`) |
 | `tools/Publish-Mw4Release.ps1` | Uploads `dist\` to the Cloudflare R2 bucket that serves `dl.baakwu.com` with rclone (Setup exe, movies pack, `textures\` objects — only new or changed ones — immutable-cached, the manifest `no-store`; objects are never pruned; `-Prune` removes only flat-named files `dist\` no longer has, such as the old bundles) |
