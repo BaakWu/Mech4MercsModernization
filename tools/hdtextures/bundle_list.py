@@ -44,6 +44,9 @@ def pack_files(pack):
     for p in lines(os.path.join(pack, 'sigs.txt')):
         names.add(p[0])
     out = [(os.path.join(pack, n), n) for n in ('index.txt', 'camo.txt', 'sigs.txt')]
+    icons = os.path.join(pack, 'menu-icons.bin')
+    if os.path.isfile(icons):
+        out.append((icons, 'menu-icons.bin'))
     missing = []
     for n in sorted(names):
         src = os.path.join(pack, n)

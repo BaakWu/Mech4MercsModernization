@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MW4 Mercenaries · Thumbnail review</title>
+<style>
+*{box-sizing:border-box}
+body{color:#edf4f2;background:#0c1113;font:15px/1.45 "Segoe UI",sans-serif;margin:0}
+main{max-width:1340px;margin:auto;padding:28px 3vw 80px}
+h1{font-size:clamp(26px,4vw,42px);line-height:1.16;letter-spacing:-.04em;margin:.3em 0}
+header p{max-width:76ch;color:#aebdbe;margin:0}
+strong,small{font:600 12px/1.4 Consolas,monospace;letter-spacing:.09em;color:#ffc269}
+nav,fieldset,article header,.pair{display:flex;gap:8px;align-items:center}
+nav{position:sticky;top:0;background:#0c1113f7;flex-wrap:wrap;justify-content:space-between;
+    padding:18px 0;border-bottom:1px solid #314046;z-index:1}
+fieldset{border:0;padding:0;margin:0;flex-wrap:wrap}
+button,input{background:#192124;border:1px solid #39474b;border-radius:6px;padding:8px 13px;
+             color:#d9e6e5;font:inherit;cursor:pointer}
+button:hover{border-color:#ffbe67}
+button[aria-pressed=true]{color:#17150e;background:#ffc269;border-color:#ffc269;font-weight:600}
+input{cursor:text;width:116px}
+input::placeholder{color:#9daeb1}
+#summary{color:#aebdbe;min-height:22px}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,var(--card)),1fr));gap:16px}
+article{background:#121a1d;border:1px solid #2b383c;border-radius:8px;overflow:hidden}
+article header{padding:12px 16px;justify-content:space-between;background:#1a2428}
+.pair{align-items:flex-start;gap:0;padding:14px 0 18px}
+figure{margin:0;width:50%;text-align:center}
+figure+figure{border-left:1px solid #29383d}
+figcaption{margin-bottom:12px;color:#a8b8ba;font-size:13px}
+figure+figure figcaption{color:#8cdbbb}
+img{max-width:96%;height:auto;vertical-align:middle}
+.stock{image-rendering:pixelated}
+body.blend .candidate{opacity:.6}
+.stack{display:inline-grid;max-width:96%;justify-items:center}
+.stack img{grid-area:1/1;max-width:100%}
+body:not(.blend) .stack .stock{visibility:hidden}
+details{color:#abbabc;padding:10px 0}
+summary{cursor:pointer}
+@media(max-width:640px){nav{position:static}button,input{font-size:13px;padding:7px}}
+</style>
+<main>
+<header>
+  <strong>MW4 MERCENARIES &nbsp; / &nbsp; LOCAL ART REVIEW</strong>
+  <h1>MechLab thumbnails</h1>
+  <p>Compare the original pixels with a 4× Real-ESRGAN preview. Look for changes to
+  faces, weapon codes and the fine green outlines. These previews are separate from the game.</p>
+</header>
+<nav aria-label="Preview controls">
+  <fieldset aria-label="Artwork">
+    <button data-group="sample">Highlights</button>
+    <button data-group="weapon">Weapons</button>
+    <button data-group="mech">’Mechs</button>
+    <button data-group="personnel">Pilots</button>
+  </fieldset>
+  <fieldset aria-label="Display size">
+    <button data-scale="2">2×</button><button data-scale="4">4×</button>
+    <button id="blend" aria-pressed="false">60% AI mix</button>
+    <input type="search" placeholder="Asset ID" aria-label="Filter by numeric asset ID">
+  </fieldset>
+</nav>
+<p id="summary" role="status"></p>
+<section aria-label="Comparisons"></section>
+<details><summary>How to read the comparisons</summary>
+  <p>2× approximates the size of a cell at 1600 × 1200. The left side uses nearest-neighbour
+  magnification to show the source pixels. The preview preserves the original alpha mask
+  and restores local colour. The optional mix puts the preview over the original at 60%
+  opacity for a more conservative comparison. Neither view simulates the game’s final display filter.</p>
+  <p>Each preview is reduced to its original dimensions for a colour check. A mean absolute
+  RGB error above 6 out of 255 triggers a stock fallback. This check cannot establish
+  facial identity or legibility, so those still need visual review.</p>
+</details>
+</main>
+<script>
+const items = /*ICON_DATA*/[];
+const names = {weapon:'Weapon',mech:'’Mech',personnel:'Pilot'};
+const picks = ['weapon_0','mech_6','personnel_0','weapon_1','mech_3','personnel_2',
+               'weapon_3','mech_31','personnel_3','weapon_6','mech_19','personnel_1'];
+const cards = document.querySelector('section'), search = document.querySelector('input');
+const blend = document.querySelector('#blend');
+let group = 'sample', scale = 4;
+if(items.every(i=>i.group==='weapon')){
+  group='weapon';
+  document.querySelector('nav fieldset').style.display='none';
+  document.querySelector('h1').textContent='Weapon thumbnails';
+  document.querySelector('header p').textContent='Compare the original icons with a stronger 4× Real-ESRGAN upscale. Check the symbols, codes and frame edges.';
+}
+function show() {
+  document.querySelectorAll('[data-group]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.group===group));
+  document.querySelectorAll('[data-scale]').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.scale===scale));
+  const rows = (group==='sample' ? picks.map(k=>items.find(i=>i.key===k)).filter(Boolean)
+    : items.filter(i=>i.group===group)).filter(i=>String(i.number).includes(search.value.trim()));
+  document.querySelector('#summary').textContent = rows.length+' of '+items.length+' assets  ·  '+
+    scale+'× display  ·  '+(document.body.classList.contains('blend')?'60% preview over original':'Full preview');
+  cards.style.setProperty('--card', (scale===4 ? 510 : 270)+'px');
+  cards.replaceChildren();
+  for (const item of rows) {
+    const card=document.createElement('article'), file=item.key+'.png';
+    const label=names[item.group]+' '+item.number+(item.key.startsWith('mp_')?' · MekPak':'');
+    const width=item.width*scale;
+    const base='<img class="stock" width="'+width+'" src="original/'+file+'" alt="'+label+' original">';
+    card.innerHTML='<header><b>'+label+'</b><small>'+item.width+' × '+item.height+'</small></header>'+
+      '<div class="pair"><figure><figcaption>Original</figcaption>'+base+'</figure>'+
+      '<figure><figcaption>'+(item.fallback?'Stock fallback':'AI preview')+'</figcaption>'+
+      '<span class="stack">'+base+'<img class="candidate" width="'+width+'" src="preview/'+file+
+      '" alt="'+label+' preview"></span></figure></div>';
+    card.title=item.source+' · Mean error '+item.error;
+    cards.append(card);
+  }
+}
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>{
+  if(b.dataset.group){group=b.dataset.group;search.value=''}
+  if(b.dataset.scale)scale=+b.dataset.scale;
+  if(b===blend)b.setAttribute('aria-pressed',document.body.classList.toggle('blend'));
+  show();if(b!==blend)window.scrollTo(0,0);
+});
+search.oninput=show;
+show();
+</script>
+</html>

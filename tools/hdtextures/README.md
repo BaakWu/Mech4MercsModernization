@@ -11,6 +11,42 @@ Needs Python 3 with `numpy` and `Pillow`,
 (v0.2.5.0; `REALESRGAN_DIR`, default `C:\tools\realesrgan-ncnn-vulkan`) and
 DirectXTex `texconv.exe` (`TEXCONV`, or `--texconv`). Both use the GPU.
 
+### Local menu previews (#189)
+
+With Python 3.11 or newer, Pillow, NumPy and Real-ESRGAN, run either
+command with a new output directory. Open its `index.html` locally.
+
+```text
+python tools\hdtextures\menu_icons.py "<game dir>" artifacts\menu-review
+python tools\hdtextures\menu_icons.py "<game dir>" artifacts\weapon-review --strong-weapons
+```
+
+The second command runs only the weapon tiles through the 4x line-art
+model with flip and rotation averaging. It preserves bitmap codes and
+alpha, then adjusts color correction per icon to keep the mean shrink
+error at or below 6/255. Check symbol shapes visually as well.
+Both commands read the original 3.1c archive and write local previews.
+They leave the installed game and texture pack untouched.
+
+### Approved menu thumbnails (#189)
+
+Use the reviewed v4 PNGs and their `selection.json` together. The previews
+above do not reconstruct the approved portrait edits or weapon blend.
+
+```text
+python tools\hdtextures\menu_pack.py "<game dir>\RESOURCE\props.mw4" artifacts\menu189-icons\remastered-preview-v4 "<pack>\menu-icons.bin"
+```
+
+The builder checks both source and PNG SHA-256 values, dimensions and
+alpha masks, then writes 272 unique BGRA images for 277 entries. The
+index includes the GameOS 4-bit channel conversion and signatures for
+clipped list items. Keep all artwork, selections and packs local.
+`bundle_list.py` includes this optional file when staging the HD texture
+set. The existing installer verifies it and tracks it for uninstall.
+Ctrl+F10 switches all three lists with the rest of Remastered.
+
+### Texture pack build
+
 ```text
 python tools\hdtextures\build.py extract "<game dir>" hd-textures-work
 python tools\hdtextures\build.py prepare hd-textures-work
