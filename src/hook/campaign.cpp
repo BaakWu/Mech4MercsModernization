@@ -7,7 +7,8 @@
 // tonnage (slots 0-3 = first lance, 4-7 = second lance, walked up to
 // NumLancemates) and the launch. The records are found with one lookup,
 // CampaignMissionById (3.1c 0x0059A960: walk the campaign's mission list for
-// record+0x38 == id). Checkmate keeps its original three lancemates.
+// record+0x38 == id). Checkmate and Hesperus 2 - Escort keep their original
+// three lancemates (the Escort briefing makes it a one-lance mission).
 // Instant Action has a separate definition with seven already set by
 // shellscript.cpp, even when campaign expansion is off.
 #include "hook.h"
@@ -30,12 +31,16 @@ unsigned char* __fastcall Hook_MissionById(void* campaign, void* /*edx*/, int id
         int& lancemates = *reinterpret_cast<int*>(record + kRecordLancemates);
         // Checkmate's campaign record has three slots. Its separate
         // Instant Action record already has seven. Preserve both.
-        if (id == kCheckmate) {
+        // Hesperus 2 - Escort (owner decision 2026-12-22): the briefing makes
+        // it a one-lance mission, so the campaign keeps its three slots too;
+        // Instant Action still allows the full company.
+        if (id == kCheckmate || id == kHesperusEscort) {
             if (GetConfig().debug_automation) {
-                static int last_count = -1;
-                if (lancemates != last_count) {
-                    Log("campaign: Checkmate keeps %d lancemates\n", lancemates);
-                    last_count = lancemates;
+                static int last_kept[2] = {-1, -1};
+                int& last = last_kept[id == kCheckmate ? 0 : 1];
+                if (lancemates != last) {
+                    Log("campaign: mission %d keeps %d lancemates\n", id, lancemates);
+                    last = lancemates;
                 }
             }
             return record;

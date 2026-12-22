@@ -165,6 +165,9 @@ bool GyroAimEnabled();
 // The counts in mission definitions exclude the player.
 constexpr int kFullCompany = 7;
 constexpr int kCheckmate = 31352;
+// Hesperus 2 - Escort (hesp01_escort): the briefing makes it a one-lance
+// mission, so the full-company option leaves its three slots alone too.
+constexpr int kHesperusEscort = 31334;
 
 bool InstallCampaignHooks();
 bool SoloMissionPlayMap(int row);

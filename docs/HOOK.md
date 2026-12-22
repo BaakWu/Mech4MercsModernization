@@ -1264,6 +1264,9 @@ those lancemates drop at the mission's `SecondaryLanceStart` drop zone. Every
 campaign mission already has that drop zone; MekTek's own campaign uses it
 for its two-lance missions. Solo missions stay solo. Tharkad - Checkmate
 keeps the campaign's three lancemate slots, for four 'Mechs with the player.
+So does Hesperus 2 - Escort (owner decision 2026-12-22): its briefing makes
+it a one-lance mission, so the campaign keeps its three slots; Mission Play
+still allows the full company there.
 
 Each campaign mission has a record built from the campaign definition's
 `NumLancemates` key (compiled at 3.1c `0x0059AEB6`); the count is at
@@ -1279,8 +1282,9 @@ Each campaign mission has a record built from the campaign definition's
 All of them get the record from one lookup, `CampaignMissionById`
 (`0x0059A960`: walk the campaign's mission list for `record+0x38 == id`). The
 hook detours its first 7 bytes (`mov ecx,[ecx+10h]; mov edx,[esp+4]`),
-lets it run, and raises a count of 1-6 to 7, except for Checkmate (id
-31352). The lookup leaves Checkmate's count alone in both modes. All four
+lets it run, and raises a count of 1-6 to 7, except for Checkmate (id 31352)
+and Hesperus 2 - Escort (id 31334). The lookup leaves both counts alone in
+both modes. All four
 campaign definitions specify three, while Mission Play supplies seven in
 its own record. Saves and the archive on disk are unchanged.
 
