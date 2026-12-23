@@ -72,15 +72,13 @@ void Resolve() {
         return;
     }
     wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (slash) {
-        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"ddraw.dll");
-        HMODULE ddraw = GetModuleHandleW(path);
-        if (ddraw) {
-            g_rect = reinterpret_cast<MovieRect_t>(GetProcAddress(ddraw, "Mw4MovieRect"));
-            g_event = reinterpret_cast<MovieEvent_t>(GetProcAddress(ddraw, "Mw4MovieEvent"));
-        }
+    if (!GameFilePath(path, MAX_PATH, L"ddraw.dll")) {
+        return;
+    }
+    HMODULE ddraw = GetModuleHandleW(path);
+    if (ddraw) {
+        g_rect = reinterpret_cast<MovieRect_t>(GetProcAddress(ddraw, "Mw4MovieRect"));
+        g_event = reinterpret_cast<MovieEvent_t>(GetProcAddress(ddraw, "Mw4MovieEvent"));
     }
 }
 
@@ -134,6 +132,7 @@ HRESULT __stdcall Hook_SampleTimes(void* sample, LONGLONG* start, LONGLONG* end,
     const HRESULT hr = g_sample_times(sample, start, end, current);
     if (SUCCEEDED(hr) && sample) {
         void* stream = nullptr;
+        EnterCriticalSection(&g_lock);
         for (const SampleStream& s : g_samples) {
             if (s.sample == sample) {
                 stream = s.stream;
@@ -145,6 +144,7 @@ HRESULT __stdcall Hook_SampleTimes(void* sample, LONGLONG* start, LONGLONG* end,
             g_samples[g_sample_next] = {sample, stream};
             g_sample_next = (g_sample_next + 1) % 32;
         }
+        LeaveCriticalSection(&g_lock);
         if (stream) {
             const LONGLONG t = current ? *current : (start ? *start : -1);
             Send(3, stream, nullptr, t);
@@ -186,12 +186,14 @@ void __fastcall Hook_VideoDtor(void* self, void*) {
             break;
         }
     }
-    LeaveCriticalSection(&g_lock);
-    for (SampleStream& s : g_samples) {
-        if (s.stream && s.stream == stream) {
-            s = {nullptr, nullptr};
+    if (stream) {
+        for (SampleStream& s : g_samples) {
+            if (s.stream == stream) {
+                s = {nullptr, nullptr};
+            }
         }
     }
+    LeaveCriticalSection(&g_lock);
     g_video_dtor(self);
     if (stream) {
         Send(5, stream, nullptr, 0);  // closed
@@ -206,6 +208,9 @@ HRESULT __stdcall Hook_MovieBlt(void* dest, RECT* dest_rect, void* src, RECT* sr
         return hr;
     }
     void* stream = nullptr;
+    float r[8] = {};
+    bool changed = false;
+    EnterCriticalSection(&g_lock);
     Video* video = nullptr;
     int w = 0, h = 0;
     for (Video& v : g_videos) {
@@ -218,22 +223,35 @@ HRESULT __stdcall Hook_MovieBlt(void* dest, RECT* dest_rect, void* src, RECT* sr
             break;
         }
     }
-    if (!stream || w <= 0 || h <= 0) {
+    if (stream && video && w > 0 && h > 0) {
+        r[0] = static_cast<float>(dest_rect->left);
+        r[1] = static_cast<float>(dest_rect->top);
+        r[2] = static_cast<float>(dest_rect->right);
+        r[3] = static_cast<float>(dest_rect->bottom);
+        r[4] = 0.0f;
+        r[5] = 0.0f;
+        r[6] = 1.0f;
+        r[7] = 1.0f;
+        if (src_rect) {
+            r[4] = static_cast<float>(src_rect->left) / w;
+            r[5] = static_cast<float>(src_rect->top) / h;
+            r[6] = static_cast<float>(src_rect->right) / w;
+            r[7] = static_cast<float>(src_rect->bottom) / h;
+        }
+        changed = memcmp(video->logged, r, sizeof(r)) != 0;
+        if (changed) {
+            memcpy(video->logged, r, sizeof(r));
+        }
+    } else {
+        stream = nullptr;
+    }
+    LeaveCriticalSection(&g_lock);
+    if (!stream) {
         return hr;
     }
-    float r[8] = {static_cast<float>(dest_rect->left), static_cast<float>(dest_rect->top),
-                  static_cast<float>(dest_rect->right), static_cast<float>(dest_rect->bottom),
-                  0.0f, 0.0f, 1.0f, 1.0f};
-    if (src_rect) {
-        r[4] = static_cast<float>(src_rect->left) / w;
-        r[5] = static_cast<float>(src_rect->top) / h;
-        r[6] = static_cast<float>(src_rect->right) / w;
-        r[7] = static_cast<float>(src_rect->bottom) / h;
-    }
-    if (memcmp(video->logged, r, sizeof(r)) != 0) {
+    if (changed) {
         Log("movie: blt %p at %.0f,%.0f-%.0f,%.0f part %.3f,%.3f-%.3f,%.3f\n", stream, r[0], r[1],
             r[2], r[3], r[4], r[5], r[6], r[7]);
-        memcpy(video->logged, r, sizeof(r));
     }
     Resolve();
     if (g_rect) {
@@ -259,59 +277,75 @@ void MovieDraw(const void* vertices, int count, const DWORD* states) {
     }
     DWORD texture = 0;
     void* stream = nullptr;
-    Video* video = nullptr;
+    float r[8] = {};
+    bool changed = false;
+    int state_index = -1;
+    EnterCriticalSection(&g_lock);
     for (Video& v : g_videos) {
         if (v.obj && v.texture && (v.texture == states[0] || v.texture == states[1])) {
-            static int logged_index = -1;
-            const int index = v.texture == states[0] ? 0 : 1;
-            if (index != logged_index) {
-                Log("movie: texture state index %d\n", index);
-                logged_index = index;
-            }
             texture = v.texture;
             stream = v.stream;
-            video = &v;
+            state_index = v.texture == states[0] ? 0 : 1;
+            const GosVertex* gv = static_cast<const GosVertex*>(vertices);
+            r[0] = gv[0].x;
+            r[1] = gv[0].y;
+            r[2] = gv[0].x;
+            r[3] = gv[0].y;
+            r[4] = gv[0].u;
+            r[5] = gv[0].v;
+            r[6] = gv[0].u;
+            r[7] = gv[0].v;
+            for (int i = 1; i < count; ++i) {
+                r[0] = gv[i].x < r[0] ? gv[i].x : r[0];
+                r[1] = gv[i].y < r[1] ? gv[i].y : r[1];
+                r[2] = gv[i].x > r[2] ? gv[i].x : r[2];
+                r[3] = gv[i].y > r[3] ? gv[i].y : r[3];
+                r[4] = gv[i].u < r[4] ? gv[i].u : r[4];
+                r[5] = gv[i].v < r[5] ? gv[i].v : r[5];
+                r[6] = gv[i].u > r[6] ? gv[i].u : r[6];
+                r[7] = gv[i].v > r[7] ? gv[i].v : r[7];
+            }
+            // Texture coordinates -> fractions of the movie: the movie fills
+            // the top left of a power-of-two texture (268x176 in 512x256).
+            const unsigned char* obj = static_cast<const unsigned char*>(v.obj);
+            const int mw = *reinterpret_cast<const int*>(obj + 0xB8);
+            const int mh = *reinterpret_cast<const int*>(obj + 0xBC);
+            if (mw <= 0 || mh <= 0) {
+                stream = nullptr;
+                break;
+            }
+            int tw = 1, th = 1;
+            while (tw < mw) {
+                tw <<= 1;
+            }
+            while (th < mh) {
+                th <<= 1;
+            }
+            r[4] *= static_cast<float>(tw) / mw;
+            r[6] *= static_cast<float>(tw) / mw;
+            r[5] *= static_cast<float>(th) / mh;
+            r[7] *= static_cast<float>(th) / mh;
+            changed = memcmp(v.logged, r, sizeof(r)) != 0;
+            if (changed) {
+                memcpy(v.logged, r, sizeof(r));
+            }
             break;
         }
     }
+    LeaveCriticalSection(&g_lock);
     if (!stream) {
         return;
     }
-    const GosVertex* v = static_cast<const GosVertex*>(vertices);
-    float r[8] = {v[0].x, v[0].y, v[0].x, v[0].y, v[0].u, v[0].v, v[0].u, v[0].v};
-    for (int i = 1; i < count; ++i) {
-        r[0] = v[i].x < r[0] ? v[i].x : r[0];
-        r[1] = v[i].y < r[1] ? v[i].y : r[1];
-        r[2] = v[i].x > r[2] ? v[i].x : r[2];
-        r[3] = v[i].y > r[3] ? v[i].y : r[3];
-        r[4] = v[i].u < r[4] ? v[i].u : r[4];
-        r[5] = v[i].v < r[5] ? v[i].v : r[5];
-        r[6] = v[i].u > r[6] ? v[i].u : r[6];
-        r[7] = v[i].v > r[7] ? v[i].v : r[7];
+    if (state_index >= 0) {
+        static int logged_index = -1;
+        if (state_index != logged_index) {
+            Log("movie: texture state index %d\n", state_index);
+            logged_index = state_index;
+        }
     }
-    // Texture coordinates -> fractions of the movie: the movie fills the top
-    // left of a power-of-two texture (268x176 in 512x256).
-    const unsigned char* obj = static_cast<const unsigned char*>(video->obj);
-    const int mw = *reinterpret_cast<const int*>(obj + 0xB8);
-    const int mh = *reinterpret_cast<const int*>(obj + 0xBC);
-    if (mw <= 0 || mh <= 0) {
-        return;
-    }
-    int tw = 1, th = 1;
-    while (tw < mw) {
-        tw <<= 1;
-    }
-    while (th < mh) {
-        th <<= 1;
-    }
-    r[4] *= static_cast<float>(tw) / mw;
-    r[6] *= static_cast<float>(tw) / mw;
-    r[5] *= static_cast<float>(th) / mh;
-    r[7] *= static_cast<float>(th) / mh;
-    if (memcmp(video->logged, r, sizeof(r)) != 0) {
+    if (changed) {
         Log("movie: draw %p tex %lu verts %d at %.1f,%.1f-%.1f,%.1f part %.3f,%.3f-%.3f,%.3f\n",
             stream, texture, count, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-        memcpy(video->logged, r, sizeof(r));
     }
     Resolve();
     if (g_rect) {

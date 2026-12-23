@@ -69,13 +69,10 @@ struct MouseMotion {
 
 std::wstring GameDirFile(const wchar_t* name) {
     wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (!slash) {
+    if (!GameFilePath(path, MAX_PATH, name)) {
         return L"";
     }
-    slash[1] = L'\0';
-    return std::wstring(path) + name;
+    return path;
 }
 
 bool ClientOrigin(POINT* origin, SIZE* size) {
@@ -246,6 +243,15 @@ void Execute(const std::string& line) {
             const LPARAM down = 1 | (0x1C << 16) | (1 << 29);
             PostMessageA(hwnd, WM_SYSKEYDOWN, VK_RETURN, down);
             PostMessageA(hwnd, WM_SYSKEYUP, VK_RETURN, down | 0xC0000000);
+        }
+        Sleep(300);
+    } else if (_stricmp(verb, "maximize") == 0) {
+        // Same WM_SYSCOMMAND/SC_MAXIMIZE the title bar sends, but from inside
+        // the game process so it is not blocked by UIPI when the game runs at
+        // a higher integrity level than the test script.
+        HWND hwnd = MainWindow();
+        if (hwnd) {
+            PostMessageA(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
         }
         Sleep(300);
     } else if (_stricmp(verb, "movewin") == 0) {

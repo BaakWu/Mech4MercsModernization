@@ -101,10 +101,8 @@ void* g_trampoline[2] = {};
 const wchar_t* RecordsPath() {
     static wchar_t path[MAX_PATH] = {};
     if (!path[0]) {
-        DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-        if (slash) {
-            wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook-pilots.ini");
+        if (!GameFilePath(path, MAX_PATH, L"mw4hook-pilots.ini")) {
+            path[0] = L'\0';
         }
     }
     return path;

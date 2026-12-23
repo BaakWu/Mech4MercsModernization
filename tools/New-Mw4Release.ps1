@@ -126,16 +126,32 @@ $texRows = @(Get-Content -LiteralPath $fragment | Where-Object { $_ -ne '' -and 
 $texKeys = @{}
 foreach ($row in $texRows) {
     $eq = $row.IndexOf('=')
-    if ($eq -gt 0) { $texKeys[$row.Substring(0, $eq)] = $row.Substring($eq + 1) }
+    if ($eq -le 0) { throw "Invalid texture fragment line: $row" }
+    $key = $row.Substring(0, $eq)
+    if ($texKeys.ContainsKey($key)) { throw "Duplicate texture fragment key: $key" }
+    if ($key -notmatch '^(textures\.(count|bytes|download|digest)|tex\.\d+)$') {
+        throw "Unexpected texture fragment key: $key"
+    }
+    $texKeys[$key] = $row.Substring($eq + 1)
 }
-if (-not $texKeys['textures.digest'] -or -not $texKeys['textures.count']) {
+if ($texKeys['textures.digest'] -notmatch '^[0-9a-f]{64}$' -or $texKeys['textures.count'] -notmatch '^[0-9]+$') {
     throw "The texture fragment is not complete: $fragment"
 }
-# Every sha the fragment names must have its object in dist\textures.
+$texCount = [int]$texKeys['textures.count']
+# Every row must be valid, and every sha it names must have its object in dist\textures.
+$rowsSeen = @{}
 $uniqueShas = @{}
 foreach ($row in $texRows) {
-    if ($row -match '^tex\.\d+=.*\|([0-9a-f]{64})$') { $uniqueShas[$Matches[1]] = $true }
+    if ($row -notmatch '^tex\.') { continue }
+    if ($row -notmatch '^(tex\.(\d+))=mw4patch-hd-(textures|normals)/[^|]+\|[0-9]+\|([0-9a-f]{64})$') {
+        throw "Invalid texture fragment row: $row"
+    }
+    $rowIndex = [int]$Matches[2]
+    if ($rowIndex -lt 1 -or $rowIndex -gt $texCount) { throw "Texture fragment row index out of range: $row" }
+    $rowsSeen[$rowIndex] = $true
+    $uniqueShas[$Matches[4]] = $true
 }
+if ($rowsSeen.Count -ne $texCount) { throw "The texture fragment lists $($rowsSeen.Count) rows, textures.count is $texCount" }
 if ($uniqueShas.Count -eq 0) { throw "The texture fragment lists no files: $fragment" }
 $objectNames = @{}
 foreach ($o in @(Get-ChildItem -LiteralPath (Join-Path $dist 'textures') -File -ErrorAction SilentlyContinue)) {

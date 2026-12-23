@@ -13,6 +13,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <wincrypt.h>
@@ -41,7 +43,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"3.3.1";
+constexpr const wchar_t* kToolVersion = L"3.3.2";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -79,6 +81,10 @@ constexpr const wchar_t* kTexDirName = L"mw4patch-hd-textures";
 constexpr const wchar_t* kNormalDirName = L"mw4patch-hd-normals";
 // The files the bundles installed, one per line (uninstall removes them).
 constexpr const wchar_t* kTexListName = L"mw4patch-textures.txt";
+// The expected SHA-256 of each listed file ("path|sha256"), kept separate so
+// mw4patch-textures.txt stays the simple one-path-per-line file tests/tools
+// already read.
+constexpr const wchar_t* kTexHashesName = L"mw4patch-textures.sha256";
 // The packs are named by their own content version, not the patch version:
 // unchanged content keeps the same file name and URL, so it is uploaded once
 // (owner decision 2026-12-11). The installer accepts any pack version next
@@ -91,6 +97,20 @@ constexpr const wchar_t* kMoviePackPrefix = L"MW4Mercs-ModernizationPatch-Movies
 // their hashes, so a content update needs no new installer.
 constexpr const wchar_t* kDownloadHost = L"dl.baakwu.com";
 constexpr const wchar_t* kManifestUrl = L"https://dl.baakwu.com/mw4patch-manifest.ini";
+// Upper bounds for a single texture object/file. The current approved pack's
+// largest object is ~18 MB and largest installed file ~50 MB; 256 MB leaves
+// room for larger future art without letting a corrupt header allocate 2 GB.
+constexpr uint64_t kMaxTexObjectBytes = 256ull << 20;
+constexpr uint64_t kMaxTexInstalledBytes = 256ull << 20;
+
+// One texture file of the manifest: its path relative to the game folder
+// (only under the two texture folders, '/'), its SHA-256 — which is also its
+// object name — and its installed size.
+struct TexFile {
+    std::string path;
+    std::string sha256;
+    uint64_t size = 0;
+};
 
 // ---------------------------------------------------------------------------
 // Console and string helpers
@@ -174,6 +194,117 @@ std::string ToLowerAscii(const std::string& input) {
         }
     }
     return result;
+}
+
+bool IsHexSha256(const std::string& value) {
+    if (value.size() != 64) {
+        return false;
+    }
+    for (char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// One file name inside a patch-owned folder (no separators, no "."/"..").
+bool SafeFileComponent(const std::string& name) {
+    if (name.empty() || name.size() > 200 || name == "." || name == "..") {
+        return false;
+    }
+    for (char c : name) {
+        if (static_cast<unsigned char>(c) < 0x20 || c == '/' || c == '\\' || c == ':' ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            return false;
+        }
+    }
+    return name.back() != ' ' && name.back() != '.';
+}
+
+bool IsProcessElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD size = sizeof(elevation);
+    const bool ok = GetTokenInformation(token, TokenElevation, &elevation, size, &size) &&
+                    elevation.TokenIsElevated != 0;
+    CloseHandle(token);
+    return ok;
+}
+
+// Starts |exe| with the token of the desktop shell (usually Explorer), so an
+// installer that was restarted as administrator does not launch the game
+// elevated. Sets __COMPAT_LAYER=RunAsInvoker only if the game executable's
+// requireAdministrator manifest would otherwise reject the medium token.
+bool StartAsShellUser(const std::wstring& exe, const std::wstring& arguments,
+                      const std::wstring& dir, DWORD* error_out) {
+    if (error_out) {
+        *error_out = 0;
+    }
+    HWND shell = GetShellWindow();
+    DWORD shell_pid = 0;
+    if (shell) {
+        GetWindowThreadProcessId(shell, &shell_pid);
+    }
+    if (!shell_pid) {
+        if (error_out) *error_out = ERROR_NOT_FOUND;
+        return false;
+    }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell_pid);
+    HANDLE token = nullptr;
+    HANDLE primary = nullptr;
+    bool ok = false;
+    if (process &&
+        OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &token) &&
+        DuplicateTokenEx(token, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary,
+                         &primary)) {
+        std::wstring command = L"\"" + exe + L"\"";
+        if (!arguments.empty()) {
+            command += L" " + arguments;
+        }
+        auto run = [&](bool compat_layer, DWORD* last_error) -> bool {
+            wchar_t old_value[128] = {};
+            const bool had_old = compat_layer &&
+                                 GetEnvironmentVariableW(L"__COMPAT_LAYER", old_value, 128) != 0;
+            if (compat_layer) {
+                SetEnvironmentVariableW(L"__COMPAT_LAYER", L"RunAsInvoker");
+            }
+            std::vector<wchar_t> mutable_command(command.begin(), command.end());
+            mutable_command.push_back(L'\0');
+            STARTUPINFOW startup{};
+            startup.cb = sizeof(startup);
+            PROCESS_INFORMATION pi{};
+            const BOOL started = CreateProcessWithTokenW(
+                primary, 0, exe.c_str(), mutable_command.data(), 0, nullptr, dir.c_str(),
+                &startup, &pi);
+            const DWORD err = started ? 0 : GetLastError();
+            if (compat_layer) {
+                SetEnvironmentVariableW(L"__COMPAT_LAYER", had_old ? old_value : nullptr);
+            }
+            if (started) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return true;
+            }
+            if (last_error) *last_error = err;
+            return false;
+        };
+        DWORD err = 0;
+        ok = run(false, &err);
+        if (!ok && err == ERROR_ELEVATION_REQUIRED) {
+            ok = run(true, &err);  // game exe asks for admin; start it medium
+        }
+        if (!ok && error_out) *error_out = err;
+    } else if (error_out) {
+        *error_out = GetLastError();
+    }
+    if (primary) CloseHandle(primary);
+    if (token) CloseHandle(token);
+    if (process) CloseHandle(process);
+    return ok;
 }
 
 std::wstring Utf8ToWide(const std::string& input) {
@@ -804,6 +935,7 @@ struct RollbackState {
     std::vector<std::wstring> moviesWritten;
     bool hdDirCreated = false;
     std::vector<std::wstring> texturesWritten;
+    std::vector<std::pair<std::wstring, std::wstring>> textureBackups;
 };
 
 // Sets the game's imagehlp.dll aside (see kImagehlpName). Returns true when
@@ -852,13 +984,26 @@ void Rollback(const std::wstring& install, const RollbackState& state) {
         RemoveDirectoryW(Join(install, kHdDirName).c_str());  // only when empty
     }
     if (!state.texturesWritten.empty()) {
+        std::map<std::wstring, std::wstring> backup_for;
+        for (const auto& pair : state.textureBackups) {
+            backup_for[pair.first] = pair.second;
+        }
         std::vector<std::wstring> dirs;
         for (const std::wstring& file : state.texturesWritten) {
-            DeleteFileW(file.c_str());
+            const auto it = backup_for.find(file);
+            if (it != backup_for.end() && FileExists(it->second)) {
+                MoveFileExW(it->second.c_str(), file.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            } else {
+                DeleteFileW(file.c_str());
+            }
             const size_t slash = file.find_last_of(L'\\');
             if (slash != std::wstring::npos) {
                 dirs.push_back(file.substr(0, slash));
             }
+        }
+        for (const auto& pair : state.textureBackups) {
+            DeleteFileW(pair.second.c_str());  // already restored or stray
         }
         std::sort(dirs.begin(), dirs.end());
         dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
@@ -992,7 +1137,12 @@ void RemoveRecordedMovies(const std::wstring& install,
         if (pair.first.rfind("movie.", 0) != 0) {
             continue;
         }
-        const std::wstring path = Join(dir, Utf8ToWide(pair.first.substr(6)));
+        const std::string name = pair.first.substr(6);
+        if (!SafeFileComponent(name) || !IsHexSha256(pair.second)) {
+            PrintError(L"warning: ignoring invalid movie record entry\n");
+            continue;
+        }
+        const std::wstring path = Join(dir, Utf8ToWide(name));
         std::string actual;
         if (FileExists(path) && Sha256File(path, actual) && actual == pair.second &&
             DeleteFileW(path.c_str())) {
@@ -1233,11 +1383,18 @@ std::wstring FileNameOf(const std::wstring& path) {
 }
 
 bool WriteTextureList(const std::wstring& install, const std::string& id,
-                      const std::vector<std::wstring>& files) {
+                      const std::vector<TexFile>& files) {
     std::string text = "# MechWarrior 4 Mercenaries Modernization Patch: upscaled textures, set "
                        "digest " + id + "; uninstall removes these files\r\n";
-    for (const std::wstring& f : files) {
-        text += WideToUtf8(f) + "\r\n";
+    std::string hashes = "# SHA-256 of each installed upscaled texture file: path|sha256\r\n";
+    for (const TexFile& f : files) {
+        text += f.path + "\r\n";
+        hashes += f.path + "|" + f.sha256 + "\r\n";
+    }
+    // Write the hashes first: if either write fails, rollback removes files
+    // written this run and the old list stays in place.
+    if (!WriteFileAll(Join(install, kTexHashesName), hashes.data(), hashes.size())) {
+        return false;
     }
     return WriteFileAll(Join(install, kTexListName), text.data(), text.size());
 }
@@ -1252,10 +1409,41 @@ void RemoveListedTextures(const std::wstring& install,
     if (!ReadFileAll(list, data)) {
         return;
     }
+    // Expected hashes from the sidecar written since 3.3.2; old installs have
+    // no sidecar and keep the previous path-only removal behavior.
+    std::map<std::wstring, std::string> expected_hashes;
+    {
+        const std::wstring hashFile = Join(install, kTexHashesName);
+        std::vector<BYTE> hashData;
+        if (ReadFileAll(hashFile, hashData)) {
+            const std::string htext(hashData.begin(), hashData.end());
+            size_t hpos = 0;
+            while (hpos < htext.size()) {
+                size_t heol = htext.find('\n', hpos);
+                heol = heol == std::string::npos ? htext.size() : heol;
+                std::string hline = TrimAscii(htext.substr(hpos, heol - hpos));
+                hpos = heol + 1;
+                if (hline.empty() || hline[0] == '#') {
+                    continue;
+                }
+                const size_t bar = hline.find('|');
+                if (bar == std::string::npos) {
+                    continue;
+                }
+                std::string hpath = hline.substr(0, bar);
+                const std::string hsha = ToLowerAscii(hline.substr(bar + 1));
+                std::replace(hpath.begin(), hpath.end(), '\\', '/');
+                if (SafeTexPath(hpath) && IsHexSha256(hsha)) {
+                    expected_hashes[TexRelative(hpath)] = hsha;
+                }
+            }
+        }
+    }
     std::string text(data.begin(), data.end());
     std::vector<std::wstring> dirs;
     std::set<std::wstring> seen_dirs;
     int removed = 0;
+    int modified_kept = 0;
     size_t pos = 0;
     while (pos < text.size()) {
         size_t eol = text.find('\n', pos);
@@ -1273,7 +1461,19 @@ void RemoveListedTextures(const std::wstring& install,
         if (keep && keep->count(rel)) {
             continue;
         }
-        if (DeleteFileW(Join(install, rel).c_str())) {
+        const std::wstring target = Join(install, rel);
+        const auto expected = expected_hashes.find(rel);
+        if (expected != expected_hashes.end()) {
+            if (!FileExists(target)) {
+                continue;
+            }
+            std::string actual;
+            if (!Sha256File(target, actual) || actual != expected->second) {
+                ++modified_kept;  // the player changed this file: leave it alone
+                continue;
+            }
+        }
+        if (DeleteFileW(target.c_str())) {
             ++removed;
         }
         for (size_t s = rel.find_last_of(L'\\'); s != std::wstring::npos && s > 0;
@@ -1291,9 +1491,13 @@ void RemoveListedTextures(const std::wstring& install,
     }
     if (!keep) {
         DeleteFileW(list.c_str());
+        DeleteFileW(Join(install, kTexHashesName).c_str());
     }
     if (removed) {
         Print(L"Removed %d upscaled texture file(s)\n", removed);
+    }
+    if (modified_kept) {
+        Print(L"Kept %d modified upscaled texture file(s)\n", modified_kept);
     }
 }
 
@@ -1348,6 +1552,14 @@ bool ParseUrl(const std::wstring& url, Url* out) {
         out->host = url.substr(at, end - at);
     }
     out->path = slash == std::wstring::npos ? L"/" : url.substr(slash);
+    if (!out->secure) {
+        // Plain HTTP is only for local test servers; releases require HTTPS.
+        if (_wcsicmp(out->host.c_str(), L"localhost") != 0 &&
+            _wcsicmp(out->host.c_str(), L"127.0.0.1") != 0 &&
+            _wcsicmp(out->host.c_str(), L"[::1]") != 0) {
+            return false;
+        }
+    }
     return !out->host.empty() && out->port != 0 && !out->path.empty();
 }
 
@@ -1365,6 +1577,7 @@ struct HttpGet {
     HINTERNET request = nullptr;
     DWORD status = 0;
     uint64_t length = 0;  // bytes this response sends
+    bool too_large = false;
     std::wstring error;
 
     ~HttpGet() {
@@ -1454,7 +1667,7 @@ bool HttpBegin(const Url& url, uint64_t from, HttpGet* out) {
 // as the bytes arrive: the caller turns it off for the thousands of small
 // texture objects, whose progress the installer prints as a whole.
 uint64_t HttpStreamToFile(HttpGet* get, HANDLE file, uint64_t total, uint64_t resume_from,
-                         const std::wstring& name, bool report) {
+                         uint64_t max_bytes, const std::wstring& name, bool report) {
     std::vector<BYTE> buffer(1 << 20);
     uint64_t done = 0;
     DWORD shown = 100;  // the last percentage printed
@@ -1473,6 +1686,11 @@ uint64_t HttpStreamToFile(HttpGet* get, HANDLE file, uint64_t total, uint64_t re
             DWORD read = 0;
             if (!WinHttpReadData(get->request, buffer.data(), want, &read) || read == 0) {
                 get->error = L"the download of " + name + L" was interrupted";
+                return done;
+            }
+            if (max_bytes && (resume_from + done + read > max_bytes)) {
+                get->error = L"the download of " + name + L" is larger than allowed";
+                get->too_large = true;
                 return done;
             }
             DWORD written = 0;
@@ -1505,7 +1723,7 @@ uint64_t HttpStreamToFile(HttpGet* get, HANDLE file, uint64_t total, uint64_t re
 bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& name,
                    uint64_t expected_size, const std::string& expected_sha256,
                    std::wstring* error, bool* fetched_now = nullptr,
-                   bool report_progress = true) {
+                   bool report_progress = true, uint64_t max_bytes = 0) {
     if (fetched_now) {
         *fetched_now = false;
     }
@@ -1542,6 +1760,20 @@ bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& 
             LARGE_INTEGER zero{};
             SetFilePointerEx(file, zero, nullptr, FILE_BEGIN);
             SetEndOfFile(file);
+        } else if (get.status == 416) {
+            CloseHandle(file);
+            std::string sha;
+            if (!expected_sha256.empty() && Sha256File(part, sha) && sha == expected_sha256) {
+                if (!MoveFileExW(part.c_str(), final_path.c_str(),
+                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    *error = L"could not finish " + final_path;
+                    return false;
+                }
+                return true;  // the complete .part was already on disk
+            }
+            DeleteFileW(part.c_str());  // stale/oversized: start the next attempt clean
+            fail = name + L": the host rejected the resume range; restarting";
+            continue;
         } else {
             CloseHandle(file);
             if (get.status == 404) {
@@ -1561,8 +1793,13 @@ bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& 
             continue;
         }
         const uint64_t written = HttpStreamToFile(&get, file, expected_size ? expected_size : total,
-                                                 resume_from, name, report_progress);
+                                                 resume_from, max_bytes, name, report_progress);
         CloseHandle(file);
+        if (get.too_large) {
+            DeleteFileW(part.c_str());
+            *error = get.error;
+            return false;
+        }
         if (!get.error.empty()) {
             fail = get.error;
             continue;  // the .part file keeps what arrived; the retry resumes
@@ -1618,7 +1855,7 @@ bool HttpFetchAll(const Url& url, std::string* out, std::wstring* error) {
         if (available == 0) {
             break;
         }
-        if (all.size() > (2u << 20)) {
+        if (all.size() > (2u << 20) || available > (2u << 20) - all.size()) {
             *error = L"the manifest is implausibly large";
             return false;
         }
@@ -1661,6 +1898,78 @@ std::wstring DownloadDir() {
     return dir;
 }
 
+// Creates a directory and refuses to use it if it is a reparse point
+// (junction/symlink). Prevents an attacker-precreated link from turning the
+// cache cleanup into deletion/overwrite of another directory.
+bool EnsurePlainDirectory(const std::wstring& dir) {
+    if (!DirectoryExists(dir)) {
+        if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            return false;
+        }
+    }
+    const DWORD attr = GetFileAttributesW(dir.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) &&
+           !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+// When the installer is elevated, keep the texture cache in a directory that
+// only SYSTEM and Administrators can write (no inherited user ACEs). A
+// standard-user process cannot then plant or alter cache entries.
+bool LockDirectoryToAdmins(const std::wstring& dir) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    PACL dacl = nullptr;
+    BOOL present = FALSE, defaulted = FALSE;
+    bool ok = GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present;
+    if (ok) {
+        ok = SetNamedSecurityInfoW(const_cast<LPWSTR>(dir.c_str()), SE_FILE_OBJECT,
+                                   DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                   nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+    }
+    LocalFree(sd);
+    return ok;
+}
+
+// The per-file texture cache. It never lives in the user-writable Setup
+// folder: non-elevated installs use LocalAppData; elevated installs use an
+// administrator-only ProgramData directory.
+std::wstring TextureCachePath() {
+    if (IsProcessElevated()) {
+        wchar_t base[MAX_PATH] = {};
+        if (!GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH) || !base[0]) {
+            if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA | CSIDL_FLAG_CREATE, nullptr, 0,
+                                        base))) {
+                return std::wstring();
+            }
+        }
+        const std::wstring app = Join(std::wstring(base), L"MW4MercsModernizationPatch");
+        if (!EnsurePlainDirectory(app) || !LockDirectoryToAdmins(app)) {
+            return std::wstring();
+        }
+        const std::wstring cache = Join(app, L"texcache");
+        if (!EnsurePlainDirectory(cache) || !LockDirectoryToAdmins(cache)) {
+            return std::wstring();
+        }
+        return cache;
+    }
+    wchar_t local[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, nullptr, 0,
+                                local)) || !local[0]) {
+        if (!GetTempPathW(MAX_PATH, local)) {
+            return std::wstring();
+        }
+    }
+    const std::wstring app = Join(std::wstring(local), L"MW4MercsModernizationPatch");
+    if (!EnsurePlainDirectory(app)) {
+        return std::wstring();
+    }
+    const std::wstring cache = Join(app, L"texcache");
+    return EnsurePlainDirectory(cache) ? cache : std::wstring();
+}
+
 // ---------------------------------------------------------------------------
 // The download manifest (mw4patch-manifest.ini on the release host): the
 // current HD pack files with their sizes and SHA-256, and the pack content
@@ -1671,12 +1980,6 @@ std::wstring DownloadDir() {
 // One texture file of the manifest: its path relative to the game folder
 // (only under the two texture folders, '/'), its SHA-256 — which is also
 // its object name — and its installed size.
-struct TexFile {
-    std::string path;
-    std::string sha256;
-    uint64_t size = 0;
-};
-
 struct Manifest {
     struct Movies {
         bool present = false;
@@ -1755,14 +2058,15 @@ bool ParseManifest(const std::string& text, Manifest* out) {
         out->movies.present = true;
         out->movies.file = movies->second;
         const auto sha = values.find("movies.sha256");
-        if (!SafeDownloadName(out->movies.file) || sha == values.end() ||
-            sha->second.size() != 64 || !number("movies.size", &out->movies.size) ||
+        const std::string movie_sha = sha == values.end() ? std::string() : ToLowerAscii(sha->second);
+        if (!SafeDownloadName(out->movies.file) || !IsHexSha256(movie_sha) ||
+            !number("movies.size", &out->movies.size) ||
             !number("movies.count", &count)) {
             out->error = L"the manifest's movies entry is not valid";
             return false;
         }
         out->movies.count = static_cast<uint32_t>(count);
-        out->movies.sha256 = ToLowerAscii(sha->second);
+        out->movies.sha256 = movie_sha;
         auto id = values.find("movies.id");
         if (id != values.end()) {
             out->movies.id = id->second;
@@ -1771,8 +2075,8 @@ bool ParseManifest(const std::string& text, Manifest* out) {
     auto tex_digest = values.find("textures.digest");
     if (tex_digest != values.end()) {
         out->textures.present = true;
-        out->textures.digest = tex_digest->second;
-        if (out->textures.digest.size() != 64 || !number("textures.count", &count) ||
+        out->textures.digest = ToLowerAscii(tex_digest->second);
+        if (!IsHexSha256(out->textures.digest) || !number("textures.count", &count) ||
             count == 0 || count > 200000) {
             out->error = L"the manifest's textures entry is not valid";
             return false;
@@ -1810,8 +2114,8 @@ bool ParseManifest(const std::string& text, Manifest* out) {
                 }
             }
             file.size = std::strtoull(digits.c_str(), nullptr, 10);
-            if (!SafeTexPath(file.path) || file.sha256.size() != 64 ||
-                file.size > (1ull << 31)) {
+            if (!SafeTexPath(file.path) || !IsHexSha256(file.sha256) ||
+                file.size == 0 || file.size > kMaxTexInstalledBytes) {
                 out->error = L"the manifest's textures entry is not valid";
                 return false;
             }
@@ -1946,6 +2250,14 @@ TexPlan PlanTextureFiles(const std::wstring& install, const Manifest::Textures& 
 // The file an object holds (decompressed). `decompressor` is the calling
 // thread's; every object is hash-checked when it is installed.
 bool ReadTexObject(const std::wstring& path, void* decompressor, std::vector<BYTE>* content) {
+    WIN32_FILE_ATTRIBUTE_DATA attrs{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrs)) {
+        return false;
+    }
+    const uint64_t file_size = (static_cast<uint64_t>(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
+    if (file_size < kTexObjHeaderSize || file_size > kMaxTexObjectBytes) {
+        return false;
+    }
     std::vector<BYTE> data;
     if (!ReadFileAll(path, data) || data.size() < kTexObjHeaderSize ||
         memcmp(data.data(), kTexObjMagic, sizeof(kTexObjMagic)) != 0) {
@@ -1956,13 +2268,13 @@ bool ReadTexObject(const std::wstring& path, void* decompressor, std::vector<BYT
     const BYTE* payload = data.data() + kTexObjHeaderSize;
     const size_t payload_size = data.size() - kTexObjHeaderSize;
     if (kind == 0) {
-        if (size != payload_size) {
+        if (size != payload_size || size > kMaxTexInstalledBytes) {
             return false;
         }
         content->assign(payload, payload + payload_size);
         return true;
     }
-    if (kind != 1 || size == 0 || size > (1ull << 31)) {
+    if (kind != 1 || size == 0 || size > kMaxTexInstalledBytes) {
         return false;
     }
     const CabinetApi& cab = Cabinet();
@@ -1999,18 +2311,57 @@ void RemoveTexCache(const std::wstring& cache) {
 // files written this run (for a rollback), `fetched_any` whether the host
 // was used at all.
 bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_dir,
+                         const std::wstring& cache,
                          const Manifest::Textures& tex, const TexPlan& plan,
                          bool allow_download, const std::wstring& base,
                          std::vector<std::wstring>* files, std::vector<std::wstring>* written,
+                         std::vector<std::pair<std::wstring, std::wstring>>* backups,
                          bool* fetched_any) {
     *fetched_any = false;
+    const bool will_download = allow_download && !plan.fetch.empty() &&
+                               plan.mirror < plan.fetch.size();
+    if (will_download && cache.empty()) {
+        PrintError(L"error: no writable folder for the texture download cache could be found\n");
+        return false;
+    }
     ULARGE_INTEGER free_bytes{};
+    const uint64_t install_need = plan.bytes + (512ull << 20);
     if (GetDiskFreeSpaceExW(install.c_str(), &free_bytes, nullptr, nullptr) &&
-        free_bytes.QuadPart < plan.bytes + (512ull << 20)) {
+        free_bytes.QuadPart < install_need) {
         PrintError(L"error: not enough free disk space for the textures: %llu MB needed, %llu MB "
                    L"free\n",
-                   (plan.bytes >> 20) + 512, free_bytes.QuadPart >> 20);
+                   install_need >> 20, free_bytes.QuadPart >> 20);
         return false;
+    }
+    if (will_download) {
+        // The compressed cache objects are at most as large as the files they
+        // become; checking the installed byte total is a safe upper bound.
+        const uint64_t cache_need =
+            ((plan.bytes > plan.mirror_bytes) ? (plan.bytes - plan.mirror_bytes) : 0) +
+            (64ull << 20);
+        wchar_t install_vol[MAX_PATH] = {}, cache_vol[MAX_PATH] = {};
+        const bool have_install_vol =
+            GetVolumePathNameW(install.c_str(), install_vol, MAX_PATH) != FALSE;
+        const bool have_cache_vol =
+            GetVolumePathNameW(cache.c_str(), cache_vol, MAX_PATH) != FALSE;
+        const bool same_volume = have_install_vol && have_cache_vol &&
+                                 _wcsicmp(install_vol, cache_vol) == 0;
+        ULARGE_INTEGER cache_free{};
+        if (!GetDiskFreeSpaceExW(cache.c_str(), &cache_free, nullptr, nullptr)) {
+            PrintError(L"error: could not check free disk space for the texture cache\n");
+            return false;
+        }
+        const uint64_t required =
+            same_volume && GetDiskFreeSpaceExW(install.c_str(), &free_bytes, nullptr, nullptr)
+                ? install_need + cache_need
+                : cache_need;
+        if ((same_volume ? free_bytes.QuadPart : cache_free.QuadPart) < required) {
+            PrintError(L"error: not enough free disk space for the texture download cache: "
+                       L"%llu MB needed, %llu MB free\n",
+                       required >> 20,
+                       (same_volume ? free_bytes.QuadPart : cache_free.QuadPart) >> 20);
+            return false;
+        }
     }
     const CabinetApi& cab = Cabinet();
     if (!cab.ok) {
@@ -2018,9 +2369,9 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
         return false;
     }
     const std::wstring mirror = Join(exe_dir, kTexMirrorDir);
-    const std::wstring cache = Join(exe_dir, kTexCacheDir);
-    if (!plan.fetch.empty() && plan.mirror < plan.fetch.size() && allow_download) {
-        CreateDirectoryW(cache.c_str(), nullptr);
+    if (will_download && !EnsurePlainDirectory(cache)) {
+        PrintError(L"error: could not prepare the texture download cache\n");
+        return false;
     }
 
     std::mutex lock;
@@ -2104,7 +2455,8 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
         }
         std::wstring why;
         bool now = false;
-        if (!HttpFetchFile(url, cache, name, 0, std::string(), &why, &now, false)) {
+        if (!HttpFetchFile(url, cache, name, 0, std::string(), &why, &now, false,
+                           kMaxTexObjectBytes)) {
             if (!failed.exchange(true)) {
                 error = why;
             }
@@ -2137,50 +2489,80 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
                 return;
             }
             std::vector<BYTE> content;
-            for (;;) {
-                const size_t i = next++;
-                if (i >= plan.fetch.size() || failed.load()) {
-                    break;
-                }
-                const TexFile& f = tex.files[plan.fetch[i]];
-                const std::wstring object = GetObject(f.sha256);
-                if (object.empty()) {
-                    break;  // the error is recorded
-                }
-                if (!ReadTexObject(object, decompressor, &content)) {
-                    if (!failed.exchange(true)) {
-                        error = L"could not read the texture object for " + Utf8ToWide(f.path) +
-                                L" (run the installer again)";
+            try {
+                for (;;) {
+                    const size_t i = next++;
+                    if (i >= plan.fetch.size() || failed.load()) {
+                        break;
                     }
-                    break;
-                }
-                BYTE digest[32] = {};
-                if (!Sha256Digest(content.data(), content.size(), digest) ||
-                    HexEncode(digest, 32) != f.sha256) {
-                    if (!failed.exchange(true)) {
-                        error = L"checksum mismatch for " + Utf8ToWide(f.path) +
-                                L" (run the installer again)";
+                    const TexFile& f = tex.files[plan.fetch[i]];
+                    const std::wstring object = GetObject(f.sha256);
+                    if (object.empty()) {
+                        break;  // the error is recorded
                     }
-                    break;
-                }
-                const std::wstring target = Join(install, TexRelative(f.path));
-                const std::wstring temp = target + L".mw4patch-new";
-                if (!EnsureParentDirs(install, target) ||
-                    !WriteFileQuick(temp, content.data(), content.size()) ||
-                    !MoveFileExW(temp.c_str(), target.c_str(),
-                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                    DeleteFileW(temp.c_str());
-                    if (!failed.exchange(true)) {
-                        error = L"could not write " + target;
+                    if (!ReadTexObject(object, decompressor, &content)) {
+                        if (!failed.exchange(true)) {
+                            error = L"could not read the texture object for " + Utf8ToWide(f.path) +
+                                    L" (run the installer again)";
+                        }
+                        break;
                     }
-                    break;
+                    BYTE digest[32] = {};
+                    if (!Sha256Digest(content.data(), content.size(), digest) ||
+                        HexEncode(digest, 32) != f.sha256) {
+                        if (!failed.exchange(true)) {
+                            error = L"checksum mismatch for " + Utf8ToWide(f.path) +
+                                    L" (run the installer again)";
+                        }
+                        break;
+                    }
+                    const std::wstring target = Join(install, TexRelative(f.path));
+                    const std::wstring temp = target + L".mw4patch-new";
+                    const std::wstring backup = target + L".mw4patch-old";
+                    bool had_backup = false;
+                    if (FileExists(target)) {
+                        if (!MoveFileExW(target.c_str(), backup.c_str(),
+                                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                            if (!failed.exchange(true)) {
+                                error = L"could not back up " + target;
+                            }
+                            break;
+                        }
+                        had_backup = true;
+                        {
+                            std::lock_guard<std::mutex> guard(lock);
+                            backups->push_back({target, backup});
+                        }
+                    }
+                    if (!EnsureParentDirs(install, target) ||
+                        !WriteFileQuick(temp, content.data(), content.size()) ||
+                        !MoveFileExW(temp.c_str(), target.c_str(),
+                                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                        DeleteFileW(temp.c_str());
+                        if (had_backup) {
+                            MoveFileExW(backup.c_str(), target.c_str(),
+                                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                        }
+                        if (!failed.exchange(true)) {
+                            error = L"could not write " + target;
+                        }
+                        break;
+                    }
+                    {
+                        std::lock_guard<std::mutex> guard(lock);
+                        written->push_back(target);
+                    }
+                    ++done_files;
+                    done_bytes += f.size;
                 }
-                {
-                    std::lock_guard<std::mutex> guard(lock);
-                    written->push_back(target);
+            } catch (const std::bad_alloc&) {
+                if (!failed.exchange(true)) {
+                    error = L"out of memory while installing the upscaled textures";
                 }
-                ++done_files;
-                done_bytes += f.size;
+            } catch (...) {
+                if (!failed.exchange(true)) {
+                    error = L"unexpected error while installing the upscaled textures";
+                }
             }
             cab.CloseDecompressor(decompressor);
         });
@@ -3275,7 +3657,19 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
                               ? static_cast<int>(GetPrivateProfileIntW(L"controls", L"decay", 0,
                                                                        existing.c_str()))
                               : 0;
-        std::string text(ini.begin(), ini.end());
+        // Start from the installed ini so every player-edited setting survives
+        // (joystick_none, effects_shown, tuning, experimental filters, ...),
+        // and only overwrite the settings this installer manages.
+        std::string text;
+        if (FileExists(existing)) {
+            std::vector<BYTE> oldBytes;
+            if (ReadFileAll(existing, oldBytes) && oldBytes.size() <= (1u << 20)) {
+                text.assign(oldBytes.begin(), oldBytes.end());
+            }
+        }
+        if (text.empty()) {
+            text.assign(ini.begin(), ini.end());
+        }
         SetIniValue(text, "controls", "mw5", use_mw5 ? "1" : "0");
         SetIniValue(text, "controls", "decay", decay ? "1" : "0");
         // A missing key takes the new default. Keep an existing opt-out on update.
@@ -3295,20 +3689,6 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         SetIniValue(text, "campaign", "solaris_full_strength", use_solaris ? "1" : "0");
         SetIniValue(text, "graphics", "backend", "d3d11");
         // [graphics] hd_textures is written below, once the bundles are known.
-        // Player tuning kept from an existing install.
-        if (FileExists(existing)) {
-            for (const wchar_t* key : {L"sensitivity", L"marker", L"gyro", L"gyro_carry", L"auto_center"}) {
-                wchar_t value[64] = {};
-                GetPrivateProfileStringW(L"aim", key, L"", value, 64, existing.c_str());
-                if (value[0]) {
-                    char narrow_key[32] = {};
-                    char narrow_value[64] = {};
-                    WideCharToMultiByte(CP_ACP, 0, key, -1, narrow_key, 32, nullptr, nullptr);
-                    WideCharToMultiByte(CP_ACP, 0, value, -1, narrow_value, 64, nullptr, nullptr);
-                    SetIniValue(text, "aim", narrow_key, narrow_value);
-                }
-            }
-        }
         ini.assign(text.begin(), text.end());
         Print(L"MechWarrior 5-style controls: %ls\n", use_mw5 ? L"on" : L"off");
         Print(L"Mouse aim point and Gyro Aim: %ls\n", use_track ? L"on" : L"off");
@@ -3674,26 +4054,25 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
 
     // Upscaled textures (issue #69). Files an older set installed that the
     // new manifest does not have are removed after the new ones are in
-    // place; objects fetched for this install go with its success.
+    // place. The list is written after the install record (so a rollback
+    // never leaves a new list describing rolled-back files); cache cleanup
+    // happens on success regardless of which run fetched the objects.
+    std::vector<TexFile> texListEntries;
+    std::wstring texCachePath;
     if (texAction == kTexInstall) {
         std::vector<std::wstring> texFiles;
         bool texFetched = false;
-        if (!InstallTextureFiles(install, exe_dir, TexManifest()->textures, texPlan,
+        texCachePath = TextureCachePath();
+        if (!InstallTextureFiles(install, exe_dir, texCachePath, TexManifest()->textures, texPlan,
                                  !no_download, UrlBase(manifest_url), &texFiles,
-                                 &state.texturesWritten, &texFetched)) {
+                                 &state.texturesWritten, &state.textureBackups, &texFetched)) {
             Rollback(install, state);
             return 1;
         }
+        (void)texFetched;  // the cache is cleaned on success regardless
         const std::set<std::wstring> keep(texFiles.begin(), texFiles.end());
         RemoveListedTextures(install, &keep);
-        if (!WriteTextureList(install, TexManifest()->textures.digest, texFiles)) {
-            PrintError(L"error: could not write %ls\n", kTexListName);
-            Rollback(install, state);
-            return 1;
-        }
-        if (texFetched) {
-            RemoveTexCache(Join(exe_dir, kTexCacheDir));
-        }
+        texListEntries = TexManifest()->textures.files;
     } else if (texAction == kTexRemove) {
         RemoveListedTextures(install);
     }
@@ -3815,6 +4194,20 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     }
     state.recordWritten = true;
 
+    if (texAction == kTexInstall) {
+        if (!WriteTextureList(install, TexManifest()->textures.digest, texListEntries)) {
+            PrintError(L"error: could not write %ls\n", kTexListName);
+            Rollback(install, state);
+            return 1;
+        }
+        for (const auto& pair : state.textureBackups) {
+            DeleteFileW(pair.second.c_str());  // old textures replaced successfully
+        }
+        if (!texCachePath.empty()) {
+            RemoveTexCache(texCachePath);
+        }
+    }
+
     // An update keeps the player's display choices but repairs values the
     // game cannot use (the "hardware not compatible" dialog). Done last, so a
     // failure here never rolls back the install.
@@ -3854,6 +4247,17 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
     if (!DirectoryExists(install)) {
         PrintError(L"error: install directory not found\n");
         return 1;
+    }
+    const std::wstring exe = Join(install, kGameExe);
+    if (!FileExists(exe)) {
+        PrintError(L"error: MW4Mercs.exe not found in the install directory\n");
+        return 1;
+    }
+    std::string exeHash;
+    if (!Sha256File(exe, exeHash) || exeHash != kExpectedExeSha256) {
+        PrintError(L"error: the folder is not a supported MechWarrior 4: Mercenaries 3.1c install; "
+                   L"nothing was changed\n");
+        return 2;
     }
     if (IsGameRunning()) {
         PrintError(L"error: MW4Mercs.exe is running. Close the game first.\n");
@@ -4487,15 +4891,30 @@ void LaunchGame() {
     }
     const std::wstring shortcut = Join(dir, kShortcutName);
     const std::wstring exe = Join(dir, kGameExe);
+    if (IsProcessElevated()) {
+        // The game folder needed elevation to install, but the game itself
+        // must not inherit the administrator token (see issue #191).
+        DWORD error = 0;
+        if (!StartAsShellUser(exe, L"-window", dir, &error)) {
+            wchar_t message[512];
+            swprintf_s(message,
+                       L"The installer is running as administrator and could not start the game "
+                       L"with standard user rights%s%lu%s.\n\nStart the game from its windowed "
+                       L"shortcut instead.",
+                       error ? L" (Windows error " : L"", error, error ? L")" : L"");
+            MessageBoxW(g_wnd, message, L"Play", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        DestroyWindow(g_wnd);
+        return;
+    }
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof(info);
     info.lpVerb = L"open";
-    if (FileExists(shortcut)) {
-        info.lpFile = shortcut.c_str();
-    } else {
-        info.lpFile = exe.c_str();
-        info.lpParameters = L"-window";
-    }
+    // Start MW4Mercs.exe -window directly (issue #73), not through a shortcut.
+    (void)shortcut;
+    info.lpFile = exe.c_str();
+    info.lpParameters = L"-window";
     info.lpDirectory = dir.c_str();
     info.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&info)) {

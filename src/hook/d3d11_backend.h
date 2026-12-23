@@ -44,6 +44,9 @@ bool MenuLanczos();  // [frontend] stretch=1 and filter=lanczos
 bool NativeRes();  // [frontend] native_res=1: the 800x600 shell drawn at N x its size
 bool SharpText();
 bool SmoothIcons();
+// Suspends other threads while writing code (issue #205); no RWX page on the
+// normal path.
+bool SafeWriteCode(void* address, const void* data, size_t size);
 }  // namespace mw4ddraw
 
 // menu_scaler.cpp and hdmovie.cpp: the same code the Direct3D 7 path uses.
@@ -132,6 +135,7 @@ struct GpuTexture {
     ID3D11RenderTargetView* ms_rtv = nullptr;
     ID3D11DepthStencilView* ms_dsv = nullptr;
     UINT ms_samples = 0;
+    UINT ms_failed_samples = 0;  // don't retry a failed twin every draw
     bool ms_newer = false;
     bool single_newer = false;
 };
@@ -146,6 +150,8 @@ bool SnapshotMovie(IDirectDrawSurface7* dest, const RECT& area, MovieLayer* laye
 bool CopyMovieBox(GpuTexture* src, const RECT& area, MovieLayer* layer);
 void DrawMovieBox(MovieLayer* layer, GpuTexture* menu, const RECT& view, const RECT& box,
                   const BYTE* pixels, int w, int h, int crop_x, int crop_y, unsigned serial);
+void DrawMovieFull(MovieLayer* layer, const RECT& view, const RECT& box, const BYTE* pixels,
+                   int w, int h, int crop_x, int crop_y, unsigned serial);
 
 // Device state as Direct3D 7 holds it (only what the shaders and state
 // objects read). Indices are the D3D7 enum values.
@@ -285,6 +291,8 @@ namespace mw4fx {
 void Start();
 // One switch for all configured enhancements, including texture-only installs.
 bool Remastered();
+// [graphics] shadow_size: local shadow map edge in texels (default 3072).
+int LocalShadowSize();
 // [debug] light_log: the game's lighting is logged (read only).
 bool LightLog();
 // Per-pixel lighting is drawn now ([graphics] lighting, effects on).

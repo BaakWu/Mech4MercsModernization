@@ -25,8 +25,11 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 
+#include <atomic>
 #include <cstring>
 #include <cwchar>
+#include <memory>
+#include <new>
 #include <vector>
 
 #include "d3d11_backend.h"
@@ -38,11 +41,59 @@ namespace {
 
 constexpr int kSlots = 4;    // decoded frames kept ahead
 constexpr int kPlayers = 8;  // movies open at once
+constexpr uint64_t kMaxFrameBytes = 64ull << 20;    // one decoded frame
+constexpr uint64_t kMaxDecodeBytes = 320ull << 20;  // all players' buffers
+
+std::atomic<uint64_t> g_decode_bytes{0};
+
+// One decoded frame's pixels. The buffer is immutable once published to a
+// Frame; the decoder writes into its own scratch buffer and swaps pointers
+// under g_lock, so the render thread never blocks a whole-frame copy and can
+// keep reading a buffer that is being replaced.
+struct FrameBuffer {
+    std::unique_ptr<unsigned char[]> data;
+    size_t bytes = 0;
+    ~FrameBuffer() {
+        if (bytes) {
+            g_decode_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        }
+    }
+};
+
+std::shared_ptr<FrameBuffer> MakeFrameBuffer(size_t bytes) {
+    if (bytes == 0 || bytes > kMaxFrameBytes) {
+        return nullptr;
+    }
+    uint64_t current = g_decode_bytes.load(std::memory_order_relaxed);
+    for (;;) {
+        if (current + bytes > kMaxDecodeBytes) {
+            return nullptr;
+        }
+        if (g_decode_bytes.compare_exchange_weak(current, current + bytes,
+                                                 std::memory_order_relaxed)) {
+            break;
+        }
+    }
+    std::shared_ptr<FrameBuffer> fb;
+    try {
+        fb = std::shared_ptr<FrameBuffer>(new FrameBuffer());
+    } catch (...) {
+        g_decode_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        return nullptr;
+    }
+    fb->data.reset(new (std::nothrow) unsigned char[bytes]);
+    if (!fb->data) {
+        g_decode_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        return nullptr;
+    }
+    fb->bytes = bytes;  // destructor releases the reservation
+    return fb;
+}
 
 struct Frame {
     LONGLONG time = -1;  // 100 ns from the movie start
     unsigned serial = 0;
-    std::vector<unsigned char> pixels;  // BGRX, top-down, width x height
+    std::shared_ptr<FrameBuffer> pixels;  // BGRX, top-down, width x height
     bool ready = false;
 };
 
@@ -67,6 +118,7 @@ struct Player {
     RECT snap_rect{};
     bool snap_ok = false;
     bool gpu_snapshot = false;
+    bool full_screen = false;  // covers the whole render target (GPU overlay)
     // Decoding.
     int want_w = 0, want_h = 0;  // decode size asked by the present
     int width = 0, height = 0;   // decode size of the frames
@@ -74,6 +126,7 @@ struct Player {
     unsigned generation = 0;     // bumped on reopen (size change)
     LONGLONG seek = -1;          // reposition the reader to this time
     HANDLE thread = nullptr;
+    bool failed = false;         // allocation/decoder failure: keep original
 };
 
 CRITICAL_SECTION g_lock;
@@ -83,6 +136,7 @@ bool g_mf_started = false;
 Player g_players[kPlayers];
 // Slot textures outlive a decoder restart. Only the render thread touches them.
 mw4d3d11::MovieLayer g_layers[kPlayers];
+bool g_layer_reap[kPlayers] = {};  // set on close, released on the render thread
 unsigned g_serial = 0;  // unique even when a loop repeats the same timestamp
 unsigned g_presents = 0;
 
@@ -120,11 +174,13 @@ bool HdPathFor(const wchar_t* movie, wchar_t* out) {
         *dot = 0;
     }
     DWORD len = GetModuleFileNameW(nullptr, out, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(out, L'\\') : nullptr;
+    wchar_t* slash = (len > 0 && len < MAX_PATH) ? wcsrchr(out, L'\\') : nullptr;
     if (!slash) {
         return false;
     }
-    swprintf_s(slash + 1, MAX_PATH - (slash + 1 - out), L"mw4patch-hd\\%s.mp4", name);
+    if (swprintf_s(slash + 1, MAX_PATH - (slash + 1 - out), L"mw4patch-hd\\%s.mp4", name) <= 0) {
+        return false;
+    }
     return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
 }
 
@@ -212,6 +268,7 @@ DWORD WINAPI DecodeThread(LPVOID param) {
     LARGE_INTEGER freq, t0, t1;
     QueryPerformanceFrequency(&freq);
     double decode_ms = 0.0;
+    std::shared_ptr<FrameBuffer> scratch;
     wchar_t file[MAX_PATH];
     EnterCriticalSection(&g_lock);
     wcscpy_s(file, p.file);
@@ -219,7 +276,7 @@ DWORD WINAPI DecodeThread(LPVOID param) {
         // Wait until there is something to do.
         LONGLONG seek = -1;
         for (;;) {
-            if (p.closing) {
+            if (p.closing || p.failed) {
                 break;
             }
             if (p.want_w > 0 && (generation != p.generation || !reader)) {
@@ -245,7 +302,7 @@ DWORD WINAPI DecodeThread(LPVOID param) {
             }
             SleepConditionVariableCS(&g_wake, &g_lock, 20);
         }
-        if (p.closing) {
+        if (p.closing || p.failed) {
             break;
         }
         if (generation != p.generation || !reader) {
@@ -256,24 +313,68 @@ DWORD WINAPI DecodeThread(LPVOID param) {
             generation = p.generation;
             w = p.want_w;
             h = p.want_h;
+            const uint64_t frame_bytes = static_cast<uint64_t>(w) * h * 4;
+            if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || frame_bytes > kMaxFrameBytes) {
+                p.failed = true;
+                DdrawLog("hd movie: %S: decode size %dx%d is too large; using the original movie\n",
+                         file, w, h);
+                break;
+            }
             const LONGLONG start = Clock(p);
+            scratch.reset();  // old buffers belong to the previous generation
             LeaveCriticalSection(&g_lock);
             reader = OpenReader(file, w, h);
             if (reader && start > 0) {
                 Seek(reader, start);
             }
+            // Allocate outside g_lock; a failed decode must never take the
+            // game down (issue #208).
+            std::shared_ptr<FrameBuffer> fresh[kSlots];
+            std::shared_ptr<FrameBuffer> fresh_scratch;
+            bool allocated = reader != nullptr;
+            if (allocated) {
+                for (int i = 0; i < kSlots && allocated; ++i) {
+                    fresh[i] = MakeFrameBuffer(static_cast<size_t>(frame_bytes));
+                    allocated = fresh[i] != nullptr;
+                }
+                if (allocated) {
+                    fresh_scratch = MakeFrameBuffer(static_cast<size_t>(frame_bytes));
+                    allocated = fresh_scratch != nullptr;
+                }
+            }
             EnterCriticalSection(&g_lock);
             at_end = false;
             if (generation == p.generation) {
-                p.width = w;
-                p.height = h;
-                for (Frame& f : p.frames) {
-                    f.ready = false;
-                    f.pixels.resize(static_cast<size_t>(w) * h * 4);
+                if (!allocated) {
+                    p.failed = true;
+                    p.width = 0;
+                    p.height = 0;
+                    for (Frame& f : p.frames) {
+                        f.ready = false;
+                        f.pixels.reset();
+                    }
+                    DdrawLog("hd movie: %S at %dx%d %s (using the original movie)\n", file, w,
+                             h, reader ? "out of decode memory" : "failed");
+                } else {
+                    p.width = w;
+                    p.height = h;
+                    for (int i = 0; i < kSlots; ++i) {
+                        p.frames[i].ready = false;
+                        p.frames[i].time = -1;
+                        p.frames[i].serial = 0;
+                        p.frames[i].pixels = std::move(fresh[i]);
+                    }
+                    scratch = std::move(fresh_scratch);
+                    DdrawLog("hd movie: %S at %dx%d ok\n", file, w, h);
                 }
             }
-            DdrawLog("hd movie: %S at %dx%d %s\n", file, w, h, reader ? "ok" : "failed");
-            if (!reader) {
+            if (!allocated) {
+                if (reader) {
+                    LeaveCriticalSection(&g_lock);
+                    reader->Release();
+                    reader = nullptr;
+                    EnterCriticalSection(&g_lock);
+                }
                 break;  // the game's own picture stays
             }
             continue;
@@ -298,48 +399,57 @@ DWORD WINAPI DecodeThread(LPVOID param) {
         HRESULT hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
                                         0, nullptr, &flags, &time, &sample);
         QueryPerformanceCounter(&t1);
-        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM) || !sample) {
-            if (sample) {
-                sample->Release();
-            }
-            EnterCriticalSection(&g_lock);
-            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
-                at_end = true;  // keep the last frames until a seek (a loop)
-            }
-            continue;
-        }
-        decode_ms += 1000.0 * (t1.QuadPart - t0.QuadPart) / freq.QuadPart;
-        ++decoded;
-        IMFMediaBuffer* buffer = nullptr;
-        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer))) {
-            BYTE* data = nullptr;
-            DWORD length = 0;
-            if (SUCCEEDED(buffer->Lock(&data, nullptr, &length))) {
-                EnterCriticalSection(&g_lock);
-                if (generation == p.generation && length >= static_cast<DWORD>(w) * h * 4) {
-                    // Into the oldest slot.
-                    Frame* slot = &p.frames[0];
-                    for (Frame& f : p.frames) {
-                        if (!f.ready) {
-                            slot = &f;
-                            break;
-                        }
-                        if (f.time < slot->time) {
-                            slot = &f;
-                        }
+        bool stored = false;
+        const bool end_of_stream = FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM) || !sample;
+        if (SUCCEEDED(hr) && !(flags & MF_SOURCE_READERF_ENDOFSTREAM) && sample) {
+            decode_ms += 1000.0 * (t1.QuadPart - t0.QuadPart) / freq.QuadPart;
+            ++decoded;
+            IMFMediaBuffer* buffer = nullptr;
+            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer))) {
+                BYTE* data = nullptr;
+                DWORD length = 0;
+                if (SUCCEEDED(buffer->Lock(&data, nullptr, &length))) {
+                    const size_t frame_bytes = static_cast<size_t>(w) * h * 4;
+                    // Reuse the scratch buffer unless the render thread still
+                    // holds a reference to it or the size changed.
+                    if (!scratch || scratch->bytes != frame_bytes || scratch.use_count() > 1) {
+                        scratch = MakeFrameBuffer(frame_bytes);
                     }
-                    memcpy(slot->pixels.data(), data, static_cast<size_t>(w) * h * 4);
-                    slot->time = time;
-                    slot->serial = ++g_serial;
-                    slot->ready = true;
+                    if (scratch && scratch->bytes == frame_bytes && length >= frame_bytes) {
+                        memcpy(scratch->data.get(), data, frame_bytes);
+                        stored = true;
+                    }
+                    buffer->Unlock();
                 }
-                LeaveCriticalSection(&g_lock);
-                buffer->Unlock();
+                buffer->Release();
             }
-            buffer->Release();
         }
-        sample->Release();
+        if (sample) {
+            sample->Release();
+        }
         EnterCriticalSection(&g_lock);
+        if (end_of_stream) {
+            at_end = true;  // keep the last frames until a seek (a loop)
+        }
+        if (stored && scratch && generation == p.generation && !p.failed) {
+            // Into the oldest slot; the pointer swap is all that runs under
+            // the lock (the whole-frame copy happened outside it).
+            Frame* slot = &p.frames[0];
+            for (Frame& f : p.frames) {
+                if (!f.ready) {
+                    slot = &f;
+                    break;
+                }
+                if (f.time < slot->time) {
+                    slot = &f;
+                }
+            }
+            std::swap(slot->pixels, scratch);
+            slot->time = time;
+            slot->serial = ++g_serial;
+            slot->ready = true;
+        }
+        WakeAllConditionVariable(&g_wake);
     }
     if (reader) {
         LeaveCriticalSection(&g_lock);
@@ -351,6 +461,11 @@ DWORD WINAPI DecodeThread(LPVOID param) {
                  decode_ms / decoded);
     }
     // The slot is free again; the thread handle is closed by whoever reuses it.
+    for (Frame& f : p.frames) {
+        f.ready = false;
+        f.pixels.reset();
+    }
+    g_layer_reap[&p - g_players] = true;
     p.closing = true;
     p.used = false;
     LeaveCriticalSection(&g_lock);
@@ -364,7 +479,18 @@ bool EnsureStarted() {
         static bool checked = false, present = false;
         if (!checked) {
             checked = true;
-            present = LoadLibraryW(L"mfplat.dll") && LoadLibraryW(L"mfreadwrite.dll");
+            auto load_system = [](const wchar_t* name) {
+                wchar_t path[MAX_PATH] = {};
+                const UINT n = GetSystemDirectoryW(path, MAX_PATH);
+                if (n == 0 || n >= MAX_PATH - 32) {
+                    return false;
+                }
+                if (wcscat_s(path, L"\\") != 0 || wcscat_s(path, name) != 0) {
+                    return false;
+                }
+                return LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) != nullptr;
+            };
+            present = load_system(L"mfplat.dll") && load_system(L"mfreadwrite.dll");
             if (!present) {
                 DdrawLog("hd movie: Media Foundation not available\n");
             }
@@ -390,6 +516,7 @@ void InitLock() {
 
 void Close(Player& p) {  // g_lock held
     p.closing = true;
+    g_layer_reap[&p - g_players] = true;
     WakeAllConditionVariable(&g_wake);
 }
 
@@ -401,15 +528,15 @@ struct Source {
     float sx, sy;  // view pixels per render pixel
 };
 
-// Copies the frame for |p| into the view: the movie's box |box| (view
+// Copies the frame for the movie into the view: the movie's box |box| (view
 // pixels, may extend past the view), cropped to |crop|. With |src|, only
 // where the finished frame still shows the movie as GameOS drew it.
-void Blit(const Player& p, const Frame& f, unsigned char* dst, int w, int h, const RECT& box,
-          const Source* src) {
+void Blit(const unsigned char* pixels, int fw, int fh, const float crop[4],
+          const RECT& snap_rect, const std::vector<DWORD>& snap, unsigned char* dst, int w,
+          int h, const RECT& box, const Source* src) {
     // The frame is decoded at the size of the whole movie in the box.
-    const int fw = p.width, fh = p.height;
-    const int cx = static_cast<int>(p.crop[0] * fw + 0.5f);
-    const int cy = static_cast<int>(p.crop[1] * fh + 0.5f);
+    const int cx = static_cast<int>(crop[0] * fw + 0.5f);
+    const int cy = static_cast<int>(crop[1] * fh + 0.5f);
     for (int y = box.top; y < box.bottom; ++y) {
         if (y < 0 || y >= h) {
             continue;
@@ -431,7 +558,7 @@ void Blit(const Player& p, const Frame& f, unsigned char* dst, int w, int h, con
         if (x1 <= x0) {
             continue;
         }
-        const unsigned char* in = &f.pixels[(static_cast<size_t>(sy) * fw + sx0) * 4];
+        const unsigned char* in = &pixels[(static_cast<size_t>(sy) * fw + sx0) * 4];
         unsigned char* out = dst + (static_cast<size_t>(y) * w + x0) * 4;
         if (!src) {
             memcpy(out, in, static_cast<size_t>(x1 - x0) * 4);
@@ -439,19 +566,19 @@ void Blit(const Player& p, const Frame& f, unsigned char* dst, int w, int h, con
         }
         // The render row of this view row.
         const int ry = src->content.top + static_cast<int>((y + 0.5f) / src->sy);
-        if (ry < p.snap_rect.top || ry >= p.snap_rect.bottom) {
+        if (ry < snap_rect.top || ry >= snap_rect.bottom) {
             continue;
         }
-        const DWORD* snap_row = &p.snap[static_cast<size_t>(ry - p.snap_rect.top) *
-                                        (p.snap_rect.right - p.snap_rect.left)];
+        const DWORD* snap_row = &snap[static_cast<size_t>(ry - snap_rect.top) *
+                                        (snap_rect.right - snap_rect.left)];
         const DWORD* frame_row = reinterpret_cast<const DWORD*>(
             src->pixels + static_cast<size_t>(ry - src->content.top) * src->pitch);
         for (int x = x0; x < x1; ++x, in += 4, out += 4) {
             const int rx = src->content.left + static_cast<int>((x + 0.5f) / src->sx);
-            if (rx < p.snap_rect.left || rx >= p.snap_rect.right) {
+            if (rx < snap_rect.left || rx >= snap_rect.right) {
                 continue;
             }
-            const DWORD a = snap_row[rx - p.snap_rect.left] & 0xFFFFFF;
+            const DWORD a = snap_row[rx - snap_rect.left] & 0xFFFFFF;
             const DWORD b = frame_row[rx - src->content.left] & 0xFFFFFF;
             if (a == b) {
                 out[0] = in[0];
@@ -549,6 +676,9 @@ void Event(int kind, void* stream, const wchar_t* file, LONGLONG time) {
             p->clock = time;
         } else if (kind == 5) {
             Close(*p);
+            p->snap_ok = false;
+            p->full_screen = false;
+            std::vector<DWORD>().swap(p->snap);
         }
         WakeAllConditionVariable(&g_wake);
     }
@@ -561,41 +691,90 @@ void Rect(void* stream, const float* r, IDirectDrawSurface7* dest) {
     if (!g_lock_init) {
         return;
     }
+    int slot = -1;
     EnterCriticalSection(&g_lock);
     if (Player* p = Find(stream)) {
+        slot = static_cast<int>(p - g_players);
         p->has_rect = true;
         memcpy(p->rect, r, sizeof(p->rect));
         memcpy(p->crop, r + 4, sizeof(p->crop));
         p->rect_present = g_presents;
         p->snap_ok = false;
-        RECT s = {static_cast<LONG>(r[0]), static_cast<LONG>(r[1]), static_cast<LONG>(r[2]),
-                  static_cast<LONG>(r[3])};
-        p->gpu_snapshot = mw4d3d11::SnapshotMovie(dest, s, &g_layers[p - g_players]);
-        DDSURFACEDESC2 desc{};
-        desc.dwSize = sizeof(desc);
-        const DWORD flags = DDLOCK_READONLY | DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR;
-        if (!p->gpu_snapshot && dest && SUCCEEDED(dest->Lock(nullptr, &desc, flags, nullptr))) {
-            const LONG sw_max = static_cast<LONG>(desc.dwWidth);
-            const LONG sh_max = static_cast<LONG>(desc.dwHeight);
-            s.left = s.left < 0 ? 0 : s.left;
-            s.top = s.top < 0 ? 0 : s.top;
-            s.right = s.right > sw_max ? sw_max : s.right;
-            s.bottom = s.bottom > sh_max ? sh_max : s.bottom;
-            if (desc.ddpfPixelFormat.dwRGBBitCount == 32 && desc.lpSurface && s.right > s.left &&
-                s.bottom > s.top) {
-                const LONG sw = s.right - s.left;
-                p->snap.resize(static_cast<size_t>(sw) * (s.bottom - s.top));
+    }
+    LeaveCriticalSection(&g_lock);
+    if (slot < 0) {
+        return;
+    }
+    RECT s = {static_cast<LONG>(r[0]), static_cast<LONG>(r[1]), static_cast<LONG>(r[2]),
+              static_cast<LONG>(r[3])};
+    DDSURFACEDESC2 desc{};
+    desc.dwSize = sizeof(desc);
+    bool whole = false;
+    if (dest && SUCCEEDED(dest->GetSurfaceDesc(&desc)) && desc.dwWidth > 0 && desc.dwHeight > 0) {
+        whole = s.left <= 0 && s.top <= 0 && s.right >= static_cast<LONG>(desc.dwWidth) &&
+                s.bottom >= static_cast<LONG>(desc.dwHeight);
+    }
+    bool reap = false;
+    EnterCriticalSection(&g_lock);
+    if (g_layer_reap[slot]) {
+        g_layer_reap[slot] = false;
+        reap = true;
+    }
+    LeaveCriticalSection(&g_lock);
+    if (reap) {
+        mw4d3d11::ReleaseGpuTexture(&g_layers[slot].snapshot);
+        mw4d3d11::ReleaseGpuTexture(&g_layers[slot].decoded);
+        g_layers[slot].area = {};
+        g_layers[slot].uploaded = 0;
+    }
+    // The GPU snapshot copies only the movie box; the CPU equivalent below
+    // is skipped for full-screen movies, avoiding a full render-target
+    // readback (issue #208).
+    const bool gpu_snapshot = mw4d3d11::SnapshotMovie(dest, s, &g_layers[slot]);
+    bool snap_ok = false;
+    RECT snap_rect{};
+    std::vector<DWORD> snap;
+    const DWORD flags = DDLOCK_READONLY | DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR;
+    if (!gpu_snapshot && !whole && dest &&
+        SUCCEEDED(dest->Lock(nullptr, &desc, flags, nullptr))) {
+        const LONG sw_max = static_cast<LONG>(desc.dwWidth);
+        const LONG sh_max = static_cast<LONG>(desc.dwHeight);
+        s.left = s.left < 0 ? 0 : s.left;
+        s.top = s.top < 0 ? 0 : s.top;
+        s.right = s.right > sw_max ? sw_max : s.right;
+        s.bottom = s.bottom > sh_max ? sh_max : s.bottom;
+        if (desc.ddpfPixelFormat.dwRGBBitCount == 32 && desc.lpSurface && s.right > s.left &&
+            s.bottom > s.top) {
+            const LONG sw = s.right - s.left;
+            const size_t pixels = static_cast<size_t>(sw) * (s.bottom - s.top);
+            try {
+                snap.resize(pixels);
                 for (LONG y = s.top; y < s.bottom; ++y) {
-                    memcpy(&p->snap[static_cast<size_t>(y - s.top) * sw],
+                    memcpy(&snap[static_cast<size_t>(y - s.top) * sw],
                            static_cast<const unsigned char*>(desc.lpSurface) + y * desc.lPitch +
                                s.left * 4,
                            static_cast<size_t>(sw) * 4);
                 }
-                p->snap_rect = s;
-                p->snap_ok = true;
+                snap_rect = s;
+                snap_ok = true;
+            } catch (...) {
+                snap.clear();
+                snap_ok = false;
             }
-            dest->Unlock(nullptr);
         }
+        dest->Unlock(nullptr);
+    }
+    EnterCriticalSection(&g_lock);
+    if (Player* p = Find(stream)) {
+        p->gpu_snapshot = gpu_snapshot;
+        p->full_screen = whole;
+        if (snap_ok) {
+            p->snap.swap(snap);
+            p->snap_rect = snap_rect;
+            p->snap_ok = true;
+        }
+    } else {
+        g_layer_reap[slot] = true;
     }
     LeaveCriticalSection(&g_lock);
 }
@@ -609,8 +788,14 @@ MenuMovies MoviesThisFrame() {
     MenuMovies drawn = MenuMovies::None;
     for (const Player& p : g_players) {
         if (p.used && !p.closing && p.has_rect && p.rect_present == g_presents) {
-            drawn = p.gpu_snapshot ? MenuMovies::Gpu : MenuMovies::Cpu;
-            if (!p.gpu_snapshot) break;
+            if (p.gpu_snapshot || p.full_screen) {
+                if (drawn == MenuMovies::None) {
+                    drawn = MenuMovies::Gpu;
+                }
+            } else {
+                drawn = MenuMovies::Cpu;
+                break;
+            }
         }
     }
     LeaveCriticalSection(&g_lock);
@@ -626,37 +811,70 @@ static bool Composite(unsigned char* dst, int w, int h, const RECT& content,
     if (!g_lock_init) {
         return false;
     }
-    EnterCriticalSection(&g_lock);
     bool covered = false;
     const float sx = static_cast<float>(w) / (content.right - content.left);
     const float sy = static_cast<float>(h) / (content.bottom - content.top);
     const Source source = {frame, frame_pitch, content, sx, sy};
-    for (Player& p : g_players) {
-        if (!p.used || p.closing) {
-            continue;
+
+    // Release GPU layer textures of closed players on the render thread.
+    bool reap[kPlayers] = {};
+    unsigned presents = 0;
+    EnterCriticalSection(&g_lock);
+    presents = g_presents;
+    for (int i = 0; i < kPlayers; ++i) {
+        if (g_layer_reap[i]) {
+            g_layer_reap[i] = false;
+            reap[i] = true;
         }
-        if (!p.has_rect || p.rect_present != g_presents) {
-            continue;  // not drawn this frame
+    }
+    LeaveCriticalSection(&g_lock);
+    for (int i = 0; i < kPlayers; ++i) {
+        if (reap[i]) {
+            mw4d3d11::ReleaseGpuTexture(&g_layers[i].snapshot);
+            mw4d3d11::ReleaseGpuTexture(&g_layers[i].decoded);
+            g_layers[i].area = {};
+            g_layers[i].uploaded = 0;
+        }
+    }
+
+    for (int idx = 0; idx < kPlayers; ++idx) {
+        RECT box{};
+        float crop[4] = {0, 0, 1, 1};
+        int mw = 0, mh = 0, fw = 0, fh = 0;
+        unsigned serial = 0;
+        std::shared_ptr<FrameBuffer> pixels;
+        bool gpu_snapshot = false;
+        EnterCriticalSection(&g_lock);
+        Player& p = g_players[idx];
+        if (!p.used || p.closing || !p.has_rect || p.rect_present != presents) {
+            LeaveCriticalSection(&g_lock);
+            continue;
         }
         // A movie drawn over the whole picture is painted before the scale
         // (which it makes unnecessary), the others over the scaled picture.
         const bool whole = p.rect[0] <= content.left && p.rect[1] <= content.top &&
                            p.rect[2] >= content.right && p.rect[3] >= content.bottom;
-        if (whole != full) {
+        if (!menu && whole != full) {
+            LeaveCriticalSection(&g_lock);
             continue;
         }
-        // The whole movie's box, from the shown part's box and crop.
-        const float cw = p.crop[2] - p.crop[0], ch = p.crop[3] - p.crop[1];
+        memcpy(crop, p.crop, sizeof(crop));
+        const float cw = crop[2] - crop[0], ch = crop[3] - crop[1];
         if (cw <= 0.0f || ch <= 0.0f) {
+            LeaveCriticalSection(&g_lock);
             continue;
         }
-        const float x0 = (p.rect[0] - content.left) * sx, y0 = (p.rect[1] - content.top) * sy;
-        const float x1 = (p.rect[2] - content.left) * sx, y1 = (p.rect[3] - content.top) * sy;
-        const int mw = static_cast<int>((x1 - x0) / cw + 0.5f);
-        const int mh = static_cast<int>((y1 - y0) / ch + 0.5f);
-        const RECT box = {static_cast<LONG>(x0 + 0.5f), static_cast<LONG>(y0 + 0.5f),
-                          static_cast<LONG>(x1 + 0.5f), static_cast<LONG>(y1 + 0.5f)};
-        if (mw < 2 || mh < 2 || mw > 8192 || mh > 8192) {
+        const float x0 = (p.rect[0] - content.left) * sx;
+        const float y0 = (p.rect[1] - content.top) * sy;
+        const float x1 = (p.rect[2] - content.left) * sx;
+        const float y1 = (p.rect[3] - content.top) * sy;
+        mw = static_cast<int>((x1 - x0) / cw + 0.5f);
+        mh = static_cast<int>((y1 - y0) / ch + 0.5f);
+        box = {static_cast<LONG>(x0 + 0.5f), static_cast<LONG>(y0 + 0.5f),
+               static_cast<LONG>(x1 + 0.5f), static_cast<LONG>(y1 + 0.5f)};
+        if (mw < 2 || mh < 2 || mw > 8192 || mh > 8192 ||
+            static_cast<uint64_t>(mw) * mh * 4 > kMaxFrameBytes) {
+            LeaveCriticalSection(&g_lock);
             continue;
         }
         if (p.want_w != mw || p.want_h != mh) {
@@ -664,42 +882,72 @@ static bool Composite(unsigned char* dst, int w, int h, const RECT& content,
             p.want_h = mh;
             ++p.generation;  // reopen at the new size
             WakeAllConditionVariable(&g_wake);
+            LeaveCriticalSection(&g_lock);
             continue;
         }
-        if (p.width != p.want_w || p.height != p.want_h) {
+        if (p.failed || p.width != p.want_w || p.height != p.want_h) {
+            LeaveCriticalSection(&g_lock);
             continue;
         }
         if (const Frame* f = FrameFor(p)) {
-            // Full-picture movies are copied as they are; in a box only
-            // where the movie is still visible.
-            auto& layer = g_layers[&p - g_players];
-            if (menu && p.gpu_snapshot) {
-                const int cx = static_cast<int>(p.crop[0] * mw + 0.5f);
-                const int cy = static_cast<int>(p.crop[1] * mh + 0.5f);
-                mw4d3d11::DrawMovieBox(&layer, menu, view, box, f->pixels.data(),
-                                        mw, mh, cx, cy, f->serial);
-            } else if (dst) {
-                // A crop, mixed movie types or a failed GPU scale can send a
-                // frame to the CPU after the movie was captured on the GPU.
-                if (p.gpu_snapshot && !whole) {
-                    p.snap_rect = layer.area;
+            if (f->pixels) {
+                const size_t bytes = static_cast<size_t>(p.width) * p.height * 4;
+                if (f->pixels->bytes >= bytes) {
+                    pixels = f->pixels;
+                    fw = p.width;
+                    fh = p.height;
+                    serial = f->serial;
+                    gpu_snapshot = p.gpu_snapshot;
+                }
+            }
+        }
+        LeaveCriticalSection(&g_lock);
+        if (!pixels) {
+            continue;
+        }
+
+        auto& layer = g_layers[idx];
+        if (menu) {
+            const int cx = static_cast<int>(crop[0] * mw + 0.5f);
+            const int cy = static_cast<int>(crop[1] * mh + 0.5f);
+            if (whole) {
+                // Full-screen movie: direct GPU overlay, no CPU readback.
+                mw4d3d11::DrawMovieFull(&layer, view, box, pixels->data.get(), fw, fh, cx, cy,
+                                        serial);
+                covered = true;
+            } else if (gpu_snapshot) {
+                mw4d3d11::DrawMovieBox(&layer, menu, view, box, pixels->data.get(), fw, fh, cx,
+                                       cy, serial);
+            }
+        } else if (dst) {
+            // A crop, mixed movie types or a failed GPU scale can send a
+            // frame to the CPU after the movie was captured on the GPU.
+            if (gpu_snapshot && !whole) {
+                try {
+                    Player& current = g_players[idx];
+                    current.snap_rect = layer.area;
                     const auto width = layer.snapshot.LogicalWidth();
-                    p.snap.resize(static_cast<size_t>(width) * layer.snapshot.LogicalHeight());
-                    auto* pixels = reinterpret_cast<BYTE*>(p.snap.data());
-                    if (!mw4d3d11::ReadLogicalBgra(&layer.snapshot, pixels)) {
+                    current.snap.resize(static_cast<size_t>(width) * layer.snapshot.LogicalHeight());
+                    auto* snap_pixels = reinterpret_cast<BYTE*>(current.snap.data());
+                    if (!mw4d3d11::ReadLogicalBgra(&layer.snapshot, snap_pixels)) {
                         continue;  // keep the original movie visible
                     }
-                    p.snap_ok = true;
+                    current.snap_ok = true;
+                } catch (...) {
+                    continue;
                 }
-                Blit(p, *f, dst, w, h, box, !whole && p.snap_ok && frame ? &source : nullptr);
             }
+            const Player& current = g_players[idx];
+            Blit(pixels->data.get(), fw, fh, crop, current.snap_rect, current.snap, dst, w, h, box,
+                 !whole && current.snap_ok && frame ? &source : nullptr);
             covered = covered || whole;
-            WakeAllConditionVariable(&g_wake);
         }
     }
+    EnterCriticalSection(&g_lock);
     if (!full) {
         ++g_presents;
     }
+    WakeAllConditionVariable(&g_wake);
     LeaveCriticalSection(&g_lock);
     return covered;
 }

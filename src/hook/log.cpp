@@ -13,23 +13,29 @@ namespace {
 
 HANDLE g_log_file = INVALID_HANDLE_VALUE;
 CRITICAL_SECTION g_log_lock;
+INIT_ONCE g_log_init_once = INIT_ONCE_STATIC_INIT;
 Config g_config;
+INIT_ONCE g_config_once = INIT_ONCE_STATIC_INIT;
 
-// <game folder>\mw4hook-logs\ (created). The ddraw proxy writes its log
-// there too (ddraw_proxy.cpp).
 bool LogFolder(wchar_t* out, size_t cch) {
     DWORD len = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cch));
     if (len == 0 || len >= cch) {
+        out[0] = L'\0';
         return false;
     }
     wchar_t* slash = wcsrchr(out, L'\\');
     if (!slash) {
+        out[0] = L'\0';
         return false;
     }
-    slash[1] = L'\0';
-    if (wcscat_s(out, cch, L"mw4hook-logs\\") != 0) {
+    const size_t dir = static_cast<size_t>(slash - out) + 1;
+    static const wchar_t kLogs[] = L"mw4hook-logs\\";
+    const size_t need = sizeof(kLogs) / sizeof(kLogs[0]);
+    if (dir + need > cch) {
+        out[0] = L'\0';
         return false;
     }
+    memcpy(slash + 1, kLogs, need * sizeof(wchar_t));
     CreateDirectoryW(out, nullptr);
     return true;
 }
@@ -152,18 +158,43 @@ void TidyLogs() {
     }
 }
 
-void LoadConfig() {
-    wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
-        return;
+bool BuildGameDirPath(wchar_t* out, size_t cch) {
+    if (!out || cch < 2) {
+        return false;
     }
-    wchar_t* slash = wcsrchr(path, L'\\');
+    DWORD len = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cch));
+    if (len == 0 || len >= cch) {
+        out[0] = L'\0';
+        return false;
+    }
+    wchar_t* slash = wcsrchr(out, L'\\');
     if (!slash) {
-        return;
+        out[0] = L'\0';
+        return false;
     }
     slash[1] = L'\0';
-    wcscat_s(path, MAX_PATH, L"mw4hook.ini");
+    return true;
+}
+
+bool BuildGameFilePath(wchar_t* out, size_t cch, const wchar_t* leaf) {
+    if (!BuildGameDirPath(out, cch) || !leaf) {
+        return false;
+    }
+    const size_t dir = wcslen(out);
+    const size_t n = wcslen(leaf);
+    if (dir + n >= cch) {
+        out[0] = L'\0';
+        return false;
+    }
+    memcpy(out + dir, leaf, (n + 1) * sizeof(wchar_t));
+    return true;
+}
+
+void LoadConfig() {
+    wchar_t path[MAX_PATH];
+    if (!BuildGameFilePath(path, MAX_PATH, L"mw4hook.ini")) {
+        return;
+    }
 
     g_config.window_enabled =
         GetPrivateProfileIntW(L"window", L"enabled", 1, path) != 0;
@@ -241,27 +272,32 @@ void LoadConfig() {
     }
 }
 
-}  // namespace
+void EnsureConfig() {
+    InitOnceExecuteOnce(&g_config_once, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
+        LoadConfig();
+        return TRUE;
+    }, nullptr, nullptr);
+}
 
-void LogInit(HINSTANCE /*self*/) {
+BOOL CALLBACK LogInitOnce(PINIT_ONCE, PVOID, PVOID*) {
     InitializeCriticalSection(&g_log_lock);
-    LoadConfig();
+    EnsureConfig();
 
     if (!g_config.log_enabled) {
-        return;
+        return TRUE;
     }
 
     wchar_t path[MAX_PATH];
     BuildLogPath(path, MAX_PATH);
     if (!path[0]) {
-        return;
+        return TRUE;
     }
 
     g_log_file = CreateFileW(path, FILE_APPEND_DATA,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (g_log_file == INVALID_HANDLE_VALUE) {
-        return;
+        return TRUE;
     }
 
     SYSTEMTIME now;
@@ -274,10 +310,26 @@ void LogInit(HINSTANCE /*self*/) {
     WriteFile(g_log_file, header, static_cast<DWORD>(n), &written, nullptr);
 
     wchar_t exe_path[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-    Log("exe: %ls\n", exe_path);
+    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH)) {
+        Log("exe: %ls\n", exe_path);
+    }
     Log("cmdline: %ls\n", GetCommandLineW());
     TidyLogs();
+    return TRUE;
+}
+
+}  // namespace
+
+bool GameDirPath(wchar_t* out, size_t cch) { return BuildGameDirPath(out, cch); }
+
+bool GameFilePath(wchar_t* out, size_t cch, const wchar_t* leaf) {
+    return BuildGameFilePath(out, cch, leaf);
+}
+
+void LogInit(HINSTANCE /*self*/) {
+    // Called from the hook worker, never DllMain: profile I/O and log file
+    // creation must run outside the loader lock (issue #204).
+    InitOnceExecuteOnce(&g_log_init_once, LogInitOnce, nullptr, nullptr);
 }
 
 void Log(const char* fmt, ...) {
@@ -300,6 +352,9 @@ void Log(const char* fmt, ...) {
     LeaveCriticalSection(&g_log_lock);
 }
 
-const Config& GetConfig() { return g_config; }
+const Config& GetConfig() {
+    EnsureConfig();
+    return g_config;
+}
 
 }  // namespace mw4hook

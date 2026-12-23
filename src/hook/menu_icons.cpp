@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include <bitset>
 #include <cstdio>
+#include <new>
 #include <string>
 #include <unordered_map>
 
@@ -17,25 +18,83 @@ struct Entry {  // tools/hdtextures/menu_pack.py, little endian
     unsigned long long hashes[198];  // indexed by visible rows minus one
 };
 static_assert(sizeof(Entry) == 1600, "menu icon index");
+constexpr uint64_t kMaxMenuIconBytes = 96ull << 20;
+constexpr size_t kMaxMenuIconViews = 512;
 std::wstring path;
 std::vector<Entry> entries;
 std::unordered_multimap<UINT, UINT> tags;
 std::bitset<65536> possible;
 std::vector<ComPtr<ID3D11ShaderResourceView>> views;
+std::vector<unsigned char> failed;
+std::vector<uint64_t> view_bytes;
+std::vector<unsigned> view_last;
+uint64_t total_view_bytes = 0;
+size_t loaded_views = 0;
+unsigned use_tick = 0;
 
 UINT Bucket(UINT tag) { return (tag ^ (tag >> 16)) & 65535; }
 
+void EvictFor(uint64_t bytes) {
+    static bool logged = false;
+    while ((total_view_bytes + bytes > kMaxMenuIconBytes || loaded_views >= kMaxMenuIconViews) &&
+           loaded_views > 0) {
+        size_t victim = views.size();
+        unsigned oldest = 0xFFFFFFFFu;
+        for (size_t i = 0; i < views.size(); ++i) {
+            if (views[i] && view_last[i] < oldest) {
+                oldest = view_last[i];
+                victim = i;
+            }
+        }
+        if (victim >= views.size()) {
+            break;
+        }
+        mw4d3d11::ForgetBound(views[victim].Get());
+        views[victim].Reset();
+        total_view_bytes -= view_bytes[victim];
+        view_bytes[victim] = 0;
+        failed[victim] = 0;  // may be loaded again if the menu returns to it
+        --loaded_views;
+        if (!logged) {
+            logged = true;
+            mw4ddraw::Log("menu: thumbnail cache budget reached; evicting least-recently-used views\n");
+        }
+    }
+}
+
 ID3D11ShaderResourceView* LoadView(ID3D11Device* device, UINT index) {
     auto& view = views[index];
-    if (view) return view.Get();
+    if (view) {
+        view_last[index] = ++use_tick;
+        return view.Get();
+    }
+    if (failed[index]) return nullptr;
     const Entry& e = entries[index];
-    std::vector<DWORD> pixels(e.w * e.h * 16);
+    const uint64_t bytes = static_cast<uint64_t>(e.w) * e.h * 64;  // 4x * 4x * 4 bytes
+    std::vector<DWORD> pixels;
+    try {
+        pixels.resize(static_cast<size_t>(e.w) * e.h * 16);
+    } catch (...) {
+        failed[index] = 1;
+        return nullptr;
+    }
     FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"rb")) return nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb")) {
+        failed[index] = 1;
+        return nullptr;
+    }
     const bool ok = !fseek(f, e.offset, SEEK_SET) &&
                     fread(pixels.data(), sizeof(DWORD), pixels.size(), f) == pixels.size();
     fclose(f);
-    if (!ok) return nullptr;
+    if (!ok) {
+        failed[index] = 1;
+        return nullptr;
+    }
+    EvictFor(bytes);
+    if (total_view_bytes + bytes > kMaxMenuIconBytes || loaded_views >= kMaxMenuIconViews) {
+        failed[index] = 1;
+        return nullptr;
+    }
     D3D11_TEXTURE2D_DESC d{};
     d.Width = e.w * 4;
     d.Height = e.h * 4;
@@ -46,7 +105,15 @@ ID3D11ShaderResourceView* LoadView(ID3D11Device* device, UINT index) {
     D3D11_SUBRESOURCE_DATA data{pixels.data(), d.Width * 4, 0};
     ComPtr<ID3D11Texture2D> texture;
     if (FAILED(device->CreateTexture2D(&d, &data, &texture)) ||
-        FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &view))) return nullptr;
+        FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &view))) {
+        view.Reset();
+        failed[index] = 1;
+        return nullptr;
+    }
+    view_bytes[index] = bytes;
+    view_last[index] = ++use_tick;
+    total_view_bytes += bytes;
+    ++loaded_views;
     mw4ddraw::Log("menu: 4x thumbnail %u (%ux%u)\n", index, e.w, e.h);
     return view.Get();
 }
@@ -71,7 +138,14 @@ void LoadMenuIcons(const wchar_t* file) {
     }
     path = file;
     entries.swap(table);
+    views.clear();
     views.resize(entries.size());
+    failed.assign(entries.size(), 0);
+    view_bytes.assign(entries.size(), 0);
+    view_last.assign(entries.size(), 0);
+    total_view_bytes = 0;
+    loaded_views = 0;
+    use_tick = 0;
     for (UINT i = 0; i < entries.size(); ++i) {
         tags.emplace(entries[i].tag, i);
         possible.set(Bucket(entries[i].tag));

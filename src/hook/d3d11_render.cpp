@@ -23,6 +23,7 @@
 
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
+#include <psapi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -1030,7 +1031,18 @@ ID3DBlob* Compile(pD3DCompile compile, const char* entry, const char* target, bo
 }
 
 bool CreateShaders() {
-    HMODULE dll = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto load_system = [](const wchar_t* name) -> HMODULE {
+        wchar_t path[MAX_PATH] = {};
+        const UINT n = GetSystemDirectoryW(path, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH - 32) {
+            return nullptr;
+        }
+        if (wcscat_s(path, L"\\") != 0 || wcscat_s(path, name) != 0) {
+            return nullptr;
+        }
+        return LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    };
+    HMODULE dll = load_system(L"d3dcompiler_47.dll");
     auto compile = dll ? reinterpret_cast<pD3DCompile>(GetProcAddress(dll, "D3DCompile")) : nullptr;
     if (!compile) {
         Log("d3d11: d3dcompiler_47.dll not available\n");
@@ -1697,6 +1709,9 @@ bool EnsureTwin(GpuTexture* t, UINT samples) {
     if (t->ms_tex && t->ms_samples == samples) {
         return true;
     }
+    if (t->ms_failed_samples == samples) {
+        return false;  // already failed for this target/sample count
+    }
     ReleaseTwin(t);
     const bool depth = t->kind == GpuKind::Depth;
     D3D11_TEXTURE2D_DESC desc{};
@@ -1716,6 +1731,7 @@ bool EnsureTwin(GpuTexture* t, UINT samples) {
     if (FAILED(hr)) {
         Log("d3d11: %ux anti-aliasing twin %ux%u failed (%08lX)\n", samples, t->width, t->height, hr);
         ReleaseTwin(t);
+        t->ms_failed_samples = samples;
         return false;
     }
     t->ms_samples = samples;
@@ -2585,7 +2601,7 @@ struct ShadowTarget {
     bool tried = false, ready = false;
 };
 struct LocalShadow : ShadowTarget {
-    static constexpr UINT size = 3072;  // eight texels per world unit
+    UINT size = 3072;  // [graphics] shadow_size (default eight texels per world unit)
     ID3D11Buffer *vb = nullptr, *ib = nullptr;
     UINT vb_size = 0, ib_size = 0;
     unsigned frame = ~0u;
@@ -2645,6 +2661,8 @@ bool BuildLocalShadow(bool staticOnly = false) {
     if ((!haveModels && !haveFoliage) || light.fx == 0 || light.fy == 0) return false;
     if (!m.tried) {
         m.tried = true;
+        const int edge = mw4fx::LocalShadowSize();
+        m.size = static_cast<UINT>(edge < 512 ? 512 : (edge > 4096 ? 4096 : edge));
         m.ready = InitShadowTarget(m, m.size, m.size);
         Log(staticOnly ? "light: model sun shadow map %ux%u %s\n" : "light: local shadow map %ux%u %s\n",
             m.size, m.size, m.ready ? "ready" : "unavailable");
@@ -3920,7 +3938,10 @@ bool RenderInit() {
         if (SUCCEEDED(dxgi->GetAdapter(&adapter))) {
             DXGI_ADAPTER_DESC desc{};
             adapter->GetDesc(&desc);
-            Log("d3d11: device on %ls, feature level %x\n", desc.Description, got);
+            Log("d3d11: device on %ls, feature level %x (dedicated VRAM %llu MB, shared %llu MB)\n",
+                desc.Description, got,
+                static_cast<unsigned long long>(desc.DedicatedVideoMemory >> 20),
+                static_cast<unsigned long long>(desc.SharedSystemMemory >> 20));
             adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&g_factory));
             adapter->Release();
         }
@@ -3932,6 +3953,21 @@ bool RenderInit() {
     }
     if (!CreateShaders()) {
         return false;
+    }
+    {
+        using GetProcessMemoryInfo_t = BOOL(WINAPI*)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+        auto get_memory = kernel32 ? reinterpret_cast<GetProcessMemoryInfo_t>(
+                                         GetProcAddress(kernel32, "K32GetProcessMemoryInfo"))
+                                   : nullptr;
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        if (get_memory &&
+            get_memory(GetCurrentProcess(), reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&counters),
+                       sizeof(counters))) {
+            Log("d3d11: process memory working set %llu MB, private %llu MB\n",
+                static_cast<unsigned long long>(counters.WorkingSetSize >> 20),
+                static_cast<unsigned long long>(counters.PrivateUsage >> 20));
+        }
     }
     g_cb_frame = MakeConstantBuffer(sizeof(g_bound.frame));
     g_cb_stages = MakeConstantBuffer(sizeof(g_bound.stages));
@@ -5293,6 +5329,43 @@ void DrawMovieBox(MovieLayer* layer, GpuTexture* menu, const RECT& view, const R
     static bool logged = false;
     if (!logged) {
         Log("d3d11: GPU movie overlay %dx%d at %ux\n", w, h, menu->scale);
+        logged = true;
+    }
+}
+
+// Full-screen movie as a direct GPU overlay (issue #208): no menu snapshot
+// and no render-target readback. Draws the decoded frame into |box| of the
+// swap chain; |crop_x|/|crop_y| are the decoded frame's visible origin.
+void DrawMovieFull(MovieLayer* layer, const RECT& view, const RECT& box, const BYTE* pixels,
+                   int w, int h, int crop_x, int crop_y, unsigned serial) {
+    if (!layer || !pixels || !g_ps_blt || w <= 0 || h <= 0) return;
+    const LONG left = view.left + box.left, top = view.top + box.top;
+    RECT dest = {left, top, view.left + box.right, view.top + box.bottom};
+    const RECT decoded = {left - crop_x, top - crop_y, left - crop_x + w, top - crop_y + h};
+    if (!IntersectRect(&dest, &dest, &view) || !IntersectRect(&dest, &dest, &decoded)) return;
+    if (layer->uploaded != serial) {
+        if (!MovieTexture(&layer->decoded, w, h)) return;
+        UploadBgra(&layer->decoded, 0, nullptr, pixels, w * 4);
+        layer->uploaded = serial;
+    }
+    const float uv[] = {float(dest.left - decoded.left) / w,
+                        float(dest.top - decoded.top) / h,
+                        float(dest.right - decoded.left) / w,
+                        float(dest.bottom - decoded.top) / h};
+    g_ctx->OMSetRenderTargets(1, &g_swap.rtv, nullptr);
+    SetViewport(g_swap.width, g_swap.height);
+    g_ctx->OMSetBlendState(g_blend_copy_all, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_depth_off, 0);
+    g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
+    g_ctx->PSSetShaderResources(0, 1, &layer->decoded.srv);
+    g_ctx->PSSetSamplers(0, 1, &g_smp_point);
+    DrawQuad(dest, g_swap.width, g_swap.height, uv, nullptr, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    g_ctx->PSSetShaderResources(0, 1, &none);
+    Invalidate();
+    static bool logged = false;
+    if (!logged) {
+        Log("d3d11: GPU full-screen movie overlay %dx%d\n", w, h);
         logged = true;
     }
 }

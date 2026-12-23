@@ -92,8 +92,11 @@ restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
 
 - The hook files are replaced (not backed up, since they are ours), and the
   MW5 choice is applied.
-- The player's Throttle Decay, Gyro Aim, aim point (`[aim] track_pointer`)
-  and other aim settings from the installed `mw4hook.ini` are kept. The aim
+- On update, every existing player setting in `mw4hook.ini` is carried over
+  (Throttle Decay, Gyro Aim, aim settings, `joystick_none`, `effects_shown`,
+  tuning and other options); only the settings the installer manages
+  (`controls.mw5`, `aim.track_pointer`, `campaign.*`, `graphics.backend`,
+  `graphics.hd_textures`) are applied from the chosen components. The aim
   point is only realigned with `[controls] mw5` when the MW5 checkbox itself
   changes.
 - The player's display settings in `options.ini` are kept. Only a first
@@ -176,11 +179,10 @@ empty, and the list.
 Uninstall renames `imagehlp.dll.mw4patch-disabled` back to `imagehlp.dll`
 (the 3.1c original, SHA-256 `8b437274...`), so the folder matches the full
 manifest again. This is the only game file the patch touches (owner decision
-2026-11-19). The game executable is never modified. The proxy makes the
-`-window` switch follow the Windowed setting: a raw `MW4Mercs.exe` launch is
-relaunched with `-window` while Windowed is on, and a shortcut's `-window`
-is dropped by the same relaunch when the player has turned Windowed off. The
-patched shortcuts pass the switch directly, which matches the default.
+2026-11-19). The game executable is never modified. A raw `MW4Mercs.exe`
+launch without `-window` is relaunched once with it; the patched shortcuts
+pass the switch directly. (Windowed off still uses GameOS' windowed path as a
+borderless window, so keeping `-window` is harmless.)
 
 ## HD content (texture objects, movies pack)
 
@@ -240,13 +242,21 @@ installer:
   place waits for the next content change),
 - otherwise hashes the destination of every entry (up to 16 threads) and
   takes only what is missing or changed, object by object: from the
-  `textures\` mirror next to the Setup exe, the `mw4patch-texcache\`
-  folder of a run that did not finish, or `textures/<sha>` on the host —
-  fetched by up to 16 workers, each file checked against the manifest's
-  SHA-256 before it is written,
+  `textures\` mirror next to the Setup exe, the per-user texture cache
+  (`%LOCALAPPDATA%\MW4MercsModernizationPatch\texcache`, or an
+  administrator-only `%ProgramData%\MW4MercsModernizationPatch\texcache`
+  when elevated) left by a run that did not finish, or `textures/<sha>` on
+  the host — fetched by up to 16 workers, each file checked against the
+  manifest's SHA-256 before it is written. Single objects are capped at
+  256 MB and download-allocation failures roll back cleanly,
 - removes files an older set installed that the new manifest does not
-  name, and the cache folder after a successful install. An interrupted
-  run resumes: installed files are skipped by hash.
+  name, and the cache folder after every successful install. The sidecar
+  file `mw4patch-textures.sha256` records each file's expected SHA-256, so
+  modified texture files are kept on update/uninstall instead of being
+  deleted (old path-only lists keep the previous behavior). An interrupted
+  run resumes:
+  installed files are skipped by hash, and a stale or complete `.part`
+  that gets HTTP 416 is verified or restarted.
 
 While files are taken, the log shows the overall progress —
 `textures: N of M file(s) (A of B MB)` — once as files start landing and
@@ -285,12 +295,15 @@ remote, so a re-run after a change uploads only that change:
 - `mw4patch-manifest.ini` — `Cache-Control: no-store` (it must never be
   stale).
 
-Objects are never pruned (an older manifest may still name them);
-`-Prune` removes only the flat-named release objects that `dist\` no
-longer holds, such as the deprecated `.mw4tex` bundles — run it only once
-no released installer downloads those any more. This is the owner's own
-host only: the GitHub release (owner decision 2026-12-11) carries just the
-Setup exe and links the download URLs.
+The script validates the manifest against `dist\` (keys, movie hash/size,
+every texture row and object presence), uploads the Setup exe, movie pack
+and texture objects first, verifies they arrived, and uploads
+`mw4patch-manifest.ini` last as the `no-store` cutover. Objects are never
+pruned (an older manifest may still name them); `-Prune` removes only
+obsolete `MW4Mercs-ModernizationPatch-Textures-*.mw4tex` bundles — released
+Setup exes and movie packs are kept. This is the owner's own host only: the
+GitHub release (owner decision 2026-12-11) carries just the Setup exe and
+links the download URLs.
 
 ## Elevation
 

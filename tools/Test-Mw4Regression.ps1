@@ -1541,12 +1541,13 @@ try {
             Assert ($bw -eq $screenWidth) "mission borderless frame is $bw wide (monitor $screenWidth)"
             # Send the title bar's WM_SYSCOMMAND / SC_MAXIMIZE to the game
             # this session started. Native maximization alone must not pass.
+            # Done from inside the game process (automation) so UIPI does not
+            # block the message when the game exe is elevated (issue #211).
             Assert-GameHealthy
-            $hwnd = (Get-Process -Id $script:gamePid).MainWindowHandle
-            Assert ($hwnd -ne [IntPtr]::Zero) 'menus: game window missing'
+            Assert ((Get-Process -Id $script:gamePid).MainWindowHandle -ne [IntPtr]::Zero) 'menus: game window missing'
             $opts = Join-Path $install 'options.ini'
             $mark = Get-LogMark
-            Assert ([Mw4Test.Win]::PostMessageW($hwnd, 0x0112, [IntPtr]0xF030, [IntPtr]::Zero)) 'menus: could not post Maximize'
+            Send-Game @('maximize') | Out-Null
             Wait-Log "^main window \(borderless\): client=$($screenWidth)x" $mark 10 | Out-Null
             Assert ((Get-IniValue $opts 'graphics options' 'windowed') -eq 'false') 'menus: Maximize did not save borderless mode'
             $mark = Get-LogMark

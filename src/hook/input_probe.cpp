@@ -30,8 +30,11 @@
 //    controllers=0 (keyboard and mouse only).
 #include "hook.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #define DIRECTINPUT_VERSION 0x0700
 #include <dinput.h>
@@ -298,13 +301,9 @@ void Block(const char* guid, const char* reason) {
 }
 
 void MemoryPath() {
-    DWORD len = GetModuleFileNameW(nullptr, g_memory_path, MAX_PATH);
-    wchar_t* slash = len && len < MAX_PATH ? wcsrchr(g_memory_path, L'\\') : nullptr;
-    if (!slash || slash + 20 >= g_memory_path + MAX_PATH) {
+    if (!GameFilePath(g_memory_path, MAX_PATH, L"mw4hook-input.ini")) {
         g_memory_path[0] = L'\0';
-        return;
     }
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_memory_path), L"mw4hook-input.ini");
 }
 
 // [opening] entries left by a crash become [skip]; [skip] entries block.
@@ -319,8 +318,10 @@ void LoadCrashMemory() {
         wchar_t name[128] = {};
         GetPrivateProfileStringW(L"opening", key, L"", name, 128, g_memory_path);
         WritePrivateProfileStringW(L"skip", key, name, g_memory_path);
-        char text[160];
-        WideCharToMultiByte(CP_UTF8, 0, name, -1, text, sizeof(text), nullptr, nullptr);
+        char text[160] = {};
+        if (WideCharToMultiByte(CP_UTF8, 0, name, -1, text, sizeof(text), nullptr, nullptr) <= 0) {
+            strcpy_s(text, "?");
+        }
         Log("input: the game closed while opening \"%s\" last time; it is skipped from now on "
             "(delete mw4hook-input.ini to try it again)\n",
             text);
@@ -331,8 +332,11 @@ void LoadCrashMemory() {
     keys[0] = L'\0';
     GetPrivateProfileStringW(L"skip", nullptr, L"", keys, 4096, g_memory_path);
     for (const wchar_t* key = keys; *key; key += wcslen(key) + 1) {
-        char guid[40];
-        WideCharToMultiByte(CP_UTF8, 0, key, -1, guid, sizeof(guid), nullptr, nullptr);
+        char guid[40] = {};
+        if (WideCharToMultiByte(CP_UTF8, 0, key, -1, guid, sizeof(guid), nullptr, nullptr) <= 0 ||
+            !guid[0]) {
+            continue;
+        }
         Block(guid, "the game closed while opening it before (mw4hook-input.ini [skip])");
     }
 }
@@ -343,6 +347,122 @@ struct ProbeOutcome {
     int checked = 0;
     bool stopped = false;  // an open did not return: another round may get further
 };
+
+// A cheap, DirectInput-free fingerprint of the attached raw-input devices.
+// If it matches the last successful probe, the crash-prone probe does not
+// need to be spawned again on the next launch (#207).
+std::string DeviceFingerprint() {
+    UINT count = 0;
+    const UINT first = GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST));
+    if (first == static_cast<UINT>(-1)) {
+        return std::string();
+    }
+    if (count == 0) {
+        return "none";
+    }
+    std::vector<RAWINPUTDEVICELIST> devices(count);
+    const UINT got = GetRawInputDeviceList(devices.data(), &count, sizeof(RAWINPUTDEVICELIST));
+    if (got == static_cast<UINT>(-1) || got == 0) {
+        return std::string();
+    }
+    std::vector<std::string> names;
+    names.reserve(got);
+    for (UINT i = 0; i < got; ++i) {
+        UINT chars = 0;
+        if (GetRawInputDeviceInfoA(devices[i].hDevice, RIDI_DEVICENAME, nullptr, &chars) ==
+                static_cast<UINT>(-1) ||
+            chars == 0 || chars > 4096) {
+            continue;
+        }
+        std::vector<char> name(chars + 1, 0);
+        if (GetRawInputDeviceInfoA(devices[i].hDevice, RIDI_DEVICENAME, name.data(), &chars) ==
+            static_cast<UINT>(-1)) {
+            continue;
+        }
+        std::string entry(1, static_cast<char>('0' + (devices[i].dwType & 7)));
+        entry += '|';
+        entry += name.data();
+        names.push_back(std::move(entry));
+    }
+    std::sort(names.begin(), names.end());
+    uint64_t hash = 14695981039346656037ull;
+    for (const std::string& name : names) {
+        for (unsigned char c : name) {
+            hash ^= c;
+            hash *= 1099511628211ull;
+        }
+        hash ^= 0xFF;
+        hash *= 1099511628211ull;
+    }
+    char hex[32] = {};
+    sprintf_s(hex, "%016llX", static_cast<unsigned long long>(hash));
+    return std::string("raw-") + hex;
+}
+
+bool ReadProbeCache(const std::string& fingerprint, int mode) {
+    if (fingerprint.empty() || !g_memory_path[0] ||
+        GetPrivateProfileIntW(L"probe", L"checked", 0, g_memory_path) == 0 ||
+        GetPrivateProfileIntW(L"probe", L"mode", -1, g_memory_path) != mode) {
+        return false;
+    }
+    wchar_t wide_fp[128] = {};
+    GetPrivateProfileStringW(L"probe", L"fingerprint", L"", wide_fp, 128, g_memory_path);
+    char stored[128] = {};
+    if (WideCharToMultiByte(CP_UTF8, 0, wide_fp, -1, stored, sizeof(stored), nullptr, nullptr) <= 0 ||
+        fingerprint != stored) {
+        return false;
+    }
+    wchar_t keys[4096] = {};
+    if (GetPrivateProfileStringW(L"probe-blocked", nullptr, L"", keys, 4096, g_memory_path)) {
+        for (const wchar_t* key = keys; *key; key += wcslen(key) + 1) {
+            char guid[40] = {};
+            char reason[200] = {};
+            wchar_t value[200] = {};
+            GetPrivateProfileStringW(L"probe-blocked", key, L"", value, 200, g_memory_path);
+            if (WideCharToMultiByte(CP_UTF8, 0, key, -1, guid, sizeof(guid), nullptr, nullptr) > 0 &&
+                guid[0] &&
+                WideCharToMultiByte(CP_UTF8, 0, value, -1, reason, sizeof(reason), nullptr,
+                                    nullptr) > 0) {
+                Block(guid, reason[0] ? reason : "blocked by the previous input probe");
+            }
+        }
+    }
+    g_joystick_safe =
+        GetPrivateProfileIntW(L"probe", L"controllers_safe", 0, g_memory_path) != 0;
+    g_other_safe = GetPrivateProfileIntW(L"probe", L"other_safe", 0, g_memory_path) != 0;
+    g_enumeration_unsafe =
+        GetPrivateProfileIntW(L"probe", L"enumeration_unsafe", 0, g_memory_path) != 0;
+    Log("input: device set unchanged; reusing the previous probe result "
+        "(controllers_safe %d, other_safe %d)\n",
+        g_joystick_safe ? 1 : 0, g_other_safe ? 1 : 0);
+    return true;
+}
+
+void SaveProbeCache(const std::string& fingerprint, int mode) {
+    if (fingerprint.empty() || !g_memory_path[0]) {
+        return;
+    }
+    wchar_t wide_fp[128] = {};
+    MultiByteToWideChar(CP_UTF8, 0, fingerprint.c_str(), -1, wide_fp, 128);
+    wchar_t number[16] = {};
+    WritePrivateProfileStringW(L"probe", L"fingerprint", wide_fp, g_memory_path);
+    wsprintfW(number, L"%d", mode);
+    WritePrivateProfileStringW(L"probe", L"mode", number, g_memory_path);
+    WritePrivateProfileStringW(L"probe", L"checked", L"1", g_memory_path);
+    WritePrivateProfileStringW(L"probe", L"controllers_safe", g_joystick_safe ? L"1" : L"0",
+                               g_memory_path);
+    WritePrivateProfileStringW(L"probe", L"other_safe", g_other_safe ? L"1" : L"0", g_memory_path);
+    WritePrivateProfileStringW(L"probe", L"enumeration_unsafe", g_enumeration_unsafe ? L"1" : L"0",
+                               g_memory_path);
+    WritePrivateProfileStringW(L"probe-blocked", nullptr, nullptr, g_memory_path);
+    for (int i = 0; i < g_blocked_count; ++i) {
+        wchar_t guid[40] = {};
+        wchar_t reason[200] = {};
+        MultiByteToWideChar(CP_UTF8, 0, g_blocked[i].guid, -1, guid, 40);
+        MultiByteToWideChar(CP_UTF8, 0, g_blocked[i].reason, -1, reason, 200);
+        WritePrivateProfileStringW(L"probe-blocked", guid, reason, g_memory_path);
+    }
+}
 
 const char* ProbeLabel(const char* mode) {
     if (strcmp(mode, "S") == 0) return "controllers";
@@ -503,6 +623,11 @@ void InputSafetyInit() {
             "mouse only\n");
         return;
     }
+    const int cache_mode = config.input_other_devices ? 1 : 0;
+    const std::string fingerprint = DeviceFingerprint();
+    if (ReadProbeCache(fingerprint, cache_mode)) {
+        return;
+    }
     if (config.input_other_devices) {
         // The stock-like listing of every device is opt-in ([input]
         // other_devices=1). If it crashes, the controllers are still found by
@@ -513,6 +638,9 @@ void InputSafetyInit() {
             // listing (the crash memory and the open guard still apply).
             g_joystick_safe = true;
             g_other_safe = true;
+            if (all.started) {
+                SaveProbeCache(fingerprint, cache_mode);
+            }
             return;
         }
         g_enumeration_unsafe = true;
@@ -529,6 +657,9 @@ void InputSafetyInit() {
         if (!g_other_safe) {
             Log("input: the other devices cannot be listed safely: they are left out\n");
         }
+        if (controllers.started || others.started) {
+            SaveProbeCache(fingerprint, cache_mode);
+        }
         return;
     }
     // The game is only given the keyboard, the mouse and the controllers, so
@@ -542,6 +673,9 @@ void InputSafetyInit() {
     if (!controllers.enumerated && controllers.started) {
         Log("input: the controllers cannot be listed safely: the game gets the keyboard and mouse "
             "only; unplug the device that crashes DirectInput and start again\n");
+    }
+    if (controllers.started) {
+        SaveProbeCache(fingerprint, cache_mode);
     }
 }
 
@@ -576,10 +710,12 @@ void InputOpenBegin(const GUID& instance, const char* name) {
     }
     char guid[40];
     FormatGuid(instance, guid);
-    wchar_t key[40];
-    wchar_t value[128];
-    MultiByteToWideChar(CP_UTF8, 0, guid, -1, key, 40);
-    MultiByteToWideChar(CP_UTF8, 0, name ? name : "", -1, value, 128);
+    wchar_t key[40] = {};
+    wchar_t value[128] = {};
+    if (MultiByteToWideChar(CP_UTF8, 0, guid, -1, key, 40) <= 0 ||
+        MultiByteToWideChar(CP_UTF8, 0, name ? name : "", -1, value, 128) <= 0) {
+        return;
+    }
     WritePrivateProfileStringW(L"opening", key, value, g_memory_path);
 }
 
@@ -618,5 +754,6 @@ extern "C" void CALLBACK ProbeInputDevices(HWND, HINSTANCE, LPSTR command, int) 
         return;
     }
     *skip_end = '\0';
+    mw4hook::ResolveDinputExports();
     mw4hook::RunProbe(command, skip, skip_end + 1);
 }

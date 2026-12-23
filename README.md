@@ -175,7 +175,9 @@ Run `MW4Mercs-ModernizationPatch-Setup.exe`.
    **MechWarrior 5-style controls** if you want them. **Upscaled movies**
    and **Upscaled textures** are ticked by default; the installer downloads
    them when they are not already there (the textures are about 8.5 GB and
-   need about 12 GB of disk space; a download can be resumed by running the
+   need about 12 GB of disk space plus up to about 8.5 GB of temporary
+   download cache (roughly 20 GB free when Setup and the game are on the same
+   drive); a download can be resumed by running the
    installer again). Untick either one to skip it.
 3. Click **Install**, then start the game as usual. It opens in a window; set
    the size and the Windowed option in Options > Video.

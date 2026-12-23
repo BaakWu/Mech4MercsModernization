@@ -39,6 +39,23 @@
 namespace mw4census {
 namespace {
 
+bool GamePath(const wchar_t* leaf, wchar_t* out, size_t cch) {
+    const DWORD len = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cch));
+    wchar_t* slash = (len > 0 && len < cch) ? wcsrchr(out, L'\\') : nullptr;
+    if (!slash) {
+        out[0] = L'\0';
+        return false;
+    }
+    const size_t dir = static_cast<size_t>(slash - out) + 1;
+    const size_t n = wcslen(leaf);
+    if (dir + n >= cch) {
+        out[0] = L'\0';
+        return false;
+    }
+    memcpy(slash + 1, leaf, (n + 1) * sizeof(wchar_t));
+    return true;
+}
+
 // Method names in vtable order, generated from the Windows SDK's ddraw.h and
 // d3d.h (DECLARE_INTERFACE_ blocks).
 const char* const kIDirectDraw7[] = {  // 30
@@ -680,15 +697,14 @@ void DecodeCaps(DWORD caps, char* out, size_t size) {
 }
 
 void WriteReport(const char* why) {
-    wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (!slash) {
+    wchar_t dir[MAX_PATH];
+    if (!GamePath(L"", dir, MAX_PATH)) {
         return;
     }
-    wchar_t name[64];
-    wsprintfW(name, L"mw4hook-census-%lu.txt", GetCurrentProcessId());
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), name);
+    wchar_t path[MAX_PATH];
+    if (swprintf_s(path, MAX_PATH, L"%smw4hook-census-%lu.txt", dir, GetCurrentProcessId()) <= 0) {
+        return;
+    }
     FILE* f = nullptr;
     if (_wfopen_s(&f, path, L"w") != 0 || !f) {
         return;
@@ -854,13 +870,13 @@ void DumpSurface(IDirectDrawSurface7* surface, int index, int phase) {
     if (!pixels) {
         return;
     }
-    wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (slash) {
-        wchar_t name[64];
-        wsprintfW(name, L"mw4hook-census-soft%d-%s.bmp", index, phase == 0 ? L"shell" : L"mission");
-        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), name);
+    wchar_t dir[MAX_PATH];
+    if (GamePath(L"", dir, MAX_PATH)) {
+        wchar_t path[MAX_PATH];
+        if (swprintf_s(path, MAX_PATH, L"%smw4hook-census-soft%d-%s.bmp", dir, index,
+                       phase == 0 ? L"shell" : L"mission") <= 0) {
+            return;
+        }
         FILE* f = nullptr;
         if (_wfopen_s(&f, path, L"wb") == 0 && f) {
             BITMAPFILEHEADER fh{};

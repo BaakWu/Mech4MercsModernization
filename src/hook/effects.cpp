@@ -29,6 +29,8 @@
 #include <string.h>
 
 #include <iterator>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -51,6 +53,7 @@ float g_strength = 0.6f;    // [graphics] lighting_strength
 float g_relief = 1.0f;      // [graphics] lighting_relief
 float g_specular = 1.0f;    // [graphics] lighting_specular
 float g_view = 1.0f;        // [graphics] view_distance: far clip and fog x this with effects on (shelved, #174: off)
+int g_shadow_size = 3072;   // [graphics] shadow_size: local shadow map edge (default unchanged)
 // The game's viewport mapping (clip / w -> pixels), read from a transform's
 // code: x = cx * scale_x + offset_x, y likewise.
 const float* g_vp[4] = {};  // scale x, offset x, scale y, offset y
@@ -92,9 +95,10 @@ std::wstring GameDir() {
         return L"";
     }
     wchar_t* slash = wcsrchr(path, L'\\');
-    if (slash) {
-        slash[1] = L'\0';
+    if (!slash) {
+        return L"";
     }
+    slash[1] = L'\0';
     return path;
 }
 
@@ -128,6 +132,8 @@ void Init() {
         g_specular = spec > 0.0f ? min(spec, 2.0f) : 0.0f;
     }
     g_automation = GetPrivateProfileIntW(L"debug", L"automation", 0, ini.c_str()) != 0;
+    const int shadow_size = GetPrivateProfileIntW(L"graphics", L"shadow_size", 3072, ini.c_str());
+    g_shadow_size = shadow_size < 512 ? 512 : (shadow_size > 4096 ? 4096 : shadow_size);
     g_any = g_lighting || g_light_tint || g_view > 1.0f;
     g_shown = GetPrivateProfileIntW(L"graphics", L"effects_shown", 1, ini.c_str()) != 0;
     if (g_any || g_light_log) {
@@ -636,7 +642,8 @@ void NoteShadowMap(const BYTE* sun) {
         return;
     }
     if (g_shm.srv) {
-        g_shm.srv->Release();  // a bound view keeps its own reference
+        mw4d3d11::ForgetBound(g_shm.srv);  // do not leave the replaced view bound
+        g_shm.srv->Release();
     }
     g_shm = ShadowMap{};
     g_shm.light = sun;
@@ -657,9 +664,15 @@ void NoteShadowMap(const BYTE* sun) {
     }
     g_shm.width = static_cast<UINT>(nx) * 256;
     g_shm.height = static_cast<UINT>(nz) * 256;
-    std::vector<BYTE> cells(static_cast<size_t>(g_shm.width) * g_shm.height);
+    // uninitialized buffer: CopyShadowTiles writes every cell (no zero-fill)
+    std::unique_ptr<BYTE[]> cells(new (std::nothrow) BYTE[static_cast<size_t>(g_shm.width) * g_shm.height]);
+    if (!cells) {
+        g_shm.failed = true;
+        Log("light: terrain shadow map out of memory; the per-vertex shadow stays\n");
+        return;
+    }
     long lit = 0;
-    if (!CopyShadowTiles(cells.data(), g_shm.width, static_cast<const BYTE* const*>(tiles), nx, nz, &lit)) {
+    if (!CopyShadowTiles(cells.get(), g_shm.width, static_cast<const BYTE* const*>(tiles), nx, nz, &lit)) {
         g_shm.failed = true;
         Log("light: terrain shadow map not readable; the per-vertex shadow stays\n");
         return;
@@ -674,7 +687,7 @@ void NoteShadowMap(const BYTE* sun) {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_IMMUTABLE;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA init{cells.data(), g_shm.width, 0};
+    D3D11_SUBRESOURCE_DATA init{cells.get(), g_shm.width, 0};
     ID3D11Texture2D* tex = nullptr;
     if (!device || FAILED(device->CreateTexture2D(&desc, &init, &tex))) {
         g_shm.failed = true;
@@ -1351,7 +1364,13 @@ void CaptureCaster(const BYTE* mesh, const LitClass& c, const BYTE* vb, int nb, 
 
 // The residual of each of the mesh's vertices from the game's lit colours
 // (|lit|, ARGB), encoded 0.5 + d / 2 a channel as CheckNormals did.
-bool ComputeResiduals(BYTE* mesh, const LitClass& c, const DWORD* lit, long lit_count) {
+// |has_residual| is false when every channel rounded to neutral 0x80: then
+// the third transform run can be skipped (issue #209).
+bool ComputeResiduals(BYTE* mesh, const LitClass& c, const DWORD* lit, long lit_count,
+                      bool* has_residual) {
+    if (has_residual) {
+        *has_residual = false;
+    }
     const Pending& p = g_pending;
     const long count = *reinterpret_cast<long*>(mesh + kCoords + 4);
     const float* coords = *reinterpret_cast<float**>(mesh + kCoords);
@@ -1424,19 +1443,26 @@ bool ComputeResiduals(BYTE* mesh, const LitClass& c, const DWORD* lit, long lit_
             const float e = (d * 0.5f + 0.5f) * 255.0f + 0.5f;
             encoded |= static_cast<DWORD>(e < 0 ? 0 : e > 255 ? 255 : e) << (16 - 8 * k);
         }
+        if ((encoded & 0xFFFFFFu) != 0x808080u && has_residual) {
+            *has_residual = true;
+        }
         g_resid[i] = encoded;
     }
     return true;
 }
 
-bool ComputeResidualsSafe(BYTE* mesh, const LitClass& c, const BYTE* lit_array) {
+bool ComputeResidualsSafe(BYTE* mesh, const LitClass& c, const BYTE* lit_array,
+                          bool* has_residual) {
+    if (has_residual) {
+        *has_residual = false;
+    }
     __try {
         if (!lit_array) {
             return false;
         }
         const DWORD* lit = *reinterpret_cast<const DWORD* const*>(lit_array);
         const long lit_count = *reinterpret_cast<const long*>(lit_array + 4);
-        return ComputeResiduals(mesh, c, lit, lit_count);
+        return ComputeResiduals(mesh, c, lit, lit_count, has_residual);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -1558,7 +1584,9 @@ int Twice(BYTE* mesh, LitClass& c, const float* matrix, BYTE* pool, Call call) {
     bool resid_ok = false;
     if (same && g_pending.other) {
         ++g_resid_meshes;
-        if (ComputeResidualsSafe(mesh, c, game_lit)) {
+        bool has_residual = false;
+        const bool computed = ComputeResidualsSafe(mesh, c, game_lit, &has_residual);
+        if (computed && has_residual) {
             memcpy(mesh + 4, pre_mesh, span);
             memcpy(pool, pool_saved, kPoolBytes);
             RestoreFlags(g_pre_flags);
@@ -1576,7 +1604,7 @@ int Twice(BYTE* mesh, LitClass& c, const float* matrix, BYTE* pool, Call call) {
                 }
             }
         }
-        if (!resid_ok) {
+        if (!computed || (has_residual && !resid_ok)) {
             ++g_resid_failed;
         }
     }
@@ -2038,8 +2066,9 @@ bool ReadOffsets(LitClass* c, const BYTE* code) {
             ++found;
         }
     }
-    return found == 1 && c->actual >= 0x40 && c->actual < 0x100 && c->colors >= 0x40 && c->colors < 0x100 && c->normals > c->colors &&
-           c->normals < 0x100;
+    return found == 1 && c->actual >= 0x40 && c->actual + 4 <= 0x100 &&
+           c->colors >= 0x40 && c->colors < 0x100 && c->normals > c->colors &&
+           c->normals + 8 <= 0x100;
 }
 
 bool PatchSlot(void** slot, void* value) {
@@ -2077,24 +2106,29 @@ void InstallFogSetup(const Range* ranges, int range_count) {
         Log("effects: fog set-up %s; fog unchanged\n", count ? "not unique" : "not found");
         return;
     }
-    BYTE* tramp = static_cast<BYTE*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    BYTE* tramp = static_cast<BYTE*>(
+        VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!tramp) {
         return;
     }
     memcpy(tramp, found, 6);
     tramp[6] = 0xE9;
     *reinterpret_cast<LONG*>(tramp + 7) = static_cast<LONG>((found + 6) - (tramp + 11));
-    g_fog_setup = reinterpret_cast<FogSetup_t>(tramp);
-    DWORD old = 0;
-    if (!VirtualProtect(found, 6, PAGE_EXECUTE_READWRITE, &old)) {
-        g_fog_setup = nullptr;
+    DWORD tprot = 0;
+    if (!VirtualProtect(tramp, 32, PAGE_EXECUTE_READ, &tprot)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
         return;
     }
+    FlushInstructionCache(GetCurrentProcess(), tramp, 32);
     BYTE patch[6] = {0xE9, 0, 0, 0, 0, 0x90};
     *reinterpret_cast<LONG*>(patch + 1) = static_cast<LONG>(reinterpret_cast<BYTE*>(&Hook_FogSetup) - (found + 5));
-    memcpy(found, patch, 6);
-    VirtualProtect(found, 6, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), found, 6);
+    g_fog_setup = reinterpret_cast<FogSetup_t>(tramp);
+    if (!mw4ddraw::SafeWriteCode(found, patch, sizeof(patch))) {
+        g_fog_setup = nullptr;
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        Log("effects: fog set-up detour failed\n");
+        return;
+    }
     Log("effects: fog set-up at %p detoured\n", found);
 }
 
@@ -2124,25 +2158,30 @@ void InstallViewDistance(const Range* ranges, int range_count) {
         Log("effects: camera SetPerspective %s; view distance unchanged\n", count ? "not unique" : "not found");
         return;
     }
-    BYTE* tramp = static_cast<BYTE*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    BYTE* tramp = static_cast<BYTE*>(
+        VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!tramp) {
         return;
     }
     memcpy(tramp, found, 8);
     tramp[8] = 0xE9;
     *reinterpret_cast<LONG*>(tramp + 9) = static_cast<LONG>((found + 8) - (tramp + 13));
-    g_set_perspective = reinterpret_cast<SetPerspective_t>(tramp);
-    DWORD old = 0;
-    if (!VirtualProtect(found, 8, PAGE_EXECUTE_READWRITE, &old)) {
-        g_set_perspective = nullptr;
+    DWORD tprot = 0;
+    if (!VirtualProtect(tramp, 32, PAGE_EXECUTE_READ, &tprot)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
         return;
     }
+    FlushInstructionCache(GetCurrentProcess(), tramp, 32);
     BYTE patch[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
     *reinterpret_cast<LONG*>(patch + 1) =
         static_cast<LONG>(reinterpret_cast<BYTE*>(&Hook_SetPerspective) - (found + 5));
-    memcpy(found, patch, 8);
-    VirtualProtect(found, 8, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), found, 8);
+    g_set_perspective = reinterpret_cast<SetPerspective_t>(tramp);
+    if (!mw4ddraw::SafeWriteCode(found, patch, sizeof(patch))) {
+        g_set_perspective = nullptr;
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        Log("effects: camera SetPerspective detour failed\n");
+        return;
+    }
     Log("effects: camera SetPerspective at %p detoured (view distance x %.1f with the effects on)\n", found, g_view);
     InstallFogSetup(ranges, range_count);
 }
@@ -2211,6 +2250,7 @@ void InstallLighting() {
 void Start() { Init(); }
 
 bool Remastered() { return g_shown; }
+int LocalShadowSize() { return g_shadow_size; }
 
 bool LightLog() { return g_light_log; }
 

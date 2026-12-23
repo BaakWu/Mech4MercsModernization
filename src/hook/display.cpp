@@ -61,12 +61,9 @@ int g_joystick_count = 0;
 
 void SaveJoystickNone(bool disabled) {
     wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (!slash) {
+    if (!GameFilePath(path, MAX_PATH, L"mw4hook.ini")) {
         return;
     }
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook.ini");
     WritePrivateProfileStringW(L"input", L"joystick_none", disabled ? L"1" : L"0", path);
 }
 constexpr int kResolutionCount = 29;
@@ -240,14 +237,9 @@ bool g_installed = false;
 bool SaneSize(int w, int h) { return w >= 640 && h >= 480 && w <= 16384 && h <= 16384; }
 
 void OptionsPath() {
-    DWORD len = GetModuleFileNameW(nullptr, g_options_path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(g_options_path, L'\\') : nullptr;
-    if (!slash) {
+    if (!GameFilePath(g_options_path, MAX_PATH, L"options.ini")) {
         g_options_path[0] = L'\0';
-        return;
     }
-    slash[1] = L'\0';
-    wcscat_s(g_options_path, L"options.ini");
 }
 
 void PersistWindowed() {
@@ -1103,10 +1095,12 @@ void InstallRendererTrace() {
 
 }  // namespace
 
-void DisplayInit() {
+INIT_ONCE g_display_init_once = INIT_ONCE_STATIC_INIT;
+
+BOOL CALLBACK DisplayInitOnce(PINIT_ONCE, PVOID, PVOID*) {
     OptionsPath();
     if (!g_options_path[0]) {
-        return;
+        return TRUE;
     }
     wchar_t value[32] = {};
     GetPrivateProfileStringW(L"graphics options", L"windowed", L"true", value, 32,
@@ -1123,9 +1117,17 @@ void DisplayInit() {
     }
     Log("display: windowed=%d selected=%dx%d\n", g_windowed ? 1 : 0, g_sel_width,
         g_sel_height);
+    return TRUE;
 }
 
-bool DesiredWindowed() { return g_windowed; }
+void DisplayInit() {
+    InitOnceExecuteOnce(&g_display_init_once, DisplayInitOnce, nullptr, nullptr);
+}
+
+bool DesiredWindowed() {
+    DisplayInit();
+    return g_windowed;
+}
 
 int ShellMode() {
     if (!g_set_screen_mode) {
@@ -1135,6 +1137,7 @@ int ShellMode() {
 }
 
 void SelectedSize(int* width, int* height) {
+    DisplayInit();
     *width = g_sel_width;
     *height = g_sel_height;
 }
@@ -1142,6 +1145,7 @@ void SelectedSize(int* width, int* height) {
 bool GameFullscreen() { return g_fullscreen && *g_fullscreen != 0; }
 
 void SetWindowedMode(bool windowed) {
+    DisplayInit();
     if (windowed == g_windowed) {
         return;
     }

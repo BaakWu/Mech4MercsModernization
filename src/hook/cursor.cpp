@@ -26,10 +26,7 @@ FrontendViewport_t ResolveViewport() {
         // The game directory's ddraw.dll is the proxy; the system ddraw.dll
         // shares the base name, so look it up by full path.
         wchar_t path[MAX_PATH];
-        DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-        if (slash) {
-            wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"ddraw.dll");
+        if (GameFilePath(path, MAX_PATH, L"ddraw.dll")) {
             HMODULE proxy = GetModuleHandleW(path);
             if (proxy) {
                 searched = true;

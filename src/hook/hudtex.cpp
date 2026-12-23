@@ -432,12 +432,9 @@ void LoadNames() {
     }
     g_names_loaded = true;
     wchar_t path[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = n ? wcsrchr(path, L'\\') : nullptr;
-    if (!slash) {
+    if (!GameFilePath(path, MAX_PATH, L"ScriptStrings_MERCS.dll")) {
         return;
     }
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"ScriptStrings_MERCS.dll");
     HMODULE strings = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_AS_DATAFILE);
     if (!strings) {
         Log("hud: ScriptStrings_MERCS.dll not loaded (%lu)\n", GetLastError());
@@ -946,23 +943,22 @@ void SharpenHudImage(unsigned char* entry, void* archive) {
         // Test aid: the original image as mw4hook-hud\<name>.tga.
         const unsigned char* d = *reinterpret_cast<unsigned char**>(entry + kEntryData);
         const DWORD n = *reinterpret_cast<DWORD*>(entry + kEntrySize);
-        wchar_t path[MAX_PATH];
-        DWORD plen = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        wchar_t* slash = plen ? wcsrchr(path, L'\\') : nullptr;
+        wchar_t dir[MAX_PATH];
         const char* base = name + len;
         while (base > name && base[-1] != '\\') {
             --base;
         }
-        if (d && slash) {
-            wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook-hud");
-            CreateDirectoryW(path, nullptr);
-            swprintf_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook-hud\\%.*hs",
-                       static_cast<int>(name + len - base), base);
-            HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-            if (f != INVALID_HANDLE_VALUE) {
-                DWORD written = 0;
-                WriteFile(f, d, n, &written, nullptr);
-                CloseHandle(f);
+        if (d && GameFilePath(dir, MAX_PATH, L"mw4hook-hud")) {
+            CreateDirectoryW(dir, nullptr);
+            wchar_t path[MAX_PATH];
+            if (swprintf_s(path, MAX_PATH, L"%s\\%.*hs", dir,
+                           static_cast<int>(name + len - base), base) > 0) {
+                HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+                if (f != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    WriteFile(f, d, n, &written, nullptr);
+                    CloseHandle(f);
+                }
             }
         }
     }

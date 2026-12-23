@@ -62,7 +62,7 @@ $optFlags = if ($Configuration -eq 'Debug') {
 }
 
 $compile = @(
-    'cl /nologo /LD /W4 /WX- /EHsc /GR- /GS- /Gy /utf-8 /DUNICODE /D_UNICODE'
+    'cl /nologo /LD /W4 /WX- /EHsc /GR- /Gy /guard:cf /utf-8 /DUNICODE /D_UNICODE'
     $optFlags
     "/Fo:`"$objDir\\`""
     "/Fd:`"$objDir\mw4hook.pdb`""
@@ -70,7 +70,7 @@ $compile = @(
     "/Fe:`"$OutDir\dinput.dll`""
     '/link /MACHINE:X86'
     "/DEF:`"$def`""
-    'user32.lib advapi32.lib /SUBSYSTEM:WINDOWS /RELEASE'
+    'user32.lib advapi32.lib /SUBSYSTEM:WINDOWS /RELEASE /GUARD:CF'
 ) -join ' '
 
 $command = "call `"$vcvars`" x86 >nul && $compile"
@@ -92,7 +92,7 @@ $ddrawDef = Join-Path $src 'ddraw.def'
 $ddrawObjDir = Join-Path $OutDir 'obj-ddraw'
 New-Item -ItemType Directory -Path $ddrawObjDir -Force | Out-Null
 $ddrawCompile = @(
-    'cl /nologo /LD /W4 /WX- /EHsc /GR- /GS- /Gy /utf-8 /DUNICODE /D_UNICODE'
+    'cl /nologo /LD /W4 /WX- /EHsc /GR- /Gy /guard:cf /utf-8 /DUNICODE /D_UNICODE'
     $optFlags
     "/Fo:`"$ddrawObjDir\\`""
     "/Fd:`"$ddrawObjDir\ddraw.pdb`""
@@ -103,7 +103,7 @@ $ddrawCompile = @(
     'user32.lib gdi32.lib ole32.lib mfplat.lib mfreadwrite.lib mfuuid.lib delayimp.lib'
     'd3d11.lib dxgi.lib dxguid.lib'
     '/DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll /DELAYLOAD:ole32.dll'
-    '/DELAYLOAD:d3d11.dll /DELAYLOAD:dxgi.dll /SUBSYSTEM:WINDOWS /RELEASE'
+    '/DELAYLOAD:d3d11.dll /DELAYLOAD:dxgi.dll /SUBSYSTEM:WINDOWS /RELEASE /GUARD:CF'
 ) -join ' '
 $ddrawCommand = "call `"$vcvars`" x86 >nul && $ddrawCompile"
 $ddrawOut = cmd /c $ddrawCommand 2>&1

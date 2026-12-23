@@ -22,10 +22,15 @@ void* g_pfn_DllGetClassObject = nullptr;
 void* g_pfn_DllRegisterServer = nullptr;
 void* g_pfn_DllUnregisterServer = nullptr;
 
-#define MW4_DINPUT_THUNK(name)                \
-    __declspec(naked) void Proxy_##name() {   \
-        __asm { jmp dword ptr[g_pfn_##name] } \
+#define MW4_DINPUT_THUNK(name)                    \
+    __declspec(naked) void Proxy_##name() {       \
+        __asm { pushad }                          \
+        __asm { call EnsureDinputResolved }       \
+        __asm { popad }                           \
+        __asm { jmp dword ptr[g_pfn_##name] }     \
     }
+
+extern "C" void EnsureDinputResolved();
 
 MW4_DINPUT_THUNK(DllCanUnloadNow)
 MW4_DINPUT_THUNK(DllGetClassObject)
@@ -46,7 +51,7 @@ FARPROC Resolve(const char* name) {
             return nullptr;
         }
         wcscat_s(path, L"\\dinput.dll");
-        g_real_dinput = LoadLibraryW(path);
+        g_real_dinput = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         mw4hook::Log("dinput proxy: real module %p\n", g_real_dinput);
     }
     if (!g_real_dinput) {
@@ -589,6 +594,7 @@ using DirectInputCreateEx_t = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**,
 
 extern "C" HRESULT WINAPI Proxy_DirectInputCreateA(HINSTANCE instance, DWORD version,
                                                    void** out, IUnknown* outer) {
+    EnsureDinputResolved();
     auto fn = reinterpret_cast<DirectInputCreate_t>(g_pfn_DirectInputCreateA);
     HRESULT result = fn ? fn(instance, version, out, outer) : E_FAIL;
     if (SUCCEEDED(result) && out) {
@@ -599,6 +605,7 @@ extern "C" HRESULT WINAPI Proxy_DirectInputCreateA(HINSTANCE instance, DWORD ver
 
 extern "C" HRESULT WINAPI Proxy_DirectInputCreateW(HINSTANCE instance, DWORD version,
                                                    void** out, IUnknown* outer) {
+    EnsureDinputResolved();
     auto fn = reinterpret_cast<DirectInputCreate_t>(g_pfn_DirectInputCreateW);
     HRESULT result = fn ? fn(instance, version, out, outer) : E_FAIL;
     if (SUCCEEDED(result) && out) {
@@ -610,6 +617,7 @@ extern "C" HRESULT WINAPI Proxy_DirectInputCreateW(HINSTANCE instance, DWORD ver
 extern "C" HRESULT WINAPI Proxy_DirectInputCreateEx(HINSTANCE instance, DWORD version,
                                                     REFIID iid, void** out,
                                                     IUnknown* outer) {
+    EnsureDinputResolved();
     auto fn = reinterpret_cast<DirectInputCreateEx_t>(g_pfn_DirectInputCreateEx);
     HRESULT result = fn ? fn(instance, version, iid, out, outer) : E_FAIL;
     if (SUCCEEDED(result) && out) {
@@ -662,7 +670,10 @@ int GamepadRightY() {
     return static_cast<int>(InterlockedCompareExchange(&g_gamepad_right_y, 0, 0));
 }
 
-void ResolveDinputExports() {
+namespace {
+INIT_ONCE g_resolve_once = INIT_ONCE_STATIC_INIT;
+
+BOOL CALLBACK ResolveOnce(PINIT_ONCE, PVOID, PVOID*) {
     SetJoystickDisabled(GetConfig().input_joystick_none);
     MW4_RESOLVE(DirectInputCreateA);
     MW4_RESOLVE(DirectInputCreateW);
@@ -672,6 +683,16 @@ void ResolveDinputExports() {
     MW4_RESOLVE(DllRegisterServer);
     MW4_RESOLVE(DllUnregisterServer);
     Log("dinput proxy: resolved exports\n");
+    return TRUE;
+}
+}  // namespace
+
+void ResolveDinputExports() {
+    InitOnceExecuteOnce(&g_resolve_once, ResolveOnce, nullptr, nullptr);
 }
 
 }  // namespace mw4hook
+
+extern "C" void EnsureDinputResolved() {
+    mw4hook::ResolveDinputExports();
+}

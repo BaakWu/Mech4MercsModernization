@@ -1,10 +1,9 @@
 // Main window placement and launch-mode reconciliation.
 //
-// The game's -window switch selects GameOS' windowed path at startup. The hook
-// makes the switch follow the Windowed setting: if the command line does not
-// match, the process is relaunched once with -window added or removed (this
-// happens before the game initializes; the first process exits). Changing the
-// mode while the game runs is handled by display.cpp through
+// The game's -window switch selects GameOS' windowed path at startup. Because
+// dinput.dll is loaded after the game has read its command line, a raw launch
+// without -window is relaunched once with the switch (window.cpp); changing
+// the mode while the game runs is handled by display.cpp through
 // gos_SetScreenMode.
 //
 // Window hooks (user32 imports of MW4Mercs.exe):
@@ -45,6 +44,7 @@ HWND g_main_window = nullptr;
 WNDPROC g_game_wndproc = nullptr;
 DWORD g_framed_style = WS_OVERLAPPEDWINDOW & ~(WS_MAXIMIZEBOX | WS_THICKFRAME);
 bool g_windowed_launch = false;
+INIT_ONCE g_launch_once = INIT_ONCE_STATIC_INIT;
 
 constexpr char kGameClass[] = "MechWarrior Mercenaries";
 constexpr wchar_t kRelaunchGuard[] = L"MW4HOOK_RELAUNCHED";
@@ -112,7 +112,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
     // Route the title bar through the checkbox too. GameOS otherwise
     // enters exclusive fullscreen and can lose its attached surface.
     const bool maximize = msg == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_MAXIMIZE &&
-                          GetConfig().window_enabled && g_windowed_launch;
+                          GetConfig().window_enabled && WindowedLaunch();
     const bool alt_enter = (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP ||
                             msg == WM_SYSCHAR) &&
                            wparam == VK_RETURN && (lparam & (1 << 29));
@@ -235,7 +235,7 @@ HWND WINAPI Hook_CreateWindowExA(DWORD ex_style, LPCSTR class_name,
     if (main && !(style & WS_POPUP)) {
         g_framed_style = style & ~WS_VISIBLE;
     }
-    if (main && GetConfig().window_enabled && g_windowed_launch) {
+    if (main && GetConfig().window_enabled && WindowedLaunch()) {
         const Layout layout = ComputeLayout(nullptr);
         style = (style & WS_VISIBLE) | (layout.style & ~WS_VISIBLE);
         Log("CreateWindowExA main %dx%d -> %ldx%ld at %ld,%ld (%s)\n", width, height,
@@ -308,38 +308,34 @@ void ApplyWindowLayout() {
     }
 }
 
+namespace {
+BOOL CALLBACK LaunchModeInit(PINIT_ONCE, PVOID, PVOID*) {
+    g_windowed_launch = FindWindowSwitch(GetCommandLineW()) != std::wstring::npos;
+    return TRUE;
+}
+}  // namespace
+
+// Raw MW4Mercs.exe launches without -window need a fresh process: dinput.dll
+// is loaded after the game/CRT has already read its command line, so an
+// in-memory command-line rewrite is too late. This check happens in DllMain
+// before the game starts; the common shortcut path returns immediately
+// without any file I/O. (Moving the raw-launch relaunch out of the loader
+// lock needs a bootstrap launcher; tracked in issue #204.)
 void EnsureLaunchMode() {
     std::wstring command_line = GetCommandLineW();
-    const size_t at = FindWindowSwitch(command_line);
-    const bool has_switch = at != std::wstring::npos;
-    // Both settings run on GameOS' windowed path: Windowed off is a borderless
-    // window over the whole monitor, not exclusive fullscreen (which changes
-    // the display mode and is unreliable on current Windows/drivers).
-    const bool want = GetConfig().display_enabled ? true : DesiredWindowed();
-    g_windowed_launch = has_switch;
-    Log("launch: -window %s, Windowed setting %s\n", has_switch ? "present" : "absent",
-        want ? "on" : "off");
-    if (!GetConfig().relaunch || has_switch == want) {
+    if (FindWindowSwitch(command_line) != std::wstring::npos) {
+        return;  // shortcut and normal launches already pass -window
+    }
+    const Config& config = GetConfig();
+    const bool want = config.display_enabled ? true : DesiredWindowed();
+    if (!config.relaunch || !want) {
         return;
     }
     wchar_t guard[4] = {};
     if (GetEnvironmentVariableW(kRelaunchGuard, guard, 4)) {
-        // Already relaunched once; never loop. display.cpp switches the mode
-        // at runtime instead.
-        Log("launch: relaunch guard set; continuing without relaunch\n");
-        return;
+        return;  // already relaunched once; never loop
     }
-    if (want) {
-        command_line += L" -window";
-    } else {
-        size_t erase_from = at;
-        size_t erase_len = 7;
-        if (erase_from > 0 && iswspace(command_line[erase_from - 1])) {
-            --erase_from;
-            ++erase_len;
-        }
-        command_line.erase(erase_from, erase_len);
-    }
+    command_line += L" -window";
     SetEnvironmentVariableW(kRelaunchGuard, L"1");
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -348,12 +344,24 @@ void EnsureLaunchMode() {
                        nullptr, &startup, &process)) {
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
-        Log("launch: relaunched as: %ls\n", command_line.c_str());
         TerminateProcess(GetCurrentProcess(), 0);
         return;
     }
-    Log("launch: relaunch failed (%lu)\n", GetLastError());
     SetEnvironmentVariableW(kRelaunchGuard, nullptr);
+}
+
+bool WindowedLaunch() {
+    InitOnceExecuteOnce(&g_launch_once, LaunchModeInit, nullptr, nullptr);
+    return g_windowed_launch;
+}
+
+void LogLaunchMode() {
+    const bool has_switch = WindowedLaunch();
+    // Both settings run on GameOS' windowed path: Windowed off is a borderless
+    // window over the whole monitor, not exclusive fullscreen.
+    const bool want = GetConfig().display_enabled ? true : DesiredWindowed();
+    Log("launch: -window %s, Windowed setting %s\n", has_switch ? "present" : "absent",
+        want ? "on" : "off");
 }
 
 namespace {

@@ -103,7 +103,9 @@ not loaded, and a local `ddraw.dll` loads too late for startup decisions.
 The game always runs on GameOS' windowed path. If `-window` is missing, the
 proxy relaunches the game once with it (an environment guard prevents loops);
 the first process exits before the game initializes. The patched shortcuts
-pass `-window` directly.
+pass `-window` directly. (The relaunch stays in `DllMain` because `dinput.dll`
+is loaded after the game/CRT reads its command line; the rest of the startup
+work runs on the worker thread or lazily; issue #204.)
 
 ## How it works
 
@@ -364,9 +366,16 @@ are unchanged; only the picture comes from the HD file. How:
   is drawn in the view (Media Foundation's video processor resizes), four
   frames ahead, kept on the game's clock for that stream; a clock that jumps
   back (a loop) seeks the HD file. Media Foundation is delay-loaded, so a
-  Windows N edition without it just keeps the original movies.
+  Windows N edition without it just keeps the original movies. Decode
+  buffers are bounded (one frame at most 64 MB, all players 320 MB total),
+  allocated outside `g_lock`, reused without zero-filling, and swapped in
+  under the lock so a whole-frame copy never blocks the render thread;
+  allocation failures keep the original movie. Closed players release their
+  GPU layer textures on the render thread.
 - **Present.** A movie is shown only in the frames GameOS drew it. One drawn
-  over the whole picture (intros, campaign) replaces the scale. In a box, the
+  over the whole picture (intros, campaign) replaces the scale; with
+  Direct3D 11 it is drawn as a direct GPU overlay (no render-target readback
+  or CPU snapshot). In a box, the
   menu usually draws over the movie (buttons, frames, the dark glass over the
   main menu's centre loop, the sponsor pictures over the static), so right
   after GameOS' draw the proxy snapshots the movie's rectangle of the back
@@ -722,28 +731,33 @@ are bad. `input_probe.cpp`:
 
 1. **Probe.** Before the game's first enumeration, the hook runs
    `rundll32.exe "<game>\dinput.dll",ProbeInputDevices <mode>|<skip list>|<file>`
-   (32-bit rundll32, `CREATE_NO_WINDOW`; DllMain does nothing but resolve the
-   real DirectInput when the host is rundll32). The mode is `S` (list the
-   controllers and open them: the default), `A` (`other_devices=1`: list
-   every device and open controllers and other devices), or `T<n>` (list one
-   `DIDEVTYPE`; used for the fallback below). The probe creates each device
-   it opens, sets the joystick data format, the cooperative level (hidden
-   window), acquires, polls and reads it. It writes each step to the file
-   before taking it; a crash is recorded by its own unhandled-exception
-   filter (`crash C0000005 dinput.dll+0x...`) and ends the process without
-   Windows Error Reporting. The hook keeps the device the probe stopped on
-   from the game and runs another round without it (up to 4 rounds, 6 s
-   each), so the devices after it are checked too. Measured: the `S` round
-   opens and reads the Logitech Extreme 3D in about 0.7 s (process start,
-   DirectInput, enumeration); an `A` round opened 28 devices in 0.3 s.
+   (32-bit rundll32, `CREATE_NO_WINDOW`; DllMain does no work in that host;
+   `ProbeInputDevices` resolves the real DirectInput only when it runs). The
+   mode is `S` (list the controllers and open them: the default), `A`
+   (`other_devices=1`: list every device and open controllers and other
+   devices), or `T<n>` (list one `DIDEVTYPE`; used for the fallback below).
+   The probe creates each device it opens, sets the joystick data format, the
+   cooperative level (hidden window), acquires, polls and reads it. It writes
+   each step to the file before taking it; a crash is recorded by its own
+   unhandled-exception filter (`crash C0000005 dinput.dll+0x...`) and ends
+   the process without Windows Error Reporting. The hook keeps the device the
+   probe stopped on from the game and runs another round without it (up to 4
+   rounds, 6 s each), so the devices after it are checked too. Measured: the
+   `S` round opens and reads the Logitech Extreme 3D in about 0.7 s (process
+   start, DirectInput, enumeration); an `A` round opened 28 devices in 0.3 s.
+   The result is cached in `[probe]` of `mw4hook-input.ini` keyed by a
+   DirectInput-free fingerprint of the attached raw-input devices (and the
+   `other_devices` mode); `[probe-blocked]` stores devices the probe found
+   bad. With the same devices on the next launch the probe is skipped
+   (`input: device set unchanged; reusing the previous probe result`).
 2. **Crash memory** (`mw4hook-input.ini` next to the game). Before the game
    opens a controller it is written to `[opening]` and removed when the open
    returns. An entry left there means the game closed during that open: at
    the next start it moves to `[skip]` and the device is not offered again
    (`input: the game closed while opening "..." last time; it is skipped from
-   now on`). Delete the file to try the device again. The file exists only
-   while there is something to remember; uninstall removes it. This also
-   covers machines where the probe cannot run.
+   now on`). Delete the file to try the device again (this also clears the
+   cached probe result). Uninstall removes it. This also covers machines
+   where the probe cannot run.
 3. The guard above, and `[input] controllers=0`.
 
 Every decision is logged: `dinput: device "..." (controller, ...) not offered

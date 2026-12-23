@@ -588,10 +588,7 @@ bool GyroAimEnabled() { return g_gyro != 0; }
 void SetGyroAim(bool enabled) {
     InterlockedExchange(&g_gyro, enabled ? 1 : 0);
     wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (slash) {
-        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook.ini");
+    if (GameFilePath(path, MAX_PATH, L"mw4hook.ini")) {
         WritePrivateProfileStringW(L"aim", L"gyro", enabled ? L"1" : L"0", path);
     }
     Log("aim: gyro aim %s\n", enabled ? "on" : "off");

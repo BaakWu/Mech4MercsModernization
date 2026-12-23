@@ -443,11 +443,16 @@ void DumpScript(const unsigned char* entry) {
     }
     char path[MAX_PATH];
     DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
-    char* slash = n ? strrchr(path, '\\') : nullptr;
+    char* slash = (n > 0 && n < MAX_PATH) ? strrchr(path, '\\') : nullptr;
     if (!slash) {
         return;
     }
-    strcpy_s(slash + 1, MAX_PATH - (slash + 1 - path), "mw4hook-scripts");
+    const size_t remaining = MAX_PATH - static_cast<size_t>(slash + 1 - path);
+    static const char kScripts[] = "mw4hook-scripts";
+    if (remaining <= sizeof(kScripts) - 1) {
+        return;
+    }
+    memcpy(slash + 1, kScripts, sizeof(kScripts));
     CreateDirectoryA(path, nullptr);
     const char* base = name;
     for (int i = 0; i < len; ++i) {
@@ -461,7 +466,9 @@ void DumpScript(const unsigned char* entry) {
         Log("script: load %.*s\n", static_cast<int>(name + len - base), base);
     }
     char file[MAX_PATH];
-    sprintf_s(file, "%s\\%.*s", path, static_cast<int>(name + len - base), base);
+    if (sprintf_s(file, "%s\\%.*s", path, static_cast<int>(name + len - base), base) < 0) {
+        return;
+    }
     HANDLE h = CreateFileA(file, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
                            nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -476,11 +483,16 @@ void DumpScript(const unsigned char* entry) {
 std::string InstalledVersion() {
     char path[MAX_PATH];
     DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
-    char* slash = n ? strrchr(path, '\\') : nullptr;
+    char* slash = (n > 0 && n < MAX_PATH) ? strrchr(path, '\\') : nullptr;
     if (!slash) {
         return {};
     }
-    strcpy_s(slash + 1, MAX_PATH - (slash + 1 - path), "mw4patch-install.ini");
+    const size_t remaining = MAX_PATH - static_cast<size_t>(slash + 1 - path);
+    static const char kRecord[] = "mw4patch-install.ini";
+    if (remaining <= sizeof(kRecord) - 1) {
+        return {};
+    }
+    memcpy(slash + 1, kRecord, sizeof(kRecord));
     HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -1060,10 +1072,7 @@ void ReportTerrainMap(const char* name, size_t len) {
     static TerrainMap_t report = nullptr;
     if (!report) {
         wchar_t path[MAX_PATH];
-        const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        wchar_t* slash = n ? wcsrchr(path, L'\\') : nullptr;
-        if (slash) {
-            wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"ddraw.dll");
+        if (GameFilePath(path, MAX_PATH, L"ddraw.dll")) {
             if (HMODULE ddraw = GetModuleHandleW(path)) {
                 report = reinterpret_cast<TerrainMap_t>(GetProcAddress(ddraw, "Mw4TerrainMap"));
             }
@@ -1305,8 +1314,11 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         const DWORD stored = *reinterpret_cast<DWORD*>(entry + kEntryStored);
         const DWORD size = *reinterpret_cast<DWORD*>(entry + kEntrySize);
         char* data = *reinterpret_cast<char**>(entry + kEntryData);
-        // Only a decompressed member owns a private buffer that is safe to edit.
-        if (!data || stored >= size || size > 1024 * 1024) {
+        // Only a decompressed member owns a private buffer that is safe to
+        // edit (same ownership/offset check as ExtendInstantAction and the
+        // HUD sharpener).
+        if (!data || stored >= size || size > 1024 * 1024 || !entry[0x26] ||
+            *reinterpret_cast<int*>(entry + 0x20) == -1) {
             Log("script: %s not in a private buffer; skipped\n", name);
             return;
         }

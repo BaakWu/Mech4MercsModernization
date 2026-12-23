@@ -671,12 +671,9 @@ bool PatchSlot(void** slot, void* value) {
 // [debug] hud_anchor_<Class>=left|center|right|none.
 void ReadAnchorOverrides() {
     wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (!slash) {
+    if (!GameFilePath(path, MAX_PATH, L"mw4hook.ini")) {
         return;
     }
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook.ini");
     for (HudClass& c : g_classes) {
         wchar_t key[64];
         wsprintfW(key, L"hud_anchor_%S", c.name);
@@ -822,10 +819,8 @@ bool InstallHudLayoutHooks() {
             Log("hudlayout: %s draw slot not patched\n", c.name);
         }
     }
-    DWORD len = GetModuleFileNameW(nullptr, g_trace_req, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(g_trace_req, L'\\') : nullptr;
-    if (slash) {
-        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_trace_req), L"mw4hook-hudtrace.req");
+    if (!GameFilePath(g_trace_req, MAX_PATH, L"mw4hook-hudtrace.req")) {
+        g_trace_req[0] = L'\0';
     }
     Log("hudlayout: installed (%d HUD components; aspect %s; smooth lines %s; trace %s)\n",
         found, g_aspect ? "on" : "off", g_smooth ? "on" : "off", g_trace_enabled ? "on" : "off");

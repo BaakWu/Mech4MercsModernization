@@ -1,10 +1,9 @@
 // mw4hook - runtime compatibility layer for MW4 Mercenaries 3.1c
 //
 // dinput.dll proxy. The game imports dinput.dll statically, so this proxy is
-// loaded during startup, before the game parses its command line. The proxy
-// makes the launch mode match the Windowed setting (relaunching once if the
-// -window switch has to be added or removed) and installs the display, window
-// and shell-script hooks.
+// loaded during startup. A raw launch without -window is relaunched once with
+// it; the display, window and shell-script hooks are installed by a worker
+// thread rather than DllMain (issue #204).
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN
@@ -33,17 +32,25 @@ constexpr int kMwoPilotVanilla = 210;
 // Free market vanilla filter report: items before, items after (set only).
 constexpr int kMwoVanillaTrace = 211;
 
-// Logging
+// Logging / paths
 void LogInit(HINSTANCE self);
 void Log(const char* fmt, ...);
+void ResolveDinputExports();
+// Build <game dir>\<leaf> (or the game directory with a trailing slash)
+// without terminating on a long path; returns false and clears |out| when it
+// does not fit.
+bool GameFilePath(wchar_t* out, size_t cch, const wchar_t* leaf);
+bool GameDirPath(wchar_t* out, size_t cch);
 
 // Install the Win32 window hooks once the main module has usable imports.
 void InstallHooks();
 int InstallWindowHooks();
 
-// Relaunch the game when its -window switch does not match the Windowed
-// setting. Returns only if no relaunch was needed (or it failed).
+// Add -window to a raw launch (see EnsureLaunchMode in window.cpp) and log
+// the resulting launch mode once the config is loaded.
 void EnsureLaunchMode();
+void LogLaunchMode();
+bool WindowedLaunch();
 
 // Replace an imported function by matching its resolved address.
 bool PatchIatByAddress(HMODULE module, const char* dll_name,

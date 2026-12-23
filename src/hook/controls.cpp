@@ -354,10 +354,7 @@ void SetThrottleDecay(bool enabled) {
     InterlockedExchange(&g_decay, enabled ? 1 : 0);
     g_decay_armed = false;  // a throttle already set holds
     wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (slash) {
-        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook.ini");
+    if (GameFilePath(path, MAX_PATH, L"mw4hook.ini")) {
         WritePrivateProfileStringW(L"controls", L"decay", enabled ? L"1" : L"0", path);
     }
     Log("controls: throttle decay %s\n", enabled ? "on" : "off");

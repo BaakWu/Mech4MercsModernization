@@ -5,6 +5,8 @@
 // unique, nothing is patched and the feature stays off.
 #include "hook.h"
 
+#include <tlhelp32.h>
+
 #include <cstdlib>
 #include <cstring>
 
@@ -93,7 +95,137 @@ unsigned char* FindUnique(const char* name, const char* pattern) {
     return found;
 }
 
-bool WriteCode(void* address, const void* data, size_t size) {
+// Suspends every other thread in the process so a multi-byte code edit can
+// never race an instruction fetch. The caller must only do process-local,
+// lock-free work (VirtualProtect/memcpy/FlushInstructionCache) while it is
+// active. If a thread cannot be opened/suspended, no threads stay suspended.
+class SuspendedThreads {
+public:
+    SuspendedThreads() = default;
+    ~SuspendedThreads() { Resume(); }
+    SuspendedThreads(const SuspendedThreads&) = delete;
+    SuspendedThreads& operator=(const SuspendedThreads&) = delete;
+
+    bool Suspend(void* avoid_address, size_t avoid_size) {
+        const DWORD self = GetCurrentProcessId();
+        const DWORD self_tid = GetCurrentThreadId();
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        THREADENTRY32 entry{};
+        entry.dwSize = sizeof(entry);
+        bool ok = true;
+        if (Thread32First(snapshot, &entry)) {
+            do {
+                if (entry.th32OwnerProcessID != self || entry.th32ThreadID == self_tid) {
+                    continue;
+                }
+                HANDLE thread = OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                    FALSE, entry.th32ThreadID);
+                if (!thread) {
+                    continue;  // a thread that exited during the snapshot
+                }
+                if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
+                    CloseHandle(thread);
+                    continue;
+                }
+                CONTEXT context{};
+                context.ContextFlags = CONTEXT_CONTROL;
+                const bool have_context = GetThreadContext(thread, &context) != FALSE;
+                if (have_context && avoid_address &&
+                    context.Eip >= reinterpret_cast<uintptr_t>(avoid_address) &&
+                    context.Eip < reinterpret_cast<uintptr_t>(avoid_address) + avoid_size) {
+                    ResumeThread(thread);
+                    CloseHandle(thread);
+                    ok = false;
+                    break;
+                }
+                if (count_ >= kMaxThreads) {
+                    ResumeThread(thread);
+                    CloseHandle(thread);
+                    ok = false;
+                    break;
+                }
+                threads_[count_++] = thread;
+            } while (Thread32Next(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+        if (!ok) {
+            Resume();
+        }
+        return ok;
+    }
+
+    void Resume() {
+        while (count_ > 0) {
+            HANDLE thread = threads_[--count_];
+            ResumeThread(thread);
+            CloseHandle(thread);
+        }
+    }
+
+private:
+    static constexpr int kMaxThreads = 512;
+    HANDLE threads_[kMaxThreads] = {};
+    int count_ = 0;
+};
+
+// Replaces |size| bytes at |address|. With all other threads suspended the
+// page is made writable (not executable-writable) for the copy and restored
+// afterwards, so no RWX page is created and no thread can observe a torn
+// instruction. If suspension cannot be used, small edits fall back to an
+// atomic 64-bit exchange on a briefly-RWX page.
+bool PatchBytes(void* address, const void* data, size_t size) {
+    if (!address || !data || size == 0) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        SuspendedThreads suspended;
+        if (!suspended.Suspend(address, size)) {
+            if (attempt < 19) {
+                Sleep(1);
+                continue;
+            }
+            break;
+        }
+        DWORD old = 0;
+        if (!VirtualProtect(address, size, PAGE_READWRITE, &old)) {
+            return false;
+        }
+        memcpy(address, data, size);
+        VirtualProtect(address, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), address, size);
+        return true;
+    }
+    if (size <= 8) {
+        DWORD old = 0;
+        if (!VirtualProtect(address, 8, PAGE_EXECUTE_READWRITE, &old)) {
+            return false;
+        }
+        unsigned char patch[8];
+        memcpy(patch, address, 8);
+        memcpy(patch, data, size);
+        LONGLONG replacement;
+        memcpy(&replacement, patch, 8);
+        LONGLONG original = *reinterpret_cast<volatile LONGLONG*>(address);
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const LONGLONG previous = InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONGLONG*>(address), replacement, original);
+            if (previous == original) {
+                VirtualProtect(address, 8, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), address, 8);
+                return true;
+            }
+            original = previous;
+            memcpy(patch, &original, 8);
+            memcpy(patch, data, size);
+            memcpy(&replacement, patch, 8);
+        }
+        VirtualProtect(address, 8, old, &old);
+        return false;
+    }
     DWORD old = 0;
     if (!VirtualProtect(address, size, PAGE_EXECUTE_READWRITE, &old)) {
         return false;
@@ -104,17 +236,23 @@ bool WriteCode(void* address, const void* data, size_t size) {
     return true;
 }
 
+bool WriteCode(void* address, const void* data, size_t size) {
+    return PatchBytes(address, data, size);
+}
+
 // Replace the first |stolen| bytes of |target| with a jump to |hook|. The
 // stolen instructions must be position independent (callers pass patterns
 // that guarantee this). Returns a trampoline that runs them and continues at
-// target + stolen. The jump is written with one 8-byte atomic exchange so a
-// thread can never execute a half-written instruction.
+// target + stolen. The trampoline is written read-write and then made RX;
+// the target is patched under suspended threads.
 void* InstallDetour(unsigned char* target, size_t stolen, void* hook, void** trampoline_out) {
-    if (!target || stolen < 5 || stolen > 16) {
+    if (!target || !hook || !trampoline_out || stolen < 5 || stolen > 16) {
         return nullptr;
     }
+    unsigned char original[8];
+    memcpy(original, target, sizeof(original));
     auto* trampoline = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!trampoline) {
         return nullptr;
     }
@@ -122,29 +260,65 @@ void* InstallDetour(unsigned char* target, size_t stolen, void* hook, void** tra
     trampoline[stolen] = 0xE9;
     *reinterpret_cast<LONG*>(trampoline + stolen + 1) =
         static_cast<LONG>((target + stolen) - (trampoline + stolen + 5));
+    DWORD old = 0;
+    if (!VirtualProtect(trampoline, 64, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return nullptr;
+    }
     FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
-    // Publish the trampoline before the jump goes live.
-    *reinterpret_cast<void* volatile*>(trampoline_out) = trampoline;
-    MemoryBarrier();
 
     unsigned char patch[8];
-    memcpy(patch, target, 8);
+    memcpy(patch, original, sizeof(patch));
     patch[0] = 0xE9;
     *reinterpret_cast<LONG*>(patch + 1) =
         static_cast<LONG>(static_cast<unsigned char*>(hook) - (target + 5));
 
-    DWORD old = 0;
-    if (!VirtualProtect(target, 8, PAGE_EXECUTE_READWRITE, &old)) {
-        *trampoline_out = nullptr;
-        return nullptr;  // trampoline intentionally leaked: it may be published
+    // Publish before the jump goes live; another thread may call through the
+    // hook as soon as the target bytes change.
+    *reinterpret_cast<void* volatile*>(trampoline_out) = trampoline;
+    MemoryBarrier();
+
+    bool patched = false;
+    for (int attempt = 0; attempt < 20 && !patched; ++attempt) {
+        SuspendedThreads suspended;
+        if (suspended.Suspend(target, 8)) {
+            if (memcmp(target, original, sizeof(original)) != 0) {
+                break;  // changed underneath us
+            }
+            DWORD target_old = 0;
+            if (!VirtualProtect(target, 8, PAGE_READWRITE, &target_old)) {
+                break;
+            }
+            memcpy(target, patch, 8);
+            VirtualProtect(target, 8, target_old, &target_old);
+            FlushInstructionCache(GetCurrentProcess(), target, 8);
+            patched = true;
+            break;
+        }
+        Sleep(1);
     }
-    LONGLONG original = *reinterpret_cast<volatile LONGLONG*>(target);
-    LONGLONG replacement;
-    memcpy(&replacement, patch, 8);
-    InterlockedCompareExchange64(reinterpret_cast<volatile LONGLONG*>(target),
-                                 replacement, original);
-    VirtualProtect(target, 8, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), target, 8);
+    if (!patched) {
+        // Fallback: atomic 8-byte exchange on a briefly executable-writable
+        // page, only if the target still has the snapshot we trampolined.
+        const LONGLONG snapshot = *reinterpret_cast<const LONGLONG*>(original);
+        LONGLONG replacement;
+        memcpy(&replacement, patch, 8);
+        DWORD target_old = 0;
+        if (VirtualProtect(target, 8, PAGE_EXECUTE_READWRITE, &target_old)) {
+            const LONGLONG previous = InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONGLONG*>(target), replacement, snapshot);
+            VirtualProtect(target, 8, target_old, &target_old);
+            if (previous == snapshot) {
+                FlushInstructionCache(GetCurrentProcess(), target, 8);
+                patched = true;
+            }
+        }
+    }
+    if (!patched) {
+        *reinterpret_cast<void* volatile*>(trampoline_out) = nullptr;
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return nullptr;
+    }
     return trampoline;
 }
 

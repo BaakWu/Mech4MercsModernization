@@ -1,11 +1,14 @@
 // mw4hook - dinput.dll proxy entry point.
 //
 // The game imports dinput.dll statically, so this module is loaded during
-// startup. If the -window switch does not match the Windowed setting in
-// options.ini, the proxy relaunches the game once with the switch added or
-// removed; the (re)launched process then installs the display, window and
-// shell-script hooks.
+// startup. A raw launch without -window is relaunched once with it; the
+// relaunch has to happen before the game/CRT reads its command line, so that
+// one check remains in DllMain. All other startup work (config/logging,
+// DLL loads, code patching, display init, hooks) runs on the worker thread
+// or lazily (issues #204, #207).
 #include "hook.h"
+
+#include <cstdio>
 
 namespace {
 
@@ -61,11 +64,14 @@ void DumpImage() {
 
     wchar_t path[MAX_PATH];
     DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
+    wchar_t* slash = (len > 0 && len < MAX_PATH) ? wcsrchr(path, L'\\') : nullptr;
     if (!slash) {
         return;
     }
-    wsprintfW(slash + 1, L"mw4hook-image-%lu.bin", GetCurrentProcessId());
+    if (swprintf_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook-image-%lu.bin",
+                   GetCurrentProcessId()) < 0) {
+        return;
+    }
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -99,7 +105,11 @@ DWORD WINAPI HudThread(LPVOID) {
     return 0;
 }
 
-DWORD WINAPI HookThread(LPVOID) {
+DWORD WINAPI HookThread(LPVOID instance) {
+    mw4hook::LogInit(static_cast<HINSTANCE>(instance));
+    mw4hook::Log("dllmain: hook worker started\n");
+    mw4hook::DisplayInit();
+    mw4hook::LogLaunchMode();
     const mw4hook::Config& config = mw4hook::GetConfig();
     bool display_done = !config.hooks_enabled || !config.display_enabled;
     bool script_done = !config.hooks_enabled || !config.checkbox_enabled;
@@ -112,6 +122,9 @@ DWORD WINAPI HookThread(LPVOID) {
     bool movies_done = !config.hooks_enabled;
     // Before GameOS loads dsound.dll and creates its buffers.
     if (config.hooks_enabled) {
+        mw4hook::InstallImagehlpRedirect();
+        mw4hook::ResolveDinputExports();
+        mw4hook::AutomationInit();
         mw4hook::InstallSoundHooks();
         HANDLE hud = CreateThread(nullptr, 0, HudThread, nullptr, 0, nullptr);
         if (hud) {
@@ -185,28 +198,24 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
         // The input probe (input_probe.cpp) runs this DLL in rundll32: only
-        // the real DirectInput is needed there; no hooks, log or relaunch.
+        // the real DirectInput is needed there; no hooks, log or startup work.
         wchar_t host[MAX_PATH];
         const DWORD len = GetModuleFileNameW(nullptr, host, MAX_PATH);
-        const wchar_t* name = len ? wcsrchr(host, L'\\') : nullptr;
+        const wchar_t* name = (len > 0 && len < MAX_PATH) ? wcsrchr(host, L'\\') : nullptr;
         if (name && _wcsicmp(name + 1, L"rundll32.exe") == 0) {
-            mw4hook::ResolveDinputExports();
-            return TRUE;
+            return TRUE;  // the probe resolves only what it needs in ProbeInputDevices
         }
-        mw4hook::LogInit(instance);
-        mw4hook::Log("dllmain: process attach\n");
-        mw4hook::InstallImagehlpRedirect();
+        // Raw launches without -window are relaunched once before the game
+        // starts (dinput.dll is loaded after the game has read its command
+        // line, so an in-memory rewrite is too late). Everything else runs on
+        // the worker: no log/profile I/O, DLL loading or code patching here.
+        if (name && _wcsicmp(name + 1, L"MW4Mercs.exe") == 0) {
+            mw4hook::EnsureLaunchMode();
+        }
         EnableDpiAwareness();
-        mw4hook::ResolveDinputExports();
-        mw4hook::DisplayInit();
-        mw4hook::EnsureLaunchMode();
-        mw4hook::AutomationInit();
-        mw4hook::Log("dllmain: attach complete\n");
-        HANDLE thread = CreateThread(nullptr, 0, HookThread, nullptr, 0, nullptr);
+        HANDLE thread = CreateThread(nullptr, 0, HookThread, instance, 0, nullptr);
         if (thread) {
             CloseHandle(thread);
-        } else {
-            mw4hook::Log("dllmain: CreateThread failed\n");
         }
     }
     return TRUE;

@@ -27,6 +27,7 @@
 
 #include <ddraw.h>
 #include <d3d.h>
+#include <tlhelp32.h>
 
 #include <cmath>
 #include <cstdarg>
@@ -92,6 +93,41 @@ void Log(const char* fmt, ...) {
     WriteFile(g_log, buffer, static_cast<DWORD>(n), &written, nullptr);
 }
 
+bool GameDirFile(const wchar_t* leaf, wchar_t* out, size_t cch) {
+    if (!out || cch < 2 || !leaf) {
+        return false;
+    }
+    const DWORD len = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cch));
+    wchar_t* slash = (len > 0 && len < cch) ? wcsrchr(out, L'\\') : nullptr;
+    if (!slash) {
+        out[0] = L'\0';
+        return false;
+    }
+    const size_t dir = static_cast<size_t>(slash - out) + 1;
+    const size_t n = wcslen(leaf);
+    if (dir + n >= cch) {
+        out[0] = L'\0';
+        return false;
+    }
+    memcpy(slash + 1, leaf, (n + 1) * sizeof(wchar_t));
+    return true;
+}
+
+HMODULE LoadSystemLibrary(const wchar_t* name) {
+    wchar_t path[MAX_PATH] = {};
+    const UINT n = GetSystemDirectoryW(path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 32) {
+        return nullptr;
+    }
+    const size_t dir = wcslen(path);
+    if (dir + 1 + wcslen(name) >= MAX_PATH) {
+        return nullptr;
+    }
+    path[dir] = L'\\';
+    memcpy(path + dir + 1, name, (wcslen(name) + 1) * sizeof(wchar_t));
+    return LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
 // Legacy Direct3D 7 refuses a render target wider or taller than 2048
 // (d3dim700.dll: "mov eax,800h; cmp; ja"). It is an artificial runtime
 // check, not a hardware limit. Patch the immediate to -1 in memory; no
@@ -102,14 +138,7 @@ void PatchD3DimLimit() {
         Log("d3dim: resolution hack off\n");
         return;
     }
-    wchar_t path[MAX_PATH];
-    UINT n = GetSystemDirectoryW(path, MAX_PATH);
-    if (n == 0 || n + 20 >= MAX_PATH) {
-        Log("d3dim: system path unavailable\n");
-        return;
-    }
-    wcscat_s(path, L"\\d3dim700.dll");
-    HMODULE d3dim = LoadLibraryW(path);
+    HMODULE d3dim = LoadSystemLibrary(L"d3dim700.dll");
     if (!d3dim) {
         Log("d3dim: load failed (%lu)\n", GetLastError());
         return;
@@ -153,16 +182,9 @@ void PatchD3DimLimit() {
 
 void LoadConfig() {
     wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    if (!GameDirFile(L"mw4hook.ini", path, MAX_PATH)) {
         return;
     }
-    wchar_t* slash = wcsrchr(path, L'\\');
-    if (!slash) {
-        return;
-    }
-    slash[1] = L'\0';
-    wcscat_s(path, MAX_PATH, L"mw4hook.ini");
     g_stretch_enabled =
         GetPrivateProfileIntW(L"frontend", L"stretch", 1, path) != 0;
     wchar_t filter[32] = {};
@@ -199,22 +221,15 @@ void LoadConfig() {
         return;
     }
 
-    len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    wchar_t dir[MAX_PATH];
+    if (!GameDirFile(L"mw4hook-logs", dir, MAX_PATH)) {
         return;
     }
-    slash = wcsrchr(path, L'\\');
-    if (!slash) {
+    CreateDirectoryW(dir, nullptr);
+    if (swprintf_s(path, MAX_PATH, L"%s\\mw4hook-ddraw-%lu.log", dir,
+                   GetCurrentProcessId()) <= 0) {
         return;
     }
-    slash[1] = L'\0';
-    // In the hook's log folder (log.cpp; the dinput hook keeps the last
-    // three sessions there).
-    wcscat_s(path, L"mw4hook-logs\\");
-    CreateDirectoryW(path, nullptr);
-    wchar_t name[64];
-    wsprintfW(name, L"mw4hook-ddraw-%lu.log", GetCurrentProcessId());
-    wcscat_s(path, name);
     g_log = CreateFileW(path, FILE_APPEND_DATA,
                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -222,13 +237,7 @@ void LoadConfig() {
 
 FARPROC Resolve(const char* name) {
     if (!g_real_ddraw) {
-        wchar_t path[MAX_PATH];
-        UINT len = GetSystemDirectoryW(path, MAX_PATH);
-        if (len == 0 || len + 16 >= MAX_PATH) {
-            return nullptr;
-        }
-        wcscat_s(path, L"\\ddraw.dll");
-        g_real_ddraw = LoadLibraryW(path);
+        g_real_ddraw = LoadSystemLibrary(L"ddraw.dll");
         Log("real ddraw: %p\n", g_real_ddraw);
     }
     if (!g_real_ddraw) {
@@ -304,10 +313,7 @@ int ShellModeFromHook() {
     static bool searched = false;
     if (!searched) {
         wchar_t path[MAX_PATH];
-        DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-        if (slash) {
-            wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"dinput.dll");
+        if (GameDirFile(L"dinput.dll", path, MAX_PATH)) {
             HMODULE hook = GetModuleHandleW(path);
             if (hook) {
                 searched = true;
@@ -329,10 +335,7 @@ int AimMarkerFromHook(float* yaw, float* pitch) {
     static bool searched = false;
     if (!searched) {
         wchar_t path[MAX_PATH];
-        DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-        if (slash) {
-            wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"dinput.dll");
+        if (GameDirFile(L"dinput.dll", path, MAX_PATH)) {
             HMODULE hook = GetModuleHandleW(path);
             if (hook) {
                 searched = true;
@@ -587,13 +590,7 @@ HRESULT WINAPI Hook_GetAttachedSurface(IDirectDrawSurface7* self,
 // ---------------------------------------------------------------------------
 
 bool GameDirPath(const wchar_t* name, wchar_t* out, size_t cch) {
-    DWORD len = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cch));
-    wchar_t* slash = len ? wcsrchr(out, L'\\') : nullptr;
-    if (!slash) {
-        return false;
-    }
-    slash[1] = L'\0';
-    return wcscat_s(out, cch, name) == 0;
+    return GameDirFile(name, out, cch);
 }
 
 bool TakeShotRequest(wchar_t* out_path, size_t cch) {
@@ -623,10 +620,13 @@ bool TakeShotRequest(wchar_t* out_path, size_t cch) {
             name[i] = '\0';
         }
     }
-    wchar_t wide[MAX_PATH];
-    MultiByteToWideChar(CP_ACP, 0, name, -1, wide, MAX_PATH);
+    wchar_t wide[MAX_PATH] = {};
+    const int wlen = MultiByteToWideChar(CP_ACP, 0, name, -1, wide, MAX_PATH);
+    if (wlen <= 0) {
+        return false;
+    }
     if (wcschr(wide, L'\\') || wcschr(wide, L'/')) {
-        wcscpy_s(out_path, cch, wide);
+        wcsncpy_s(out_path, cch, wide, _TRUNCATE);
         return true;
     }
     return GameDirPath(wide, out_path, cch);
@@ -1461,12 +1461,9 @@ void ReloadFilter() {
     }
     last = now;
     wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    wchar_t* slash = len ? wcsrchr(path, L'\\') : nullptr;
-    if (!slash) {
+    if (!GameDirFile(L"mw4hook-d3dfilter.txt", path, MAX_PATH)) {
         return;
     }
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"mw4hook-d3dfilter.txt");
     FILE* file = nullptr;
     int count = 0;
     if (_wfopen_s(&file, path, L"r") == 0 && file) {
@@ -2296,10 +2293,57 @@ void* g_pfn_GetSurfaceFromDC = nullptr;
 void* g_pfn_RegisterSpecialCase = nullptr;
 void* g_pfn_ReleaseDDThreadLock = nullptr;
 void* g_pfn_SetAppCompatData = nullptr;
+}  // extern "C"
 
-#define MW4_DDRAW_THUNK(name)                 \
-    __declspec(naked) void Proxy_##name() {   \
-        __asm { jmp dword ptr[g_pfn_##name] } \
+// Initialization is lazy (on first exported call), not in DllMain: loading
+// system ddraw/d3dim700, reading the ini and patching code under the loader
+// lock could deadlock. INIT_ONCE serializes concurrent first calls.
+namespace {
+HINSTANCE g_instance = nullptr;
+INIT_ONCE g_ddraw_init_once = INIT_ONCE_STATIC_INIT;
+
+BOOL CALLBACK DdrawInitOnce(PINIT_ONCE, PVOID, PVOID*) {
+    LoadConfig();
+    Log("ddraw proxy attached\n");
+    if (g_d3d_census) {
+        mw4census::Init(&Log, g_instance);
+    }
+    PatchD3DimLimit();
+    Resolve("DirectDrawCreate");
+    g_pfn_AcquireDDThreadLock = reinterpret_cast<void*>(Resolve("AcquireDDThreadLock"));
+    g_pfn_CompleteCreateSysmemSurface = reinterpret_cast<void*>(Resolve("CompleteCreateSysmemSurface"));
+    g_pfn_D3DParseUnknownCommand = reinterpret_cast<void*>(Resolve("D3DParseUnknownCommand"));
+    g_pfn_DDGetAttachedSurfaceLcl = reinterpret_cast<void*>(Resolve("DDGetAttachedSurfaceLcl"));
+    g_pfn_DDInternalLock = reinterpret_cast<void*>(Resolve("DDInternalLock"));
+    g_pfn_DDInternalUnlock = reinterpret_cast<void*>(Resolve("DDInternalUnlock"));
+    g_pfn_DSoundHelp = reinterpret_cast<void*>(Resolve("DSoundHelp"));
+    g_pfn_DirectDrawCreateClipper = reinterpret_cast<void*>(Resolve("DirectDrawCreateClipper"));
+    g_pfn_DirectDrawEnumerateA = reinterpret_cast<void*>(Resolve("DirectDrawEnumerateA"));
+    g_pfn_DirectDrawEnumerateExA = reinterpret_cast<void*>(Resolve("DirectDrawEnumerateExA"));
+    g_pfn_DirectDrawEnumerateExW = reinterpret_cast<void*>(Resolve("DirectDrawEnumerateExW"));
+    g_pfn_DirectDrawEnumerateW = reinterpret_cast<void*>(Resolve("DirectDrawEnumerateW"));
+    g_pfn_DllCanUnloadNow = reinterpret_cast<void*>(Resolve("DllCanUnloadNow"));
+    g_pfn_DllGetClassObject = reinterpret_cast<void*>(Resolve("DllGetClassObject"));
+    g_pfn_GetDDSurfaceLocal = reinterpret_cast<void*>(Resolve("GetDDSurfaceLocal"));
+    g_pfn_GetOLEThunkData = reinterpret_cast<void*>(Resolve("GetOLEThunkData"));
+    g_pfn_GetSurfaceFromDC = reinterpret_cast<void*>(Resolve("GetSurfaceFromDC"));
+    g_pfn_RegisterSpecialCase = reinterpret_cast<void*>(Resolve("RegisterSpecialCase"));
+    g_pfn_ReleaseDDThreadLock = reinterpret_cast<void*>(Resolve("ReleaseDDThreadLock"));
+    g_pfn_SetAppCompatData = reinterpret_cast<void*>(Resolve("SetAppCompatData"));
+    return TRUE;
+}
+}  // namespace
+
+extern "C" void EnsureDdrawInit() {
+    InitOnceExecuteOnce(&g_ddraw_init_once, DdrawInitOnce, nullptr, nullptr);
+}
+
+#define MW4_DDRAW_THUNK(name)                      \
+    extern "C" __declspec(naked) void Proxy_##name() { \
+        __asm { pushad }                           \
+        __asm { call EnsureDdrawInit }             \
+        __asm { popad }                            \
+        __asm { jmp dword ptr[g_pfn_##name] }      \
     }
 
 MW4_DDRAW_THUNK(AcquireDDThreadLock)
@@ -2322,7 +2366,6 @@ MW4_DDRAW_THUNK(GetSurfaceFromDC)
 MW4_DDRAW_THUNK(RegisterSpecialCase)
 MW4_DDRAW_THUNK(ReleaseDDThreadLock)
 MW4_DDRAW_THUNK(SetAppCompatData)
-}  // extern "C"
 
 namespace {
 
@@ -2361,6 +2404,7 @@ HRESULT WINAPI Hook_Flip(IDirectDrawSurface7* self, IDirectDrawSurface7* target,
 // and its own size in render pixels. Returns FALSE when recent frames were not
 // scaled, so callers leave the cursor untouched.
 extern "C" BOOL WINAPI Mw4FrontendViewport(RECT* view, SIZE* content) {
+    EnsureDdrawInit();
     EnterCriticalSection(&g_view_lock);
     const bool recent = g_view_time != 0 && GetTickCount() - g_view_time < 500;
     if (recent) {
@@ -2373,6 +2417,7 @@ extern "C" BOOL WINAPI Mw4FrontendViewport(RECT* view, SIZE* content) {
 
 extern "C" HRESULT WINAPI Proxy_DirectDrawCreate(GUID* guid, IDirectDraw** out,
                                                  IUnknown* outer) {
+    EnsureDdrawInit();
     if (g_backend_d3d11) {
         return mw4d3d11::CreateDirectDrawV1(guid, out);
     }
@@ -2394,6 +2439,7 @@ extern "C" HRESULT WINAPI Proxy_DirectDrawCreate(GUID* guid, IDirectDraw** out,
 
 extern "C" HRESULT WINAPI Proxy_DirectDrawCreateEx(GUID* guid, void** out,
                                                    REFIID iid, IUnknown* outer) {
+    EnsureDdrawInit();
     if (g_backend_d3d11) {
         return mw4d3d11::CreateDirectDraw(guid, iid, out);
     }
@@ -2438,6 +2484,7 @@ extern "C" HRESULT WINAPI Proxy_DirectDrawCreateEx(GUID* guid, void** out,
 }
 
 extern "C" __declspec(dllexport) int Mw4D3DLimitRemoved() {
+    EnsureDdrawInit();
     // Direct3D 11 has no 2048-pixel render target limit.
     return (g_d3d_limit_removed || g_backend_d3d11) ? 1 : 0;
 }
@@ -2445,34 +2492,8 @@ extern "C" __declspec(dllexport) int Mw4D3DLimitRemoved() {
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
+        g_instance = instance;
         InitializeCriticalSection(&g_view_lock);
-        LoadConfig();
-        Log("ddraw proxy attached\n");
-        if (g_d3d_census) {
-            mw4census::Init(&Log, instance);
-        }
-        PatchD3DimLimit();
-        Resolve("DirectDrawCreate");
-        g_pfn_AcquireDDThreadLock = reinterpret_cast<void*>(Resolve("AcquireDDThreadLock"));
-        g_pfn_CompleteCreateSysmemSurface = reinterpret_cast<void*>(Resolve("CompleteCreateSysmemSurface"));
-        g_pfn_D3DParseUnknownCommand = reinterpret_cast<void*>(Resolve("D3DParseUnknownCommand"));
-        g_pfn_DDGetAttachedSurfaceLcl = reinterpret_cast<void*>(Resolve("DDGetAttachedSurfaceLcl"));
-        g_pfn_DDInternalLock = reinterpret_cast<void*>(Resolve("DDInternalLock"));
-        g_pfn_DDInternalUnlock = reinterpret_cast<void*>(Resolve("DDInternalUnlock"));
-        g_pfn_DSoundHelp = reinterpret_cast<void*>(Resolve("DSoundHelp"));
-        g_pfn_DirectDrawCreateClipper = reinterpret_cast<void*>(Resolve("DirectDrawCreateClipper"));
-        g_pfn_DirectDrawEnumerateA = reinterpret_cast<void*>(Resolve("DirectDrawEnumerateA"));
-        g_pfn_DirectDrawEnumerateExA = reinterpret_cast<void*>(Resolve("DirectDrawEnumerateExA"));
-        g_pfn_DirectDrawEnumerateExW = reinterpret_cast<void*>(Resolve("DirectDrawEnumerateExW"));
-        g_pfn_DirectDrawEnumerateW = reinterpret_cast<void*>(Resolve("DirectDrawEnumerateW"));
-        g_pfn_DllCanUnloadNow = reinterpret_cast<void*>(Resolve("DllCanUnloadNow"));
-        g_pfn_DllGetClassObject = reinterpret_cast<void*>(Resolve("DllGetClassObject"));
-        g_pfn_GetDDSurfaceLocal = reinterpret_cast<void*>(Resolve("GetDDSurfaceLocal"));
-        g_pfn_GetOLEThunkData = reinterpret_cast<void*>(Resolve("GetOLEThunkData"));
-        g_pfn_GetSurfaceFromDC = reinterpret_cast<void*>(Resolve("GetSurfaceFromDC"));
-        g_pfn_RegisterSpecialCase = reinterpret_cast<void*>(Resolve("RegisterSpecialCase"));
-        g_pfn_ReleaseDDThreadLock = reinterpret_cast<void*>(Resolve("ReleaseDDThreadLock"));
-        g_pfn_SetAppCompatData = reinterpret_cast<void*>(Resolve("SetAppCompatData"));
     } else if (reason == DLL_PROCESS_DETACH) {
         mw4census::Finish();
     }
@@ -2521,4 +2542,90 @@ bool MenuLanczos() { return g_stretch_enabled && g_filter_lanczos; }
 bool NativeRes() { return g_native_res; }
 bool SharpText() { return g_sharp_text; }
 bool SmoothIcons() { return g_smooth_icons; }
+
+bool SafeWriteCode(void* address, const void* data, size_t size) {
+    if (!address || !data || size == 0) {
+        return false;
+    }
+    const DWORD self = GetCurrentProcessId();
+    const DWORD self_tid = GetCurrentThreadId();
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(address);
+    const uintptr_t hi = lo + size;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        HANDLE threads[512] = {};
+        int count = 0;
+        bool conflict = false;
+        bool failed = false;
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) {
+            break;
+        }
+        THREADENTRY32 entry{};
+        entry.dwSize = sizeof(entry);
+        if (Thread32First(snapshot, &entry)) {
+            do {
+                if (entry.th32OwnerProcessID != self || entry.th32ThreadID == self_tid) {
+                    continue;
+                }
+                HANDLE thread = OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                    entry.th32ThreadID);
+                if (!thread) {
+                    continue;
+                }
+                if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
+                    CloseHandle(thread);
+                    continue;
+                }
+                CONTEXT context{};
+                context.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(thread, &context) && context.Eip >= lo && context.Eip < hi) {
+                    ResumeThread(thread);
+                    CloseHandle(thread);
+                    conflict = true;
+                    break;
+                }
+                if (count >= 512) {
+                    ResumeThread(thread);
+                    CloseHandle(thread);
+                    failed = true;
+                    break;
+                }
+                threads[count++] = thread;
+            } while (Thread32Next(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+        if (conflict || failed) {
+            for (int i = 0; i < count; ++i) {
+                ResumeThread(threads[i]);
+                CloseHandle(threads[i]);
+            }
+            if (conflict && attempt < 19) {
+                Sleep(1);
+                continue;
+            }
+            break;
+        }
+        DWORD old = 0;
+        bool ok = VirtualProtect(address, size, PAGE_READWRITE, &old) != FALSE;
+        if (ok) {
+            memcpy(address, data, size);
+            VirtualProtect(address, size, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), address, size);
+        }
+        for (int i = 0; i < count; ++i) {
+            ResumeThread(threads[i]);
+            CloseHandle(threads[i]);
+        }
+        return ok;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(address, size, PAGE_EXECUTE_READWRITE, &old)) {
+        return false;
+    }
+    memcpy(address, data, size);
+    VirtualProtect(address, size, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), address, size);
+    return true;
+}
 }  // namespace mw4ddraw

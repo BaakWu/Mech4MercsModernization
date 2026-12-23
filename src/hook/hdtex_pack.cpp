@@ -49,7 +49,12 @@ struct CamoPicture {
     std::wstring dds;  // the upscaled level-0 picture
     std::string name;
     std::vector<BYTE> v;  // per point: r g b a (base) or r g b (camouflage)
+    size_t point_count = 0;
 };
+constexpr size_t kMaxCamoPoints = 4096;
+constexpr int kMaxCamoCoord = 1023;
+constexpr int kMaxCompostTiles = 64;
+constexpr UINT kMaxDdsDimension = 16384;
 std::vector<POINT> g_camo_points;
 std::vector<CamoPicture> g_camo_bases, g_camo_skins;
 
@@ -62,6 +67,7 @@ struct CompostPic {
     std::wstring file;
     ID3D11ShaderResourceView* srv = nullptr;
     bool tried = false;
+    uint64_t bytes = 0;
 };
 struct CompostStep {
     int kind;  // 0 background, 1 layer, 2 light, 3 piece, 4 picture (CompostDraw)
@@ -104,6 +110,32 @@ int g_active_map = -1;
 // ground tiles were drawn from eaton01's recipe.
 bool g_map_by_name = false;
 std::string g_map_name;
+uint64_t g_terrain_pic_bytes = 0;
+constexpr uint64_t kMaxTerrainPicBytes = 128ull << 20;
+constexpr size_t kMaxTerrainPics = 512;
+
+void ReleaseCompostPicsExcept(int keep) {
+    for (size_t i = 0; i < g_compost.size(); ++i) {
+        if (static_cast<int>(i) == keep) {
+            continue;
+        }
+        for (CompostPic& p : g_compost[i].pics) {
+            if (p.srv) {
+                mw4d3d11::ForgetBound(p.srv);
+                p.srv->Release();
+                p.srv = nullptr;
+                p.bytes = 0;
+                p.tried = false;  // reload if this map is played again
+            }
+        }
+    }
+    g_terrain_pic_bytes = 0;
+    if (keep >= 0 && static_cast<size_t>(keep) < g_compost.size()) {
+        for (const CompostPic& p : g_compost[keep].pics) {
+            g_terrain_pic_bytes += p.bytes;
+        }
+    }
+}
 
 void NoteMapPage(uint64_t file_key) {
     if (g_map_by_name) {
@@ -112,6 +144,7 @@ void NoteMapPage(uint64_t file_key) {
     auto page = g_page_map.find(file_key);
     if (page != g_page_map.end() && page->second != g_active_map) {
         g_active_map = page->second;
+        ReleaseCompostPicsExcept(g_active_map);
         Log("hdtex: map %s (from its terrain page)\n", g_compost[g_active_map].name.c_str());
     }
 }
@@ -160,9 +193,18 @@ bool g_dump = false;
 bool g_light_fit = false;  // [debug] light_fit (issue #71 experiment)
 std::wstring g_dir;
 std::wstring g_normal_dir;  // [graphics] normal_maps_dir (issue #173)
-std::unordered_map<std::string, ID3D11ShaderResourceView*> g_normals;
+struct NormalEntry {
+    ID3D11ShaderResourceView* srv = nullptr;
+    uint64_t bytes = 0;
+};
+std::unordered_map<std::string, NormalEntry> g_normals;
+uint64_t g_normal_bytes = 0;
+constexpr uint64_t kMaxNormalBytes = 96ull << 20;
+constexpr size_t kMaxNormalMaps = 256;
+constexpr size_t kMaxNormalLookups = 2048;
 std::unordered_map<uint64_t, std::vector<IndexEntry>> g_index;
 std::unordered_map<uint64_t, Loaded> g_loaded;
+std::unordered_map<uint64_t, bool> g_missing;  // failed DDS/composite keys (negative cache)
 std::unordered_map<uint64_t, bool> g_dumped;
 unsigned g_uploads = 0, g_hits = 0, g_misses = 0, g_failed = 0;
 uint64_t g_bytes = 0;
@@ -281,20 +323,38 @@ void LoadCamo() {
             line.pop_back();
         }
         if (line.rfind("points ", 0) == 0) {
-            g_camo_points.clear();
+            std::vector<POINT> points;
             const char* q = line.c_str() + 7;
+            bool ok = true;
             while (*q) {
                 char* after = nullptr;
                 const long x = strtol(q, &after, 10);
                 if (!after || *after != ',') {
+                    ok = false;
                     break;
                 }
                 const long y = strtol(after + 1, &after, 10);
-                g_camo_points.push_back({x, y});
+                if (x < 0 || y < 0 || x > kMaxCamoCoord || y > kMaxCamoCoord ||
+                    points.size() >= kMaxCamoPoints) {
+                    ok = false;
+                    break;
+                }
+                points.push_back({x, y});
                 q = after;
                 while (*q == ' ') {
                     ++q;
                 }
+            }
+            // A later points line invalidates pictures loaded against the old
+            // list; malformed coordinates disable painted skins instead of
+            // allowing out-of-bounds lookups later.
+            g_camo_bases.clear();
+            g_camo_skins.clear();
+            if (ok && !points.empty()) {
+                g_camo_points.swap(points);
+            } else {
+                g_camo_points.clear();
+                Log("hdtex: camo.txt: invalid or empty points line; painted skins off\n");
             }
             continue;
         }
@@ -329,9 +389,12 @@ void LoadCamo() {
         // Levels 0..5 (512..16 px): the game paints a 'Mech's skin at
         // every level from that level's base and camouflage files (issue
         // #84, checked on dumped 128/64/32/16 px skins).
-        if (count != g_camo_points.size() * stride || c.level < 0 || c.level > 5) {
+        if (g_camo_points.empty() || g_camo_points.size() > kMaxCamoPoints ||
+            count != g_camo_points.size() * stride || c.level < 0 || c.level > 5 ||
+            c.size != (512 >> c.level)) {
             continue;
         }
+        c.point_count = g_camo_points.size();
         c.v.resize(count);
         bool ok = true;
         for (size_t i = 0; i < count && ok; ++i) {
@@ -414,7 +477,10 @@ void LoadCompost() {
                 sscanf_s(line, "%*s %63s", a, 64);
                 m.name = a;
             } else if (w == "size") {
-                sscanf_s(line, "%*s %f %d", &m.units, &m.tiles);
+                if (sscanf_s(line, "%*s %f %d", &m.units, &m.tiles) != 2 ||
+                    m.tiles < 8 || m.tiles > kMaxCompostTiles) {
+                    m.tiles = 0;  // invalid recipe: ignore its signature rows
+                }
             } else if (w == "tint") {
                 sscanf_s(line, "%*s %f %f %f", &m.tint[0], &m.tint[1], &m.tint[2]);
             } else if (w == "offset") {
@@ -474,20 +540,26 @@ void LoadCompost() {
                 }
             } else if (w == "sig") {
                 int tx = -1, ty = -1, n = 0;
-                if (sscanf_s(line, "%*s %d %d %n", &tx, &ty, &n) < 2 || tx < 0 || ty < 0 || tx >= m.tiles ||
-                    ty >= m.tiles) {
+                if (m.tiles < 8 || m.tiles > kMaxCompostTiles ||
+                    sscanf_s(line, "%*s %d %d %n", &tx, &ty, &n) < 2 || tx < 0 || ty < 0 ||
+                    tx >= m.tiles || ty >= m.tiles) {
                     continue;
                 }
                 const char* hex = line + n;
                 if (strlen(hex) < kSig * 2) {
                     continue;
                 }
+                const size_t cells = static_cast<size_t>(m.tiles) * m.tiles;
                 if (m.sig.empty()) {
-                    m.sig.resize(static_cast<size_t>(m.tiles) * m.tiles);
-                    m.sig_mean.resize(m.sig.size());
+                    m.sig.resize(cells);
+                    m.sig_mean.resize(cells);
                 }
-                auto& sg = m.sig[static_cast<size_t>(ty) * m.tiles + tx];
-                auto& mean = m.sig_mean[static_cast<size_t>(ty) * m.tiles + tx];
+                const size_t cell = static_cast<size_t>(ty) * m.tiles + tx;
+                if (cell >= m.sig.size() || cell >= m.sig_mean.size()) {
+                    continue;
+                }
+                auto& sg = m.sig[cell];
+                auto& mean = m.sig_mean[cell];
                 mean = {0, 0, 0};
                 for (int i = 0; i < kSig; ++i) {
                     sg[i] = static_cast<float>(HexByte(hex + i * 2));
@@ -498,6 +570,7 @@ void LoadCompost() {
         // Maps are 8x8..32x32 tiles of 256 units (2048..8192 across, issue
         // #81; eaton01, measured 2026-12-04, is 32x32).
         if (!m.name.empty() && !m.steps.empty() && !m.sig.empty() &&
+            m.tiles >= 8 && m.tiles <= kMaxCompostTiles &&
             m.units == static_cast<float>(m.tiles) * 256.0f) {
             Log("hdtex: terrain compositing for %s: %zu pictures, %zu steps\n", m.name.c_str(), m.pics.size(),
                 m.steps.size());
@@ -596,7 +669,8 @@ ID3D11ShaderResourceView* LoadDds(const std::wstring& path, uint64_t* bytes) {
     levels = levels ? levels : 1;
     // DX10 header, or texconv's own BC5 ("BC5U" / "ATI2": the normal maps).
     const bool bc5 = memcmp(&data[84], "BC5U", 4) == 0 || memcmp(&data[84], "ATI2", 4) == 0;
-    if ((!bc5 && memcmp(&data[84], "DX10", 4) != 0) || width == 0 || height == 0 || levels > 16) {
+    if ((!bc5 && memcmp(&data[84], "DX10", 4) != 0) || width == 0 || height == 0 ||
+        width > kMaxDdsDimension || height > kMaxDdsDimension || levels == 0 || levels > 16) {
         return nullptr;
     }
     const DXGI_FORMAT format = bc5 ? DXGI_FORMAT_BC5_UNORM : static_cast<DXGI_FORMAT>(u32(128));
@@ -606,22 +680,18 @@ ID3D11ShaderResourceView* LoadDds(const std::wstring& path, uint64_t* bytes) {
         return nullptr;
     }
     std::vector<D3D11_SUBRESOURCE_DATA> init(levels);
-    size_t off = header;
+    uint64_t off = header;
     UINT w = width, h = height;
     for (UINT i = 0; i < levels; ++i) {
-        UINT pitch, rows;
-        if (block) {
-            pitch = ((w + 3) / 4) * block;
-            rows = (h + 3) / 4;
-        } else {
-            pitch = w * 4;
-            rows = h;
-        }
-        const size_t size = static_cast<size_t>(pitch) * rows;
-        if (off + size > data.size()) {
+        const uint64_t pitch = block ? ((static_cast<uint64_t>(w) + 3) / 4) * block
+                                     : static_cast<uint64_t>(w) * 4;
+        const uint64_t rows = block ? (static_cast<uint64_t>(h) + 3) / 4 : h;
+        const uint64_t size = pitch * rows;
+        if (pitch > 0xFFFFFFFFull || rows > 0xFFFFFFFFull ||
+            off + size > data.size() || off + size < off) {
             return nullptr;
         }
-        init[i] = {&data[off], pitch, 0};
+        init[i] = {&data[static_cast<size_t>(off)], static_cast<UINT>(pitch), 0};
         off += size;
         w = w > 1 ? w / 2 : 1;
         h = h > 1 ? h / 2 : 1;
@@ -717,12 +787,40 @@ void Unuse(GpuTexture* t) {
 
 void Stats() {
     Log("hdtex: %u uploads, %u replaced, %u without a copy, %u failed; %zu copies loaded, %llu MB; "
-        "lookup %.1f ms in all, %.2f ms worst\n",
+        "normal maps %zu (%llu MB), terrain pictures %llu MB; lookup %.1f ms in all, %.2f ms worst\n",
         g_uploads, g_hits, g_misses, g_failed, g_loaded.size(), static_cast<unsigned long long>(g_bytes >> 20),
+        g_normals.size(), static_cast<unsigned long long>(g_normal_bytes >> 20),
+        static_cast<unsigned long long>(g_terrain_pic_bytes >> 20),
         g_upload_ms, g_upload_max_ms);
 }
 
 }  // namespace
+
+// Computes both lookup keys (colour and alpha) and the alpha range in one
+// pass over the upload (issue #210); the old code walked the image twice.
+void ComputeUploadKeys(const BYTE* bgra, int width, int height, int pitch, uint64_t* key,
+                       uint64_t* akey, int* amin, int* amax) {
+    uint64_t csum = 0, asum = 0, power = 1;
+    int lo = 255, hi = 0;
+    for (int y = 0; y < height; ++y) {
+        const BYTE* p = bgra + static_cast<size_t>(pitch) * y;
+        for (int x = 0; x < width; ++x, p += 4) {
+            const uint64_t v = (static_cast<uint64_t>(p[2] >> 4) << 8) |
+                               (static_cast<uint64_t>(p[1] >> 4) << 4) | (p[0] >> 4);
+            csum += v * power;
+            const BYTE a = p[3];
+            lo = a < lo ? a : lo;
+            hi = a > hi ? a : hi;
+            asum += static_cast<uint64_t>(a >> 4) * power;
+            power *= kK;
+        }
+    }
+    const uint64_t dim = (static_cast<uint64_t>(width) << 32) | static_cast<uint32_t>(height);
+    *key = Mix(csum ^ dim);
+    *akey = Mix(asum ^ dim ^ 0xA1FA);
+    *amin = lo;
+    *amax = hi;
+}
 
 uint64_t HdKey(const BYTE* bgra, int width, int height, int pitch) {
     uint64_t sum = 0, power = 1;
@@ -739,27 +837,6 @@ uint64_t HdKey(const BYTE* bgra, int width, int height, int pitch) {
 }
 
 namespace {
-
-// The top four bits of the alpha, hashed as HdKey (build.py alpha_key). The
-// game uploads alpha as it is in the file; textures with the same colours
-// and another alpha (masks, the 'Mech shadow) are told apart by it.
-uint64_t AlphaKey(const BYTE* bgra, int width, int height, int pitch, int* amin, int* amax) {
-    uint64_t sum = 0, power = 1;
-    int lo = 255, hi = 0;
-    for (int y = 0; y < height; ++y) {
-        const BYTE* p = bgra + static_cast<size_t>(pitch) * y;
-        for (int x = 0; x < width; ++x, p += 4) {
-            lo = p[3] < lo ? p[3] : lo;
-            hi = p[3] > hi ? p[3] : hi;
-            sum += static_cast<uint64_t>(p[3] >> 4) * power;
-            power *= kK;
-        }
-    }
-    *amin = lo;
-    *amax = hi;
-    return Mix(sum ^ ((static_cast<uint64_t>(width) << 32) | static_cast<uint32_t>(height)) ^
-               0xA1FA);
-}
 
 // The pack's picture for an upload: the one with this alpha; an opaque one
 // only when the upload's alpha is flat (opaque textures come with alpha 255,
@@ -837,10 +914,16 @@ template <class Make>
 bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* what, bool cutout = false) {
     auto it = g_loaded.find(key);
     if (it == g_loaded.end()) {
+        if (g_missing.count(key)) {
+            return false;  // failed earlier: do not reopen/parse it every upload
+        }
         Loaded l;
         g_made = true;
         l.srv = make(&l.bytes);
         if (!l.srv) {
+            if (g_missing.size() < 200000) {
+                g_missing[key] = true;
+            }
             ++g_failed;
             if (g_failed <= 20) {
                 Log("hdtex: cannot load %ls\n", what);
@@ -891,12 +974,30 @@ ID3D11ShaderResourceView* NormalFor(const std::string& base_name) {
     }
     auto it = g_normals.find(family);
     if (it != g_normals.end()) {
-        return it->second;
+        return it->second.srv;
+    }
+    if (g_normals.size() >= kMaxNormalLookups) {
+        return nullptr;  // lookup cache full (negative or budget-limited)
     }
     uint64_t bytes = 0;
-    ID3D11ShaderResourceView* srv =
-        LoadDds(g_normal_dir + std::wstring(family.begin(), family.end()) + L".dds", &bytes);
-    g_normals[family] = srv;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (g_normals.size() < kMaxNormalMaps) {
+        srv = LoadDds(g_normal_dir + std::wstring(family.begin(), family.end()) + L".dds", &bytes);
+        if (srv && g_normal_bytes + bytes > kMaxNormalBytes) {
+            srv->Release();
+            srv = nullptr;
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                Log("hdtex: normal map budget (%llu MB) reached; using the game's shading\n",
+                    static_cast<unsigned long long>(kMaxNormalBytes >> 20));
+            }
+        }
+        if (srv) {
+            g_normal_bytes += bytes;
+        }
+    }
+    g_normals.emplace(family, NormalEntry{srv, srv ? bytes : 0});
     Log("hdtex: normal map %s %s\n", family.c_str(), srv ? "loaded" : "not found");
     return srv;
 }
@@ -935,7 +1036,7 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
     constexpr int kMinPoints = 24;
     PaintedSkin none;
     const size_t n = g_camo_points.size();
-    if (n == 0 || w != h || w < 16 || w > 512 || (w & (w - 1)) != 0) {
+    if (n == 0 || n > kMaxCamoPoints || w != h || w < 16 || w > 512 || (w & (w - 1)) != 0) {
         return none;
     }
     // Level 0 = 512 .. 5 = 16: the smaller skins of distant 'Mechs are
@@ -944,10 +1045,16 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
     for (int s = 512; s > w; s >>= 1) {
         ++level;
     }
-    std::vector<int> u(n * 3);
+    // Reused scratch buffers (the upload thread only): avoids per-upload
+    // allocations while scanning every base/camouflage (issue #210).
+    static std::vector<int> u, errs, mixes;
+    u.resize(n * 3);
     for (size_t i = 0; i < n; ++i) {
         const int x = g_camo_points[i].x >> level;
         const int y = g_camo_points[i].y >> level;
+        if (x < 0 || y < 0 || x >= w || y >= w) {
+            return none;  // point outside this skin level
+        }
         const BYTE* p = bgra + (static_cast<size_t>(y) * w + x) * 4;
         u[i * 3] = p[2];
         u[i * 3 + 1] = p[1];
@@ -959,7 +1066,7 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
     const CamoPicture* base = nullptr;
     double base_e = 1e9, base_second = 1e9;
     for (const CamoPicture& b : g_camo_bases) {
-        if (b.level != level || b.size != w) {
+        if (b.level != level || b.size != w || b.point_count != n || b.v.size() < n * 4) {
             continue;
         }
         // A pilot's skins can be uniformly darker or lighter (owner's pilot,
@@ -980,7 +1087,10 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
             const int o = static_cast<int>(dsum[k] / dn);
             off[k] = o < -24 ? -24 : (o > 24 ? 24 : o);
         }
-        std::vector<int> errs;
+        errs.clear();
+        if (errs.capacity() < n) {
+            errs.reserve(n);
+        }
         for (size_t i = 0; i < n; ++i) {
             if (b.v[i * 4 + 3] >= 250) {
                 errs.push_back(abs(u[i * 3] - b.v[i * 4] - off[0]) + abs(u[i * 3 + 1] - b.v[i * 4 + 1] - off[1]) +
@@ -1010,10 +1120,10 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
     double camo_e = 1e9;
     float camo_off[3] = {0, 0, 0};
     for (const CamoPicture& c : g_camo_skins) {
-        if (c.level != level || c.size != w) {
+        if (c.level != level || c.size != w || c.point_count != n || c.v.size() < n * 3) {
             continue;
         }
-        std::vector<int> mixes(n * 3);
+        mixes.resize(n * 3);
         long dsum[3] = {0, 0, 0};
         for (size_t i = 0; i < n; ++i) {
             const int a = base->v[i * 4 + 3];
@@ -1027,7 +1137,7 @@ PaintedSkin FindPainted(const BYTE* bgra, int w, int h) {
             const int o = static_cast<int>(dsum[k] / static_cast<long>(n));
             off[k] = o < -24 ? -24 : (o > 24 ? 24 : o);
         }
-        std::vector<int> errs(n);
+        errs.resize(n);
         for (size_t i = 0; i < n; ++i) {
             errs[i] = abs(u[i * 3] - mixes[i * 3] - off[0]) + abs(u[i * 3 + 1] - mixes[i * 3 + 1] - off[1]) +
                       abs(u[i * 3 + 2] - mixes[i * 3 + 2] - off[2]);
@@ -1224,9 +1334,21 @@ ID3D11ShaderResourceView* MakeTerrain(const TerrainTile& tt, UINT size, uint64_t
     for (CompostPic& p : m.pics) {
         if (!p.tried && !p.file.empty()) {
             p.tried = true;
-            uint64_t unused = 0;
-            p.srv = LoadDds(p.file, &unused);
-            if (!p.srv) {
+            if (g_terrain_pic_bytes >= kMaxTerrainPicBytes || m.pics.size() > kMaxTerrainPics) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    Log("hdtex: terrain picture budget (%llu MB) reached; skipping further pictures\n",
+                        static_cast<unsigned long long>(kMaxTerrainPicBytes >> 20));
+                }
+                continue;
+            }
+            uint64_t pic_bytes = 0;
+            p.srv = LoadDds(p.file, &pic_bytes);
+            if (p.srv) {
+                p.bytes = pic_bytes;
+                g_terrain_pic_bytes += pic_bytes;
+            } else {
                 Log("hdtex: cannot load %ls\n", p.file.c_str());
             }
         }
@@ -1534,9 +1656,9 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
         return;
     }
     ++g_uploads;
-    const uint64_t key = HdKey(bgra, w, h, w * 4);
+    uint64_t key = 0, akey = 0;
     int amin = 255, amax = 0;
-    const uint64_t akey = AlphaKey(bgra, w, h, w * 4, &amin, &amax);
+    ComputeUploadKeys(bgra, w, h, w * 4, &key, &akey, &amin, &amax);
     if (amax == 0) {
         // Wholly transparent (2026-12-09: a blank 32 x 32 cursor slot the
         // mission menu draws; black with alpha 0, its colour signature
@@ -1803,15 +1925,38 @@ void WantNormal(GpuTexture* t) {
     }
     const std::string key = "file:" + std::string(stem.begin(), stem.end());
     auto it = g_normals.find(key);
-    if (it == g_normals.end()) {
-        uint64_t bytes = 0;
-        ID3D11ShaderResourceView* srv = LoadDds(g_normal_dir + stem + L".dds", &bytes);
-        it = g_normals.emplace(key, srv).first;
-        if (!srv) {
-            Log("hdtex: lit without a normal map: %ls (%ux%u)\n", t->hd_file, t->width, t->height);
+    if (it != g_normals.end()) {
+        t->hd_normal = it->second.srv;
+        return;
+    }
+    if (g_normals.size() >= kMaxNormalLookups) {
+        Log("hdtex: normal map lookup cache full; using the game's shading for %ls\n",
+            t->hd_file);
+        return;
+    }
+    uint64_t bytes = 0;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (g_normals.size() < kMaxNormalMaps) {
+        srv = LoadDds(g_normal_dir + stem + L".dds", &bytes);
+        if (srv && g_normal_bytes + bytes > kMaxNormalBytes) {
+            srv->Release();
+            srv = nullptr;
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                Log("hdtex: normal map budget (%llu MB) reached; using the game's shading\n",
+                    static_cast<unsigned long long>(kMaxNormalBytes >> 20));
+            }
+        }
+        if (srv) {
+            g_normal_bytes += bytes;
         }
     }
-    t->hd_normal = it->second;
+    it = g_normals.emplace(key, NormalEntry{srv, srv ? bytes : 0}).first;
+    if (!srv) {
+        Log("hdtex: lit without a normal map: %ls (%ux%u)\n", t->hd_file, t->width, t->height);
+    }
+    t->hd_normal = it->second.srv;
 }
 
 bool Tracing() { return g_dump; }
@@ -1859,6 +2004,7 @@ void SetTerrainMap(const char* name) {
     g_map_by_name = true;
     g_map_name = n;
     g_active_map = found;
+    ReleaseCompostPicsExcept(found);
     Log("hdtex: map %s (from the game's map files)%s\n", n.c_str(),
         found < 0 ? ", no compositing build: the game's own near ground" : "");
 }

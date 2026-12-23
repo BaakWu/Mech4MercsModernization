@@ -63,15 +63,60 @@ if (-not (Test-Path -LiteralPath (Join-Path $dist 'textures') -PathType Containe
 
 Write-Host "Remote: $Remote (serves https://dl.baakwu.com/)"
 
-# name -> Cache-Control. Objects are content-addressed and immutable; the
-# manifest changes on purpose and must not be cached; the Setup exe is
-# replaced every release.
-$items = @(
+$texDir = Join-Path $dist 'textures'
+if (-not (Test-Path -LiteralPath $texDir -PathType Container)) {
+    throw "Missing $texDir (tools\New-Mw4TextureFiles.ps1)"
+}
+
+# Validate the manifest against the files being published before uploading
+# anything, so a failed New-Mw4Release run cannot publish mismatched content.
+$kv = @{}
+foreach ($line in @(Get-Content -LiteralPath $manifest | Where-Object { $_ -ne '' -and $_ -notmatch '^#' })) {
+    $eq = $line.IndexOf('=')
+    if ($eq -le 0) { throw "Invalid manifest line: $line" }
+    $key = $line.Substring(0, $eq)
+    if ($kv.ContainsKey($key)) { throw "Duplicate manifest key: $key" }
+    $kv[$key] = $line.Substring($eq + 1)
+}
+if ($kv['schema'] -ne '2') { throw 'The manifest schema is not 2' }
+foreach ($key in $kv.Keys) {
+    if ($key -notmatch '^(schema|movies\.(count|file|size|sha256|id)|textures\.(count|bytes|download|digest)|tex\.\d+)$') {
+        throw "Unexpected manifest key: $key"
+    }
+}
+$movieName = Split-Path -Leaf $movies
+if ($kv['movies.file'] -ne $movieName) { throw "Manifest movies.file does not match $movieName" }
+$movieItem = Get-Item -LiteralPath $movies
+if ([uint64]$kv['movies.size'] -ne [uint64]$movieItem.Length) { throw 'Manifest movies.size does not match the movie pack' }
+if ($kv['movies.sha256'] -ne (Get-FileHash -LiteralPath $movies -Algorithm SHA256).Hash.ToLowerInvariant()) {
+    throw 'Manifest movies.sha256 does not match the movie pack'
+}
+if ($kv['textures.digest'] -notmatch '^[0-9a-f]{64}$') { throw 'Manifest textures.digest is invalid' }
+$texCount = [int]$kv['textures.count']
+if ($texCount -lt 1 -or $texCount -gt 200000) { throw 'Manifest textures.count is invalid' }
+$uniqueShas = @{}
+for ($i = 1; $i -le $texCount; $i++) {
+    $key = "tex.$i"
+    if (-not $kv.ContainsKey($key)) { throw "Manifest is missing $key" }
+    if ($kv[$key] -notmatch '^mw4patch-hd-(textures|normals)/[^|]+\|[0-9]+\|[0-9a-f]{64}$') {
+        throw "Manifest $key is invalid"
+    }
+    $parts = $kv[$key].Split('|')
+    $uniqueShas[$parts[2]] = $true
+}
+$objects = @(Get-ChildItem -LiteralPath $texDir -File)
+$objectNames = @{}
+foreach ($o in $objects) { $objectNames[$o.Name] = $true }
+$missing = @($uniqueShas.Keys | Where-Object { -not $objectNames.ContainsKey($_) })
+if ($missing) { throw "dist\textures is missing objects (for example $($missing[0]))" }
+Write-Host "Manifest validated: $texCount texture files, $($uniqueShas.Count) objects, movie pack matches."
+
+# Upload immutable content first: Setup, movie pack, then texture objects.
+$contentItems = @(
     @{ Path = $setup;   Cache = 'public, max-age=3600' }
     @{ Path = $movies; Cache = 'public, max-age=31536000, immutable' }
-    @{ Path = $manifest; Cache = 'no-store' }
 )
-foreach ($item in $items) {
+foreach ($item in $contentItems) {
     $name = Split-Path -Leaf $item.Path
     $mb = [math]::Round((Get-Item -LiteralPath $item.Path).Length / 1MB)
     Write-Host "uploading $name ($mb MB)"
@@ -79,28 +124,17 @@ foreach ($item in $items) {
     if ($LASTEXITCODE) { throw "rclone failed for $name" }
 }
 
-# The texture objects, one per file, named by the file's SHA-256
-# (owner decision 2026-12-12). rclone skips objects that are already on the
-# remote, so only new or changed content is uploaded; objects an older
-# manifest still names are never deleted here.
-$texDir = Join-Path $dist 'textures'
-if (-not (Test-Path -LiteralPath $texDir -PathType Container)) {
-    throw "Missing $texDir (tools\New-Mw4TextureFiles.ps1)"
-}
-$objects = @(Get-ChildItem -LiteralPath $texDir -File)
 $objectBytes = ($objects | Measure-Object Length -Sum).Sum
 Write-Host ("uploading textures\ ({0} object(s), {1} MB; only new or changed ones go up)" -f $objects.Count, [math]::Round($objectBytes / 1MB))
 rclone copy $texDir "$Remote/textures" --header-upload "Cache-Control: public, max-age=31536000, immutable"
 if ($LASTEXITCODE) { throw 'rclone failed for the texture objects' }
 
-# Check what arrived: names and sizes on the remote.
+# Check the immutable content arrived before making the manifest live.
 $uploaded = @{}
 $remoteObjects = (rclone lsjson $Remote | Out-String) | ConvertFrom-Json
-foreach ($entry in @($remoteObjects)) {
-    $uploaded[$entry.Name] = [long]$entry.Size
-}
+foreach ($entry in @($remoteObjects)) { $uploaded[$entry.Name] = [long]$entry.Size }
 $failed = @()
-foreach ($item in $items) {
+foreach ($item in $contentItems) {
     $name = Split-Path -Leaf $item.Path
     $size = (Get-Item -LiteralPath $item.Path).Length
     if (-not $uploaded.ContainsKey($name)) { $failed += "$name missing on the remote" }
@@ -108,36 +142,48 @@ foreach ($item in $items) {
 }
 if ($failed) { throw "Upload check failed: $($failed -join '; ')" }
 
-# The objects: count and total bytes under textures/ must match dist\.
 $remoteTex = (rclone lsjson "$Remote/textures" | Out-String) | ConvertFrom-Json
-$remoteCount = @($remoteTex).Count
+$remoteTexNames = @{}
 $remoteBytes = 0
-foreach ($entry in @($remoteTex)) { $remoteBytes += [long]$entry.Size }
-if ($remoteCount -lt $objects.Count) {
-    throw "textures\ on the remote holds $remoteCount object(s), dist\ has $($objects.Count)"
+foreach ($entry in @($remoteTex)) {
+    $remoteTexNames[$entry.Name] = [long]$entry.Size
+    $remoteBytes += [long]$entry.Size
 }
-Write-Host ("objects on the remote: {0} ({1} MB; dist\ has {2})" -f $remoteCount, [math]::Round($remoteBytes / 1MB), $objects.Count)
+$missingRemote = @($uniqueShas.Keys | Where-Object { -not $remoteTexNames.ContainsKey($_) })
+if ($missingRemote) {
+    throw "textures\ on the remote is missing $($missingRemote.Count) manifest object(s) (for example $($missingRemote[0]))"
+}
+if (@($remoteTex).Count -lt $objects.Count) {
+    throw "textures\ on the remote holds $(@($remoteTex).Count) object(s), dist\ has $($objects.Count)"
+}
+Write-Host ("objects on the remote: {0} ({1} MB; dist\ has {2})" -f @($remoteTex).Count, [math]::Round($remoteBytes / 1MB), $objects.Count)
+
+# Publish the no-store manifest last, as the cutover.
+Write-Host 'uploading mw4patch-manifest.ini (manifest cutover)'
+rclone copyto $manifest "$Remote/mw4patch-manifest.ini" --header-upload "Cache-Control: no-store"
+if ($LASTEXITCODE) { throw 'rclone failed for mw4patch-manifest.ini' }
+$remoteManifest = (rclone lsjson $Remote | Out-String) | ConvertFrom-Json
+$remoteManifestSize = ($remoteManifest | Where-Object { $_.Name -eq 'mw4patch-manifest.ini' } | Select-Object -First 1).Size
+if ($null -eq $remoteManifestSize -or [long]$remoteManifestSize -ne (Get-Item -LiteralPath $manifest).Length) {
+    throw 'Upload check failed: mw4patch-manifest.ini size differs or is missing on the remote'
+}
 
 if ($Prune) {
-    # Flat-named release objects the remote still has but dist\ no longer
-    # does, for example the 3.0.2-era .mw4tex bundles. The textures\
-    # objects are never pruned (an older manifest may still name them);
-    # removal waits until no released installer needs them.
-    $local = @{}
-    foreach ($item in $items) { $local[(Split-Path -Leaf $item.Path)] = $true }
+    # Only obsolete flat-named texture bundles are pruned. Released Setup
+    # exes and movie packs stay published; texture\ objects are never pruned.
     $stale = @()
     $remoteObjects = (rclone lsjson $Remote | Out-String) | ConvertFrom-Json
     foreach ($entry in @($remoteObjects)) {
-        if ($entry.Name -like 'MW4Mercs-ModernizationPatch-*' -and -not $local.ContainsKey($entry.Name)) {
+        if ($entry.Name -like 'MW4Mercs-ModernizationPatch-Textures-*.mw4tex') {
             $stale += $entry.Name
         }
     }
+    if (-not $stale) { Write-Host 'nothing to prune' }
     foreach ($name in $stale) {
-        Write-Host "pruning $name (no longer in dist\)"
+        Write-Host "pruning obsolete $name"
         rclone delete "$Remote/$name"
         if ($LASTEXITCODE) { throw "rclone could not delete $name" }
     }
-    if (-not $stale) { Write-Host 'nothing to prune' }
 }
 
 Write-Host ''
