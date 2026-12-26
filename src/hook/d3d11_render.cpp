@@ -60,10 +60,21 @@ ID3D11PixelShader* g_ps_camo = nullptr;
 ID3D11PixelShader* g_ps_shadow = nullptr;  // 'Mech shadows at 4x (issue #69)
 unsigned g_frame = 0;                      // presented frames
 ID3D11ShaderResourceView* g_shadow_srv = nullptr;  // this draw's stage-0 view
-// This draw is a small picture flat on the screen (a cursor or HUD icon):
-// drawn from the game's own texture, never an upscaled copy (owner,
-// 2026-12-09: the mission menu's cursor came up in a black box).
+// This draw is a flat interface picture (a cursor, HUD icon or overlay):
+// normally drawn from the game's own texture, never an upscaled copy (owner,
+// 2026-12-09: the mission menu's cursor came up in a black box). The recognized
+// mission portrait is the exception below.
 bool g_flat_icon = false;
+
+// The mission portrait is a real HD texture, not a cursor or menu-atlas cell.
+// Keep the original-texture guard for every other flat interface draw.
+bool MissionPortrait(const GpuTexture* tex) {
+    return tex && tex->hd_portrait && mw4ddraw::ShellMode() == 0;
+}
+bool FlatIconOriginal(const GpuTexture* tex) {
+    return g_flat_icon && !MissionPortrait(tex);
+}
+
 // The last present: where the frame was shown in the window (the in-mission
 // cursor's size, below).
 HWND g_present_hwnd = nullptr;
@@ -127,7 +138,7 @@ struct Bound {
     float frame[20];
     ID3D11ShaderResourceView* normal;  // t2 (per-pixel lighting relief)
     ID3D11ShaderResourceView* shadow_map;  // t3 (the terrain shadow map)
-    unsigned char stages[61 * 16];  // the Stages constants last sent (size checked where they are built)
+    unsigned char stages[62 * 16];  // the Stages constants last sent (size checked where they are built)
 } g_bound;
 
 void Invalidate() {
@@ -239,6 +250,7 @@ cbuffer Stages : register(b0) {
     float4 cone[12]; // view-space axis and cosine (-1 point, -2 blast, -3 fire)
     float4 sunMap[4]; // view to shadow UV and depth, then inverse radius, bias, model flag, texel size
     int4 lightTile[3]; // one-based tile for each light, zero when unshadowed
+    int4 icon;       // shell texture size and visible rows for menu-thumbnail UV mapping
 };
 
 float4 Arg(int a, float4 diff, float4 cur, float4 tex, float4 spec) {
@@ -545,15 +557,14 @@ float4 ps_main(VSOut i) : SV_Target {
     float2 stageUV = detailedBeam ? float2(dot(lpt[0], beamPos), dot(lpt[1], beamPos)) : i.uv;
     float2 uv0 = stageUV;
     if (s1a.z < 0) {
-        // The high byte holds the number of visible rows in this list.
-        float2 p = uv0 * 256.0 - float2(s0a.z & 255, s0a.w);
+        float2 p = uv0 * icon.xy - s0a.zw;
         uv0 = p / float2(-s1a.zw);
     }
 #if MENU_ICONS
     if (s1a.z > 0) uv0 = iconUV(uv0, s0a.zw, s1a.zw);
 #endif
     float4 t0 = tex0.Sample(smp0, uv0);
-    if (s1a.z < 0 && stageUV.y * 256.0 >= s0a.w + (s0a.z >> 8)) t0 = 0;
+    if (s1a.z < 0 && stageUV.y * icon.y >= s0a.w + icon.z) t0 = 0;
 #if MENU_TEXT
     if (s0a.z < 0) t0.a = saturate((t0.a - 0.5) * 1.25 + 0.5);
 #endif
@@ -862,7 +873,17 @@ QuadOut vs_quad(uint id : SV_VertexID) {
 float4 ps_blt(QuadOut i) : SV_Target {
     float2 uv = i.uv;
 #if MENU_ICONS
-    if (quad_depth.y > 0) uv = iconUV(uv, quad_color.xy, quad_color.zw);
+    if (quad_depth.y > 0) {
+        if (quad_extra.z > 0) {
+            if (uv.y * quad_extra.y >= quad_color.y + quad_extra.z) return 0;
+            // A replacement thumbnail contains one isolated cell. Map the
+            // original strip/atlas UV into that cell, rather than into the
+            // 4x replacement's own dimensions.
+            uv = (uv * quad_extra.xy - quad_color.xy) / (quad_color.zw - quad_color.xy);
+        } else {
+            uv = iconUV(uv, quad_color.xy, quad_color.zw);
+        }
+    }
 #endif
     return tex0.Sample(smp0, uv);
 }
@@ -1009,7 +1030,11 @@ float4 ps_compost(QuadOut i) : SV_Target {
 ID3DBlob* Compile(pD3DCompile compile, const char* entry, const char* target, bool flat) {
     D3D_SHADER_MACRO macros[] = {{"INTERP", flat ? "nointerpolation" : ""}, {"FLAT", flat ? "1" : "0"},
                                  {"MENU_TEXT", mw4ddraw::SharpText() ? "1" : "0"},
-                                 {"MENU_ICONS", mw4ddraw::SmoothIcons() ? "1" : "0"},
+                                 // The runtime constants select thumbnails and the optional
+                                 // smoothing filter. Always compile both paths: the HD pack is
+                                 // loaded after these shaders, and smooth_icons=0 must not
+                                 // disable approved replacements.
+                                 {"MENU_ICONS", "1"},
                                  {nullptr, nullptr}};
     ID3DBlob* code = nullptr;
     ID3DBlob* errors = nullptr;
@@ -1610,7 +1635,7 @@ void SetViewport(UINT width, UINT height) {
 
 // Draws a quad covering |rect| (pixels of a width x height target).
 void DrawQuad(const RECT& rect, UINT width, UINT height, const float* uv, const float* color,
-              float depth, const float* depth_yzw = nullptr) {
+              float depth, const float* depth_yzw = nullptr, const float* extra = nullptr) {
     QuadConstants q{};
     q.pos[0] = rect.left * 2.0f / width - 1.0f;
     q.pos[1] = 1.0f - rect.top * 2.0f / height;
@@ -1625,6 +1650,9 @@ void DrawQuad(const RECT& rect, UINT width, UINT height, const float* uv, const 
     q.depth[0] = depth;
     if (depth_yzw) {
         memcpy(&q.depth[1], depth_yzw, 3 * sizeof(float));
+    }
+    if (extra) {
+        memcpy(q.extra, extra, sizeof(q.extra));
     }
     g_ctx->UpdateSubresource(g_cb_quad, 0, nullptr, &q, 0, 0);
     g_ctx->IASetInputLayout(nullptr);
@@ -3577,6 +3605,7 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         float cone[mw4fx::kMaxLocalLights][4];
         float sun_map[4][4];
         int light_tile[3][4];
+        int icon[4];  // shell texture size and visible rows for thumbnail UV mapping
     } c{};
     static_assert(sizeof(c) == sizeof(g_bound.stages), "stage constants cache");
     const DWORD* t0 = s->tss[0];
@@ -3605,10 +3634,13 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
             UINT rows = 0;
             thumbnail = mw4hdtex::MenuIcon(g_device, *sheet, &full, &rows);
             if (thumbnail) {
-                c.s0a[2] = full.left | (rows << 8);
+                c.s0a[2] = full.left;
                 c.s0a[3] = full.top;
                 c.s1a[2] = full.left - full.right;
                 c.s1a[3] = full.top - full.bottom;
+                c.icon[0] = static_cast<int>(sheet->width);
+                c.icon[1] = static_cast<int>(sheet->height);
+                c.icon[2] = static_cast<int>(rows);
             } else if (rt->scale > 1 && mw4ddraw::SmoothIcons() &&
                        MenuIconSize(cell.right - cell.left, cell.bottom - cell.top)) {
                 c.s0a[2] = cell.left;
@@ -3631,14 +3663,15 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         // every level: cut at one half, its outline is a curve at any
         // distance (with the game's "more than 0" the soft rim would show).
         const GpuTexture* t0tex = s->texture[0];
-        if (c.misc[0] != 0 && t0tex && t0tex->hd && t0tex->hd_cutout && mw4hdtex::Enhanced() && !g_flat_icon) {
+        if (c.misc[0] != 0 && t0tex && t0tex->hd && t0tex->hd_cutout && mw4hdtex::Enhanced() &&
+            !FlatIconOriginal(t0tex)) {
             c.misc[0] = D3DCMP_GREATEREQUAL;
             c.misc[1] = 128;
         }
     }
     for (int stage = 0; stage < 2; ++stage) {
         const GpuTexture* tx = s->texture[stage];
-        const bool toned = tx && tx->hd && mw4hdtex::Enhanced() && !g_flat_icon;
+        const bool toned = tx && tx->hd && mw4hdtex::Enhanced() && !FlatIconOriginal(tx);
         c.misc2[stage + 1] = toned && tx->hd_skin && tx != s->target && (stage != 0 || !g_shadow_srv);
         c.tone[stage * 2] = toned ? tx->hd_gain : 1.0f;
         c.tone[stage * 2 + 1] = toned ? tx->hd_gamma : 1.0f;
@@ -3663,8 +3696,8 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
     // crept along thin bars as the view moved (owner, 2026-12-09: "like an
     // escalator" on the oil rig's derrick).
     const GpuTexture* mask_tex = s->texture[0];
-    const bool a2c_mask = c.misc2[0] && mask_tex && mask_tex->hd && mw4hdtex::Enhanced() && !g_flat_icon &&
-                          mask_tex->hd_alpha && !mask_tex->hd_cutout;
+    const bool a2c_mask = c.misc2[0] && mask_tex && mask_tex->hd && mw4hdtex::Enhanced() &&
+                          !FlatIconOriginal(mask_tex) && mask_tex->hd_alpha && !mask_tex->hd_cutout;
     if (a2c_mask) {
         c.misc[1] = 128;
     }
@@ -3847,7 +3880,14 @@ bool ApplyState(DrawState* s, bool* into_twin, bool ground, bool blob, bool head
         GpuTexture* tex = s->texture[stage];
         bool hd = false;
         ID3D11ShaderResourceView* srv = tex ? mw4hdtex::Pick(tex, &hd) : nullptr;
-        if (tex && g_flat_icon && hd) {
+        if (stage == 0 && MissionPortrait(tex) && hd) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                Log("hdtex: mission portrait drawn from upscaled copy\n");
+            }
+        }
+        if (tex && FlatIconOriginal(tex) && hd) {
             srv = tex->srv;
             hd = false;
         }
@@ -4082,6 +4122,11 @@ bool CreateGpuTexture(GpuKind kind, UINT width, UINT height, UINT levels, GpuTex
 ID3D11Device* RenderDevice() { return g_device; }
 
 void ForgetBound(ID3D11ShaderResourceView* srv) {
+    if (srv && g_bound.normal == srv) {
+        ID3D11ShaderResourceView* none = nullptr;
+        g_ctx->PSSetShaderResources(2, 1, &none);
+        g_bound.normal = nullptr;
+    }
     for (int i = 0; i < 2; ++i) {
         if (srv && g_bound.srv[i] == srv) {
             ID3D11ShaderResourceView* none = nullptr;
@@ -4165,11 +4210,28 @@ void UploadBgra(GpuTexture* t, UINT level, const RECT* rect, const void* pixels,
         box.bottom = r.bottom;
     }
     if (level == 0) {
-        t->menu_cells.clear();
         const bool sheet = lw == 256 && lh == 256 && pitch >= 1024 && box.left == 0 && box.top == 0 &&
                            box.right == lw && box.bottom == lh && mw4ddraw::ShellMode() != 0;
         t->shell_font = sheet && mw4ddraw::SharpText() && ShellFont(pixels, pitch);
-        if (sheet && !t->shell_font) mw4hdtex::FindMenuIcons(t, pixels, pitch);
+        if (mw4ddraw::ShellMode() == 0) {
+            t->menu_cells.clear();
+        } else {
+            // A partial upload can replace one cell in a sheet or one frame
+            // in CM_Lancemates.tga. Forget only matches touched by this
+            // upload, then identify cells in the uploaded rectangle itself.
+            const RECT changed{static_cast<LONG>(box.left), static_cast<LONG>(box.top),
+                               static_cast<LONG>(box.right), static_cast<LONG>(box.bottom)};
+            auto& cells = t->menu_cells;
+            cells.erase(std::remove_if(cells.begin(), cells.end(), [&](const MenuCell& cell) {
+                const RECT& r = cell.rect;
+                return r.left < changed.right && r.right > changed.left &&
+                       r.top < changed.bottom && r.bottom > changed.top;
+            }), cells.end());
+            if (!t->shell_font && mw4hdtex::MenuIconsLoaded()) {
+                mw4hdtex::FindMenuIcons(t, pixels, pitch, box.right - box.left, box.bottom - box.top,
+                                        box.left, box.top);
+            }
+        }
     }
     g_ctx->UpdateSubresource(t->tex, level, &box, pixels, pitch, 0);
 }
@@ -4241,15 +4303,32 @@ void BltQuad(GpuTexture* dst, const RECT& dst_rect, GpuTexture* src, const RECT&
     g_ctx->OMSetBlendState(g_blend_copy_rgb, nullptr, 0xFFFFFFFF);
     g_ctx->OMSetDepthStencilState(g_depth_off, 0);
     g_ctx->PSSetShader(g_ps_blt, nullptr, 0);
-    g_ctx->PSSetShaderResources(0, 1, &src->srv);
-    const bool icon = dst->scale > 1 && src->kind == GpuKind::Upload && mw4ddraw::SmoothIcons() &&
+
+    // Match system-memory blits against the same cells as textured quads.
+    ID3D11ShaderResourceView* srv = src->srv;
+    RECT full = src_rect;
+    UINT rows = 0;
+    bool thumbnail = false;
+    if (mw4ddraw::ShellMode() == 1 && mw4fx::Remastered() && !src->menu_cells.empty()) {
+        RECT area = src_rect;
+        if (ID3D11ShaderResourceView* view = mw4hdtex::MenuIcon(g_device, *src, &area, &rows)) {
+            srv = view;
+            full = area;
+            thumbnail = true;
+        }
+    }
+    const bool icon = !thumbnail && dst->scale > 1 && src->kind == GpuKind::Upload &&
+                      mw4ddraw::SmoothIcons() &&
                       MenuIconSize(src_rect.right - src_rect.left, src_rect.bottom - src_rect.top) &&
                       mw4ddraw::ShellMode() == 1 && mw4fx::Remastered();
-    ID3D11SamplerState* smp = (linear || icon) ? g_smp_linear : g_smp_point;
+    ID3D11SamplerState* smp = (linear || thumbnail || icon) ? g_smp_linear : g_smp_point;
     g_ctx->PSSetSamplers(0, 1, &smp);
-    const float cell[] = {float(src_rect.left), float(src_rect.top), float(src_rect.right), float(src_rect.bottom)};
+    g_ctx->PSSetShaderResources(0, 1, &srv);
+    const float cell[] = {float(full.left), float(full.top), float(full.right), float(full.bottom)};
     const float filter[] = {1, 0, 0};
-    DrawQuad(dr, dst->width, dst->height, uv, icon ? cell : nullptr, 0.0f, icon ? filter : nullptr);
+    const float extra[] = {float(sw), float(sh), float(rows), 0.0f};
+    DrawQuad(dr, dst->width, dst->height, uv, (thumbnail || icon) ? cell : nullptr, 0.0f,
+             (thumbnail || icon) ? filter : nullptr, thumbnail ? extra : nullptr);
     UnbindTextures();
     Invalidate();
 }
@@ -5010,11 +5089,18 @@ HRESULT Draw(DrawState* s, D3DPRIMITIVETYPE type, DWORD fvf, const void* vertice
         g_shadow_srv = SmoothShadow(s->texture[0]);
     }
     g_flat_icon = false;
-    if (s->texture[0] && vertex_count <= 6 && tv[0].z <= 1e-3f) {
+    // Light amplification batches the scanline strips in one premultiplied
+    // draw (20 vertices at 1920x1200). It stretches the first 16 texels
+    // across the screen, so even a small HD edge change becomes a wide band.
+    const bool overlay = tv[0].z == 0 && tv[0].rhw == 1 && s->rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+                         s->rs[D3DRENDERSTATE_SRCBLEND] == D3DBLEND_ONE &&
+                         s->rs[D3DRENDERSTATE_DESTBLEND] == D3DBLEND_INVSRCALPHA;
+    if (s->texture[0] && (vertex_count <= 6 || overlay) && tv[0].z <= 1e-3f) {
         // The 2D interface: a quad at the front of the screen (depth 0 on
         // every vertex), as the menus and the cursor draw (the mission
-        // menu's cursor is cut from a 256 x 256 sheet). The pack leaves the
-        // interface out; a colour-signature match there is a mistake.
+        // menu's cursor is cut from a 256 x 256 sheet). A colour-signature
+        // match there is a mistake; the recognized mission portrait is the
+        // deliberate exception handled by MissionPortrait().
         g_flat_icon = true;
         for (DWORD i = 1; i < vertex_count; ++i) {
             if (tv[i].z != tv[0].z || tv[i].rhw != tv[0].rhw) {

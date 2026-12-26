@@ -98,7 +98,8 @@ restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
   (`controls.mw5`, `aim.track_pointer`, `campaign.*`, `graphics.backend`,
   `graphics.hd_textures`) are applied from the chosen components. The aim
   point is only realigned with `[controls] mw5` when the MW5 checkbox itself
-  changes.
+  changes. If an older INI lacks lighting or anti-aliasing, Setup fills
+  in `lighting=1` and `antialias=4`. Explicit values, including zero, survive.
 - The player's display settings in `options.ini` are kept. Only a first
   install writes the 1024x768 / 32-bit / Windowed keys; before 1.4 every
   update reset the resolution. An update repairs keys that are missing or
@@ -161,14 +162,22 @@ On install it:
      and otherwise takes only the files that are missing or changed —
      each object from the `textures\` mirror, the cache of an unfinished
      run, or the host, decompressed and checked against the manifest's
-     SHA-256 before it is written — then removes files an older set
-     installed that the manifest does not name, and writes the new file
-     list to `mw4patch-textures.txt`. Unticked, removes the installed
-     textures,
+     SHA-256 before it is written. Setup stages the texture list and
+     SHA-256 sidecar and defers removal of obsolete files until step 11,
  11. writes `mw4patch-install.ini` with installed hashes, backup names,
     `aside.imagehlp.dll`, `hd_movies=1|0`, `movie.<name>=<sha256>` per
     installed movie, `hd_dir_created=1` when it made the folder,
     `hd_textures=1|0` and `hd_textures_digest=<digest>`.
+
+Setup stages the install record and replaces it last, after both texture
+lists. During an update, files being replaced have temporary
+`.mw4patch-old` recovery copies independent of the original uninstall
+backups. If a write fails, Setup restores previous files and removes new
+ones. A failed restore leaves the recovery copy in place and reports its
+path. A later run will refuse to overwrite that copy. After a successful
+commit, Setup removes obsolete movies and textures using the previous
+records and discards the temporary copies. Workers waiting for a shared
+texture download wake on failure, including allocation exceptions.
 
 Uninstall also deletes the movies the record lists (only when their hash
 still matches) and `mw4patch-hd\` when the patch created it and it is empty,

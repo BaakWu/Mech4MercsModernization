@@ -987,13 +987,8 @@ HRESULT WINAPI Hook_CreateSoundBuffer(IDirectSound* self, LPCDSBUFFERDESC desc,
     if (!desc || !buffer || desc->dwSize < sizeof(DSBUFFERDESC1)) {
         return g_create_buffer(self, desc, buffer, outer);
     }
-    if (desc->dwSize < sizeof(DSBUFFERDESC) &&
-        !(desc->dwFlags & DSBCAPS_PRIMARYBUFFER)) {
-        // MakeSilent()/the lost-buffer path read lpwfxFormat, which does not
-        // exist in a DSBUFFERDESC1. Ask the real DirectSound, and never treat
-        // the short caller's structure as a DSBUFFERDESC.
-        return g_create_buffer(self, desc, buffer, outer);
-    }
+    // Both layouts include lpwfxFormat. Only the newer one has the trailing
+    // guid3DAlgorithm, so the focus override below copies just dwSize bytes.
     const bool primary = (desc->dwFlags & DSBCAPS_PRIMARYBUFFER) != 0;
     if (!primary) {
         InterlockedIncrement(&g_requests);

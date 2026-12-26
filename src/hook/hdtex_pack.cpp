@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "d3d11_backend.h"
@@ -33,6 +34,9 @@ using namespace mw4d3d11;
 namespace {
 
 constexpr uint64_t kK = 0x9E3779B97F4A7C15ull;
+// textures\\@pilot.tga (64 x 64): its alpha signature identifies the mission
+// portrait even when the game changes the pilot's colour tone.
+constexpr uint64_t kPilotAlphaKey = 0xcb6a78e40e5dd896ull;
 
 struct IndexEntry {
     std::wstring file;
@@ -196,8 +200,12 @@ std::wstring g_normal_dir;  // [graphics] normal_maps_dir (issue #173)
 struct NormalEntry {
     ID3D11ShaderResourceView* srv = nullptr;
     uint64_t bytes = 0;
+    unsigned users = 0;
+    uint64_t last_use = 0;
 };
 std::unordered_map<std::string, NormalEntry> g_normals;
+std::unordered_set<std::string> g_missing_normals;
+uint64_t g_normal_clock = 0;
 uint64_t g_normal_bytes = 0;
 constexpr uint64_t kMaxNormalBytes = 96ull << 20;
 constexpr size_t kMaxNormalMaps = 256;
@@ -768,7 +776,17 @@ void Unuse(GpuTexture* t) {
         g_loaded.erase(it);
     }
     t->hd = nullptr;
-    t->hd_normal = nullptr;
+    if (t->hd_normal) {
+        // At most 256 resident maps. Never evict a view borrowed by a texture.
+        for (auto& item : g_normals) {
+            if (item.second.srv == t->hd_normal) {
+                --item.second.users;
+                item.second.last_use = ++g_normal_clock;
+                break;
+            }
+        }
+        t->hd_normal = nullptr;
+    }
     t->hd_file = nullptr;
     t->hd_normal_tried = false;
     t->hd_key = 0;
@@ -781,6 +799,7 @@ void Unuse(GpuTexture* t) {
     t->hd_point_projection = false;
     t->fire_sheet = FireSheet::None;
     t->hd_cutout = false;
+    t->hd_portrait = false;
     t->hd_gain = 1.0f;
     t->hd_gamma = 1.0f;
 }
@@ -911,7 +930,9 @@ FireSheet IdentifyFireSheet(uint64_t key) {
 
 // Shares the cached copy |key| with |t|, making it with |make| first.
 template <class Make>
-bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* what, bool cutout = false) {
+bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* what, bool cutout = false,
+            bool portrait = false) {
+    t->hd_portrait = portrait;
     auto it = g_loaded.find(key);
     if (it == g_loaded.end()) {
         if (g_missing.count(key)) {
@@ -948,10 +969,53 @@ bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* w
     return true;
 }
 
+// Missing files consume no GPU slots. Evict only unreferenced maps, and
+// leave temporary budget failures eligible for a later upload.
+ID3D11ShaderResourceView* AcquireNormal(const std::string& key, const std::wstring& stem) {
+    auto it = g_normals.find(key);
+    if (it == g_normals.end()) {
+        if (g_missing_normals.count(key)) return nullptr;
+        uint64_t bytes = 0;
+        auto* srv = LoadDds(g_normal_dir + stem + L".dds", &bytes);
+        if (!srv) {
+            if (g_missing_normals.size() >= kMaxNormalLookups) g_missing_normals.clear();
+            g_missing_normals.insert(key);
+            return nullptr;
+        }
+        if (bytes > kMaxNormalBytes) {
+            srv->Release();
+            return nullptr;
+        }
+        while (g_normals.size() >= kMaxNormalMaps || g_normal_bytes + bytes > kMaxNormalBytes) {
+            auto victim = g_normals.end();
+            for (auto candidate = g_normals.begin(); candidate != g_normals.end(); ++candidate) {
+                if (!candidate->second.users && (victim == g_normals.end() ||
+                    candidate->second.last_use < victim->second.last_use)) {
+                    victim = candidate;
+                }
+            }
+            if (victim == g_normals.end()) {
+                srv->Release();
+                return nullptr;
+            }
+            ForgetBound(victim->second.srv);
+            victim->second.srv->Release();
+            g_normal_bytes -= victim->second.bytes;
+            g_normals.erase(victim);
+        }
+        it = g_normals.emplace(key, NormalEntry{srv, bytes}).first;
+        g_normal_bytes += bytes;
+        Log("hdtex: normal map %s loaded\n", key.c_str());
+    }
+    ++it->second.users;
+    it->second.last_use = ++g_normal_clock;
+    return it->second.srv;
+}
+
 // Normal maps of the 'Mech skins' bases (issue #173): <normal_maps_dir>\
 // <family>.dds (tools/hdtextures/skin_normals.py), family = the base's file
 // name without its level digit (textures\@amad3.tga -> @amad). Loaded on
-// first use and kept for the session.
+// first use and retained while referenced.
 
 ID3D11ShaderResourceView* NormalFor(const std::string& base_name) {
     if (g_normal_dir.empty()) {
@@ -972,34 +1036,7 @@ ID3D11ShaderResourceView* NormalFor(const std::string& base_name) {
     for (char& ch : family) {
         ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
     }
-    auto it = g_normals.find(family);
-    if (it != g_normals.end()) {
-        return it->second.srv;
-    }
-    if (g_normals.size() >= kMaxNormalLookups) {
-        return nullptr;  // lookup cache full (negative or budget-limited)
-    }
-    uint64_t bytes = 0;
-    ID3D11ShaderResourceView* srv = nullptr;
-    if (g_normals.size() < kMaxNormalMaps) {
-        srv = LoadDds(g_normal_dir + std::wstring(family.begin(), family.end()) + L".dds", &bytes);
-        if (srv && g_normal_bytes + bytes > kMaxNormalBytes) {
-            srv->Release();
-            srv = nullptr;
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
-                Log("hdtex: normal map budget (%llu MB) reached; using the game's shading\n",
-                    static_cast<unsigned long long>(kMaxNormalBytes >> 20));
-            }
-        }
-        if (srv) {
-            g_normal_bytes += bytes;
-        }
-    }
-    g_normals.emplace(family, NormalEntry{srv, srv ? bytes : 0});
-    Log("hdtex: normal map %s %s\n", family.c_str(), srv ? "loaded" : "not found");
-    return srv;
+    return AcquireNormal(family, std::wstring(family.begin(), family.end()));
 }
 
 struct PaintedSkin {
@@ -1701,13 +1738,15 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
     if (found) {
         const uint64_t file_key = NameKey(found->file);
         NoteMapPage(file_key);
+        t->hd_portrait = found->has_akey && found->akey == kPilotAlphaKey;
         if (t->hd && t->hd_key == file_key) {
             return;
         }
         Unuse(t);
         if (!Attach(t, file_key, found->alpha,
                     [&](uint64_t* bytes) { return LoadDds(g_dir + found->file, bytes); },
-                    found->file.c_str(), found->cutout)) {
+                    found->file.c_str(), found->cutout,
+                    found->has_akey && found->akey == kPilotAlphaKey)) {
             return;
         }
         t->hd_file = found->file.c_str();  // the index keeps the string
@@ -1833,11 +1872,13 @@ void OnUploadImpl(GpuTexture* t, UINT level, const RECT& rect, const BYTE* bgra,
         if (sm.entry) {
             const uint64_t file_key = NameKey(sm.entry->file);
             NoteMapPage(file_key);
+            t->hd_portrait = sm.entry->has_akey && sm.entry->akey == kPilotAlphaKey;
             if (!(t->hd && t->hd_key == file_key)) {
                 Unuse(t);
                 const std::wstring& file = sm.entry->file;
                 if (Attach(t, file_key, sm.entry->kind != 'o', [&](uint64_t* bytes) { return LoadDds(g_dir + file, bytes); },
-                           file.c_str(), sm.entry->kind == 'c')) {
+                           file.c_str(), sm.entry->kind == 'c',
+                           sm.entry->has_akey && sm.entry->akey == kPilotAlphaKey)) {
                     t->hd_gain = sm.gain;
                     t->hd_page = g_page_map.count(file_key) != 0;
                     t->hd_gamma = sm.gamma;
@@ -1924,39 +1965,10 @@ void WantNormal(GpuTexture* t) {
         stem.resize(dot);
     }
     const std::string key = "file:" + std::string(stem.begin(), stem.end());
-    auto it = g_normals.find(key);
-    if (it != g_normals.end()) {
-        t->hd_normal = it->second.srv;
-        return;
-    }
-    if (g_normals.size() >= kMaxNormalLookups) {
-        Log("hdtex: normal map lookup cache full; using the game's shading for %ls\n",
-            t->hd_file);
-        return;
-    }
-    uint64_t bytes = 0;
-    ID3D11ShaderResourceView* srv = nullptr;
-    if (g_normals.size() < kMaxNormalMaps) {
-        srv = LoadDds(g_normal_dir + stem + L".dds", &bytes);
-        if (srv && g_normal_bytes + bytes > kMaxNormalBytes) {
-            srv->Release();
-            srv = nullptr;
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
-                Log("hdtex: normal map budget (%llu MB) reached; using the game's shading\n",
-                    static_cast<unsigned long long>(kMaxNormalBytes >> 20));
-            }
-        }
-        if (srv) {
-            g_normal_bytes += bytes;
-        }
-    }
-    it = g_normals.emplace(key, NormalEntry{srv, srv ? bytes : 0}).first;
-    if (!srv) {
+    t->hd_normal = AcquireNormal(key, stem);
+    if (!t->hd_normal) {
         Log("hdtex: lit without a normal map: %ls (%ux%u)\n", t->hd_file, t->width, t->height);
     }
-    t->hd_normal = it->second.srv;
 }
 
 bool Tracing() { return g_dump; }

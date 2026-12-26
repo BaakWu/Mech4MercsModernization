@@ -73,6 +73,13 @@ bool GameFullscreen();
 
 // Options > Video "Windowed" checkbox script injection (shellscript.cpp).
 bool InstallShellScriptHook();
+bool ShellScriptHookActive();
+// Diagnostic dump of gosScript parser state and the $$ variable list (gameos.cpp).
+void LogScriptState(const char* where);
+void LogScriptLocation(const char* where);
+// Run a ShellClearMechLabScreen deferred past the script's screen change
+// (display.cpp).
+void FlushDeferredMechLabClear();
 
 // Runtime configuration (mw4hook.ini next to the game executable).
 struct Config {
@@ -84,6 +91,7 @@ struct Config {
     bool checkbox_enabled = true;
     bool debug_dump_image = false;
     bool debug_automation = false;
+    bool debug_script_diag = false;  // [debug] script_diag: dump script parser state on errors
     bool controls_mw5 = false;  // [controls] mw5: MW5-style driving (opt-in)
     bool throttle_decay = false;  // [controls] decay: initial Throttle Decay setting
     bool aim_track_pointer = false;  // [aim] track_pointer: mouse moves an aim point (opt-in)

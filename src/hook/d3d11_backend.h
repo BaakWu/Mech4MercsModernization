@@ -97,7 +97,7 @@ struct GpuTexture {
     UINT levels = 0;
     GpuKind kind = GpuKind::Texture;
     bool shell_font = false;  // full upload matches a 3.1c .d3f alpha sheet
-    std::vector<MenuCell> menu_cells;  // valid only for the current 256x256 upload
+    std::vector<MenuCell> menu_cells;  // invalidated by overlapping uploads
     // Upscaled copy of this texture's picture (issue #69, hdtex_pack.cpp);
     // shared, owned by the pack cache.
     ID3D11ShaderResourceView* hd = nullptr;
@@ -113,6 +113,8 @@ struct GpuTexture {
     // A cut-out sprite whose copy keeps a smooth alpha on every level: drawn
     // with linear mips and the alpha test at one half (index flag 'c').
     bool hd_cutout = false;
+    // The mission portrait is the exception to the flat-interface guard.
+    bool hd_portrait = false;
     // Normal map of a painted 'Mech skin's base (issue #173, per-pixel
     // lighting relief); shared, owned by the pack cache.
     ID3D11ShaderResourceView* hd_normal = nullptr;
@@ -251,7 +253,8 @@ namespace mw4hdtex {
 // menu_icons.cpp: matches are independent of the current Ctrl+F10 state.
 void LoadMenuIcons(const wchar_t* path);
 bool MenuIconsLoaded();
-void FindMenuIcons(mw4d3d11::GpuTexture* t, const void* pixels, UINT pitch);
+void FindMenuIcons(mw4d3d11::GpuTexture* t, const void* pixels, UINT pitch, UINT width, UINT height,
+                   LONG offset_x = 0, LONG offset_y = 0);
 ID3D11ShaderResourceView* MenuIcon(ID3D11Device* device, const mw4d3d11::GpuTexture& t, RECT* area, UINT* rows);
 unsigned long long HdKey(const BYTE* bgra, int width, int height, int pitch);
 // The game wrote |rect| of mip |level| of |t| (BGRA, rect-sized, tightly packed).

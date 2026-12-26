@@ -567,8 +567,28 @@ void TraceMechList(int cmd, const int* args) {
     Log("shell: %d rows %d\n", cmd, row);
 }
 
+// ShellClearMechLabScreen destroys the MechLab data object and unregisters
+// its 4 $$ variables (ML_CallbackHandler, m_isCampaign, m_chassisCount,
+// m_mechLabCount). Scripts call it while switching away from the MechLab
+// (e.g. to the Free Market), but GameOS can still deliver a queued message to
+// the dying MechLab screen afterwards; its GUI blocks need those variables
+// and fail with a script error at MechBay_main.script(649) (or another line).
+// Destroy the object only after the screen has actually changed (when the next
+// screen script is fetched, or before a new MechLab data init).
+using ClearMechLab_t = int(__cdecl*)();
+ClearMechLab_t g_clear_mechlab = nullptr;
+// Only the shell thread which requested the clear may run it. Archive
+// callbacks on other threads are not screen transitions.
+volatile LONG g_pending_mechlab_thread = 0;
+
 int __stdcall Hook_ShellCallback(DWORD a1, DWORD a2, int* args) {
     const int cmd = args ? args[0] : -1;
+    if (GetConfig().debug_script_diag && (cmd == 2 || cmd == 3 || cmd == 12)) {
+        Log("scriptdiag: ShellCallback cmd=%d (%s)\n", cmd,
+            cmd == 2 ? "InitMechLabScreen"
+                     : (cmd == 3 ? "ClearMechLabScreen" : "InitCampaignMechLab"));
+        LogScriptLocation("ShellCallback");
+    }
     int traced = GetConfig().debug_automation ? TracedShellArgs(cmd) : -1;
     if (cmd == kShellSetOptionValue && (args[1] == 207 || args[1] == 208)) {
         traced = -1;  // logged as mechlab: lines
@@ -595,6 +615,16 @@ int __stdcall Hook_ShellCallback(DWORD a1, DWORD a2, int* args) {
 
 int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
     const int cmd = args ? args[0] : -1;
+    if (cmd == 3 && g_clear_mechlab && ShellScriptHookActive()) {
+        InterlockedExchange(&g_pending_mechlab_thread, static_cast<LONG>(GetCurrentThreadId()));
+        if (GetConfig().debug_script_diag) {
+            Log("scriptdiag: ClearMechLabScreen deferred until the screen changes\n");
+        }
+        return 1;
+    }
+    if (cmd == 2 || cmd == 12) {  // ShellInitMechLabScreen / ShellInitCampaignMechLab
+        FlushDeferredMechLabClear();
+    }
     // Joystick list (issue #40 follow-up): the script adds a "None" item at
     // index = device count. Remember the count, show None when selected, and
     // stop passing input when None is picked.
@@ -1095,6 +1125,17 @@ void InstallRendererTrace() {
 
 }  // namespace
 
+void FlushDeferredMechLabClear() {
+    const LONG tid = static_cast<LONG>(GetCurrentThreadId());
+    if (InterlockedCompareExchange(&g_pending_mechlab_thread, 0, tid) != tid) {
+        return;
+    }
+    if (GetConfig().debug_script_diag) {
+        Log("scriptdiag: deferred ClearMechLabScreen running\n");
+    }
+    g_clear_mechlab();
+}
+
 INIT_ONCE g_display_init_once = INIT_ONCE_STATIC_INIT;
 
 BOOL CALLBACK DisplayInitOnce(PINIT_ONCE, PVOID, PVOID*) {
@@ -1232,6 +1273,12 @@ bool InstallDisplayHooks() {
     InstallDetour(ssm, 9, reinterpret_cast<void*>(&Hook_SetScreenMode),
                   reinterpret_cast<void**>(&g_set_screen_mode));
     if (callback) {
+        if (GetConfig().checkbox_enabled) {
+            g_clear_mechlab = reinterpret_cast<ClearMechLab_t>(FindUnique(
+                "ShellClearMechLabScreen",
+                "8B 0D ?? ?? ?? ?? 85 C9 0F 84 9C 00 00 00 A1 ?? ?? ?? ?? "
+                "8B 15 ?? ?? ?? ?? 53 56 8B 00 33 C2 8B 50 14 8B F2"));
+        }
         InstallDetour(callback, 6, reinterpret_cast<void*>(&Hook_ShellCallback),
                       reinterpret_cast<void**>(&g_shell_callback));
     }

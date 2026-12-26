@@ -43,7 +43,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"3.3.2";
+constexpr const wchar_t* kToolVersion = L"3.3.3";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -409,9 +409,10 @@ bool WriteFileAll(const std::wstring& path, const void* data, size_t size,
         }
         offset += written;
     }
-    FlushFileBuffers(file);
+    const bool flushed = FlushFileBuffers(file) != FALSE;
     CloseHandle(file);
-    return true;
+    if (!flushed && disposition == CREATE_NEW) DeleteFileW(path.c_str());
+    return flushed;
 }
 
 bool CopyFileTo(const std::wstring& source, const std::wstring& target) {
@@ -623,8 +624,7 @@ bool ReadKeyValueFile(const std::wstring& path,
     return true;
 }
 
-bool WriteKeyValueFile(const std::wstring& path,
-                       const std::map<std::string, std::string>& values) {
+std::string RecordText(const std::map<std::string, std::string>& values) {
     std::string text;
     for (const auto& pair : values) {
         text += pair.first;
@@ -632,7 +632,7 @@ bool WriteKeyValueFile(const std::wstring& path,
         text += pair.second;
         text += "\r\n";
     }
-    return WriteFileAll(path, text.data(), text.size());
+    return text;
 }
 
 // ---------------------------------------------------------------------------
@@ -918,24 +918,103 @@ bool IsGameRunning() {
 // Install / uninstall
 // ---------------------------------------------------------------------------
 
+// A short-lived undo copy belongs to this run, independently of the
+// permanent backups which uninstall restores. Never replace an earlier
+// recovery file. Allocate all path strings before the first filesystem edit.
+struct FileChange {
+    std::wstring target, backup;
+    bool saved = false;
+    bool installed = false;
+
+    bool Save(const std::wstring& path, bool move) {
+        target = path;
+        backup = path + L".mw4patch-old";
+        const DWORD attr = GetFileAttributesW(target.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        }
+        if (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        saved = move ? MoveFileExW(target.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE
+                     : CopyFileW(target.c_str(), backup.c_str(), TRUE) != FALSE;
+        return saved;
+    }
+
+    bool Replace(const std::wstring& path, const std::wstring& temp) {
+        if (!Save(path, true)) return false;
+        installed = MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+        return installed;
+    }
+
+    bool Undo() const {
+        if (saved) {
+            if (!MoveFileExW(backup.c_str(), target.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                PrintError(L"error: could not restore %ls (Windows error %lu). "
+                           L"Recovery copy: %ls\n", target.c_str(), GetLastError(), backup.c_str());
+                return false;
+            }
+        } else if (installed && !DeleteFileW(target.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            PrintError(L"error: could not remove %ls during rollback\n", target.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    void Commit() const {
+        if (saved && !DeleteFileW(backup.c_str())) {
+            PrintError(L"warning: could not remove recovery copy %ls\n", backup.c_str());
+        }
+    }
+};
+
 struct RollbackState {
-    bool optionsPatched = false;
-    bool dinputWritten = false;
-    bool ddrawWritten = false;
-    bool iniWritten = false;
     bool shortcutWritten = false;
     bool existingShortcutWritten = false;
-    bool recordWritten = false;
-    bool optionsBackup = false;
-    bool dinputBackup = false;
-    bool ddrawBackup = false;
-    bool iniBackup = false;
     bool existingShortcutBackup = false;
     bool imagehlpSetAside = false;
-    std::vector<std::wstring> moviesWritten;
     bool hdDirCreated = false;
-    std::vector<std::wstring> texturesWritten;
-    std::vector<std::pair<std::wstring, std::wstring>> textureBackups;
+    std::vector<FileChange> files;
+    std::vector<FileChange> textures;
+
+    bool Replace(const std::wstring& path, const std::wstring& temp) {
+        files.emplace_back();
+        return files.back().Replace(path, temp);
+    }
+
+    // Options and shell shortcuts are edited by APIs which write in place.
+    bool BeforeEdit(const std::wstring& path) {
+        files.emplace_back();
+        if (!files.back().Save(path, false)) return false;
+        files.back().installed = true;
+        return true;
+    }
+
+    void Commit() const {
+        for (const auto& change : files) change.Commit();
+        for (const auto& change : textures) change.Commit();
+    }
+};
+
+struct PendingFile {
+    std::wstring temp;
+
+    ~PendingFile() {
+        if (!temp.empty()) DeleteFileW(temp.c_str());
+    }
+
+    bool Stage(const std::wstring& path, const std::string& text) {
+        std::wstring name = path + L".mw4patch-new-" + std::to_wstring(GetCurrentProcessId());
+        if (!WriteFileAll(name, text.data(), text.size(), CREATE_NEW)) return false;
+        temp.swap(name);
+        return true;
+    }
+
+    bool Install(RollbackState& state, const std::wstring& path) {
+        if (!state.Replace(path, temp)) return false;
+        temp.clear();
+        return true;
+    }
 };
 
 // Sets the game's imagehlp.dll aside (see kImagehlpName). Returns true when
@@ -977,33 +1056,21 @@ bool RestoreImagehlp(const std::wstring& install) {
 
 void Rollback(const std::wstring& install, const RollbackState& state) {
     Print(L"Rolling back...\n");
-    for (const std::wstring& movie : state.moviesWritten) {
-        DeleteFileW(movie.c_str());
+    bool ok = true;
+    for (auto it = state.files.rbegin(); it != state.files.rend(); ++it) {
+        if (!it->Undo()) ok = false;
     }
     if (state.hdDirCreated) {
         RemoveDirectoryW(Join(install, kHdDirName).c_str());  // only when empty
     }
-    if (!state.texturesWritten.empty()) {
-        std::map<std::wstring, std::wstring> backup_for;
-        for (const auto& pair : state.textureBackups) {
-            backup_for[pair.first] = pair.second;
-        }
+    if (!state.textures.empty()) {
         std::vector<std::wstring> dirs;
-        for (const std::wstring& file : state.texturesWritten) {
-            const auto it = backup_for.find(file);
-            if (it != backup_for.end() && FileExists(it->second)) {
-                MoveFileExW(it->second.c_str(), file.c_str(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-            } else {
-                DeleteFileW(file.c_str());
-            }
-            const size_t slash = file.find_last_of(L'\\');
+        for (const FileChange& change : state.textures) {
+            if (!change.Undo()) ok = false;
+            const size_t slash = change.target.find_last_of(L'\\');
             if (slash != std::wstring::npos) {
-                dirs.push_back(file.substr(0, slash));
+                dirs.push_back(change.target.substr(0, slash));
             }
-        }
-        for (const auto& pair : state.textureBackups) {
-            DeleteFileW(pair.second.c_str());  // already restored or stray
         }
         std::sort(dirs.begin(), dirs.end());
         dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
@@ -1016,59 +1083,11 @@ void Rollback(const std::wstring& install, const RollbackState& state) {
             RemoveDirectoryW(Join(install, top).c_str());
         }
     }
-    if (state.imagehlpSetAside) {
-        RestoreImagehlp(install);
+    if (state.imagehlpSetAside && !RestoreImagehlp(install)) {
+        PrintError(L"error: could not restore %ls from %ls\n", kImagehlpName, kImagehlpAside);
+        ok = false;
     }
-    if (state.recordWritten) {
-        DeleteFileW(Join(install, kRecordName).c_str());
-    }
-    if (state.shortcutWritten) {
-        DeleteFileW(Join(install, kShortcutName).c_str());
-    }
-    if (state.existingShortcutWritten) {
-        const std::wstring target = Join(install, kExistingShortcutName);
-        const std::wstring backup = Join(install, kExistingShortcutBackup);
-        if (state.existingShortcutBackup && FileExists(backup)) {
-            CopyFileTo(backup, target);
-        } else {
-            DeleteFileW(target.c_str());
-        }
-    }
-    if (state.dinputWritten) {
-        const std::wstring target = Join(install, kHookName);
-        const std::wstring backup = Join(install, kHookBackup);
-        if (state.dinputBackup && FileExists(backup)) {
-            CopyFileTo(backup, target);
-        } else {
-            DeleteFileW(target.c_str());
-        }
-    }
-    if (state.ddrawWritten) {
-        const std::wstring target = Join(install, kDdrawName);
-        const std::wstring backup = Join(install, kDdrawBackup);
-        if (state.ddrawBackup && FileExists(backup)) {
-            CopyFileTo(backup, target);
-        } else {
-            DeleteFileW(target.c_str());
-        }
-    }
-    if (state.iniWritten) {
-        const std::wstring target = Join(install, kIniName);
-        const std::wstring backup = Join(install, kIniBackup);
-        if (state.iniBackup && FileExists(backup)) {
-            CopyFileTo(backup, target);
-        } else {
-            DeleteFileW(target.c_str());
-        }
-    }
-    if (state.optionsPatched) {
-        const std::wstring target = Join(install, kOptionsName);
-        const std::wstring backup = Join(install, kOptionsBackup);
-        if (state.optionsBackup && FileExists(backup)) {
-            CopyFileTo(backup, target);
-        }
-    }
-    Print(L"Rollback complete. Backups were not deleted.\n");
+    Print(ok ? L"Rollback complete.\n" : L"Rollback incomplete. Check the errors above.\n");
 }
 
 bool PromptYesNo(const wchar_t* question) {
@@ -1158,37 +1177,45 @@ void RemoveRecordedMovies(const std::wstring& install,
     }
 }
 
-// Sets "key=value" inside "[section]" of an ini held as text (CRLF lines).
-// Adds the key, or the section, when missing.
+// Match whole INI lines, ignoring case and surrounding whitespace like
+// GetPrivateProfileInt. Never match a section mentioned in a comment.
 void SetIniValue(std::string& text, const std::string& section, const std::string& key,
-                 const std::string& value) {
+                 const std::string& value, bool onlyMissing = false) {
     const std::string header = "[" + section + "]";
-    size_t at = text.find(header);
-    if (at == std::string::npos) {
-        if (!text.empty() && text.back() != '\n') {
-            text += "\r\n";
-        }
-        text += "\r\n" + header + "\r\n" + key + "=" + value + "\r\n";
-        return;
-    }
-    size_t line = text.find('\n', at);
-    line = line == std::string::npos ? text.size() : line + 1;
-    size_t end = text.find("\n[", line);
-    end = end == std::string::npos ? text.size() : end + 1;
-    for (size_t pos = line; pos < end;) {
-        size_t eol = text.find('\n', pos);
-        eol = eol == std::string::npos ? text.size() : eol;
-        if (text.compare(pos, key.size() + 1, key + "=") == 0) {
-            size_t value_end = eol;
-            if (value_end > pos && text[value_end - 1] == '\r') {
-                --value_end;
+    const std::string setting = key + "=" + value;
+    bool inside = false;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string::npos) end = text.size();
+        const std::string line = TrimAscii(text.substr(pos, end - pos));
+        if (!line.empty() && line[0] == '[') {
+            if (inside) break;
+            inside = ToLowerAscii(line) == header;
+        } else if (inside) {
+            const size_t equals = line.find('=');
+            if (equals != std::string::npos &&
+                ToLowerAscii(TrimAscii(line.substr(0, equals))) == key) {
+                if (!onlyMissing) {
+                    if (end > pos && text[end - 1] == '\r') --end;
+                    text.replace(pos, end - pos, setting);
+                }
+                return;
             }
-            text.replace(pos + key.size() + 1, value_end - pos - key.size() - 1, value);
-            return;
         }
-        pos = eol + 1;
+        pos = end < text.size() ? end + 1 : end;
     }
-    text.insert(end, key + "=" + value + "\r\n");
+    std::string addition;
+    if (pos && text[pos - 1] != '\n') addition = "\r\n";
+    if (!inside) addition += "\r\n" + header + "\r\n";
+    text.insert(pos, addition + setting + "\r\n");
+}
+
+void ApplyGraphicsDefaults(std::string& text) {
+    SetIniValue(text, "graphics", "backend", "d3d11");
+    // The pre-3.0 INI had neither key. Keep explicit player choices.
+    SetIniValue(text, "graphics", "lighting", "1", true);
+    SetIniValue(text, "graphics", "antialias", "4", true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,8 +1409,8 @@ std::wstring FileNameOf(const std::wstring& path) {
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 
-bool WriteTextureList(const std::wstring& install, const std::string& id,
-                      const std::vector<TexFile>& files) {
+bool StageTextureList(const std::wstring& install, const std::string& id,
+                      const std::vector<TexFile>& files, PendingFile& list, PendingFile& sidecar) {
     std::string text = "# MechWarrior 4 Mercenaries Modernization Patch: upscaled textures, set "
                        "digest " + id + "; uninstall removes these files\r\n";
     std::string hashes = "# SHA-256 of each installed upscaled texture file: path|sha256\r\n";
@@ -1391,20 +1418,18 @@ bool WriteTextureList(const std::wstring& install, const std::string& id,
         text += f.path + "\r\n";
         hashes += f.path + "|" + f.sha256 + "\r\n";
     }
-    // Write the hashes first: if either write fails, rollback removes files
-    // written this run and the old list stays in place.
-    if (!WriteFileAll(Join(install, kTexHashesName), hashes.data(), hashes.size())) {
-        return false;
-    }
-    return WriteFileAll(Join(install, kTexListName), text.data(), text.size());
+    return sidecar.Stage(Join(install, kTexHashesName), hashes) &&
+           list.Stage(Join(install, kTexListName), text);
 }
 
 // Removes the files mw4patch-textures.txt lists (except `keep`) and the
 // folders they leave empty; the list too unless files are kept. Only paths
 // in the two texture folders are touched.
 void RemoveListedTextures(const std::wstring& install,
-                          const std::set<std::wstring>* keep = nullptr) {
-    const std::wstring list = Join(install, kTexListName);
+                          const std::set<std::wstring>* keep = nullptr, bool hadHashes = false) {
+    // After a successful update, read the previous lists from the undo
+    // copies. Never consult a leftover copy from a different run.
+    const std::wstring list = Join(install, kTexListName) + (keep ? L".mw4patch-old" : L"");
     std::vector<BYTE> data;
     if (!ReadFileAll(list, data)) {
         return;
@@ -1413,9 +1438,13 @@ void RemoveListedTextures(const std::wstring& install,
     // no sidecar and keep the previous path-only removal behavior.
     std::map<std::wstring, std::string> expected_hashes;
     {
-        const std::wstring hashFile = Join(install, kTexHashesName);
+        const std::wstring hashFile = Join(install, kTexHashesName) + (keep ? L".mw4patch-old" : L"");
         std::vector<BYTE> hashData;
-        if (ReadFileAll(hashFile, hashData)) {
+        if ((keep ? hadHashes : FileExists(hashFile)) && !ReadFileAll(hashFile, hashData)) {
+            PrintError(L"warning: could not read %ls, keeping the textures\n", hashFile.c_str());
+            return;
+        }
+        if (!hashData.empty()) {
             const std::string htext(hashData.begin(), hashData.end());
             size_t hpos = 0;
             while (hpos < htext.size()) {
@@ -2307,17 +2336,13 @@ void RemoveTexCache(const std::wstring& cache) {
 // Installs what the plan says to take: each object from the mirror next to
 // the installer, the cache of a run that did not finish, or the host; each
 // file is checked against the manifest's SHA-256 before it is written.
-// `files` gets every path of the manifest (the new list), `written` the
-// files written this run (for a rollback), `fetched_any` whether the host
-// was used at all.
+// Record every job before starting workers so a failed write can be undone
+// even if its worker runs out of memory.
 bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_dir,
                          const std::wstring& cache,
                          const Manifest::Textures& tex, const TexPlan& plan,
                          bool allow_download, const std::wstring& base,
-                         std::vector<std::wstring>* files, std::vector<std::wstring>* written,
-                         std::vector<std::pair<std::wstring, std::wstring>>* backups,
-                         bool* fetched_any) {
-    *fetched_any = false;
+                         std::set<std::wstring>* keep, std::vector<FileChange>* changes) {
     const bool will_download = allow_download && !plan.fetch.empty() &&
                                plan.mirror < plan.fetch.size();
     if (will_download && cache.empty()) {
@@ -2378,7 +2403,6 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
     std::atomic<size_t> next{0};
     std::atomic<uint32_t> done_files{0};
     std::atomic<uint64_t> done_bytes{0};
-    std::atomic<uint32_t> fetched{0};
     std::atomic<bool> failed{false};
     std::wstring error;
     // Identical files share an object: one worker fetches it, the others
@@ -2386,6 +2410,23 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
     enum class FetchState { kBusy, kDone, kFailed };
     std::map<std::string, FetchState> fetch_state;
     std::condition_variable fetch_cv;
+    try {
+        changes->resize(plan.fetch.size());
+        for (const auto& file : tex.files) keep->insert(TexRelative(file.path));
+        error.reserve(128);
+    } catch (const std::bad_alloc&) {
+        PrintError(L"error: out of memory preparing the texture install\n");
+        return false;
+    }
+    auto AbortFetch = [&](const wchar_t* why) {
+        // Pair the predicate change with the waiter's mutex even if an
+        // exception interrupted the owner of a kBusy entry.
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (!failed.exchange(true)) error = why;
+        }
+        fetch_cv.notify_all();
+    };
 
     // The path of the object with this sha (mirror or cache), fetching it
     // from the host when downloads are allowed; empty when it cannot be
@@ -2407,14 +2448,12 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
             }
             return std::wstring();
         }
-        bool owner = false;
         {
             std::unique_lock<std::mutex> guard(lock);
             for (;;) {
                 const auto it = fetch_state.find(sha);
                 if (it == fetch_state.end()) {
                     fetch_state[sha] = FetchState::kBusy;
-                    owner = true;
                     break;
                 }
                 if (it->second == FetchState::kDone) {
@@ -2454,8 +2493,7 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
             return std::wstring();
         }
         std::wstring why;
-        bool now = false;
-        if (!HttpFetchFile(url, cache, name, 0, std::string(), &why, &now, false,
+        if (!HttpFetchFile(url, cache, name, 0, std::string(), &why, nullptr, false,
                            kMaxTexObjectBytes)) {
             if (!failed.exchange(true)) {
                 error = why;
@@ -2472,100 +2510,75 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
             fetch_state[sha] = FetchState::kDone;
         }
         fetch_cv.notify_all();
-        ++fetched;
         return cached;
     };
     const unsigned workers_wanted =
         plan.fetch.empty() ? 1u : (std::min)(16u, std::thread::hardware_concurrency());
     const unsigned count = (std::max)(1u, workers_wanted);
+    auto worker = [&]() {
+        void* decompressor = nullptr;
+        if (!cab.CreateDecompressor(kLzms, nullptr, &decompressor)) {
+            if (!failed.exchange(true)) {
+                error = L"could not start Windows' LZMS decompressor";
+            }
+            return;
+        }
+        std::vector<BYTE> content;
+        try {
+            for (;;) {
+                const size_t i = next++;
+                if (i >= plan.fetch.size() || failed.load()) {
+                    break;
+                }
+                const TexFile& f = tex.files[plan.fetch[i]];
+                const std::wstring object = GetObject(f.sha256);
+                if (object.empty()) {
+                    break;  // the error is recorded
+                }
+                if (!ReadTexObject(object, decompressor, &content)) {
+                    if (!failed.exchange(true)) {
+                        error = L"could not read the texture object for " + Utf8ToWide(f.path) +
+                                L" (run the installer again)";
+                    }
+                    break;
+                }
+                BYTE digest[32] = {};
+                if (!Sha256Digest(content.data(), content.size(), digest) ||
+                    HexEncode(digest, 32) != f.sha256) {
+                    if (!failed.exchange(true)) {
+                        error = L"checksum mismatch for " + Utf8ToWide(f.path) +
+                                L" (run the installer again)";
+                    }
+                    break;
+                }
+                const std::wstring target = Join(install, TexRelative(f.path));
+                const std::wstring temp = target + L".mw4patch-new";
+                if (!EnsureParentDirs(install, target) ||
+                    !WriteFileQuick(temp, content.data(), content.size()) ||
+                    !(*changes)[i].Replace(target, temp)) {
+                    DeleteFileW(temp.c_str());
+                    if (!failed.exchange(true)) {
+                        error = L"could not write or back up " + target;
+                    }
+                    break;
+                }
+                ++done_files;
+                done_bytes += f.size;
+            }
+        } catch (const std::bad_alloc&) {
+            AbortFetch(L"out of memory while installing the upscaled textures");
+        } catch (...) {
+            AbortFetch(L"unexpected error while installing the upscaled textures");
+        }
+        cab.CloseDecompressor(decompressor);
+    };
     std::vector<std::thread> workers;
-    for (unsigned w = 0; w < count; ++w) {
-        workers.emplace_back([&]() {
-            void* decompressor = nullptr;
-            if (!cab.CreateDecompressor(kLzms, nullptr, &decompressor)) {
-                if (!failed.exchange(true)) {
-                    error = L"could not start Windows' LZMS decompressor";
-                }
-                return;
-            }
-            std::vector<BYTE> content;
-            try {
-                for (;;) {
-                    const size_t i = next++;
-                    if (i >= plan.fetch.size() || failed.load()) {
-                        break;
-                    }
-                    const TexFile& f = tex.files[plan.fetch[i]];
-                    const std::wstring object = GetObject(f.sha256);
-                    if (object.empty()) {
-                        break;  // the error is recorded
-                    }
-                    if (!ReadTexObject(object, decompressor, &content)) {
-                        if (!failed.exchange(true)) {
-                            error = L"could not read the texture object for " + Utf8ToWide(f.path) +
-                                    L" (run the installer again)";
-                        }
-                        break;
-                    }
-                    BYTE digest[32] = {};
-                    if (!Sha256Digest(content.data(), content.size(), digest) ||
-                        HexEncode(digest, 32) != f.sha256) {
-                        if (!failed.exchange(true)) {
-                            error = L"checksum mismatch for " + Utf8ToWide(f.path) +
-                                    L" (run the installer again)";
-                        }
-                        break;
-                    }
-                    const std::wstring target = Join(install, TexRelative(f.path));
-                    const std::wstring temp = target + L".mw4patch-new";
-                    const std::wstring backup = target + L".mw4patch-old";
-                    bool had_backup = false;
-                    if (FileExists(target)) {
-                        if (!MoveFileExW(target.c_str(), backup.c_str(),
-                                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                            if (!failed.exchange(true)) {
-                                error = L"could not back up " + target;
-                            }
-                            break;
-                        }
-                        had_backup = true;
-                        {
-                            std::lock_guard<std::mutex> guard(lock);
-                            backups->push_back({target, backup});
-                        }
-                    }
-                    if (!EnsureParentDirs(install, target) ||
-                        !WriteFileQuick(temp, content.data(), content.size()) ||
-                        !MoveFileExW(temp.c_str(), target.c_str(),
-                                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                        DeleteFileW(temp.c_str());
-                        if (had_backup) {
-                            MoveFileExW(backup.c_str(), target.c_str(),
-                                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-                        }
-                        if (!failed.exchange(true)) {
-                            error = L"could not write " + target;
-                        }
-                        break;
-                    }
-                    {
-                        std::lock_guard<std::mutex> guard(lock);
-                        written->push_back(target);
-                    }
-                    ++done_files;
-                    done_bytes += f.size;
-                }
-            } catch (const std::bad_alloc&) {
-                if (!failed.exchange(true)) {
-                    error = L"out of memory while installing the upscaled textures";
-                }
-            } catch (...) {
-                if (!failed.exchange(true)) {
-                    error = L"unexpected error while installing the upscaled textures";
-                }
-            }
-            cab.CloseDecompressor(decompressor);
-        });
+    try {
+        workers.reserve(count);
+        for (unsigned w = 0; w < count; ++w) workers.emplace_back(worker);
+    } catch (...) {
+        // Join any workers already running before returning to rollback.
+        AbortFetch(L"could not start all texture workers");
     }
 
     // Progress while the workers run: one line as soon as files start
@@ -2591,11 +2604,6 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
     if (failed.load()) {
         PrintError(L"error: %ls\n", error.c_str());
         return false;
-    }
-    *fetched_any = fetched.load() > 0;
-    files->reserve(tex.files.size());
-    for (const TexFile& f : tex.files) {
-        files->push_back(TexRelative(f.path));
     }
     Print(L"Upscaled textures: %u file(s) written, %u already up to date\n", total, plan.have);
     return true;
@@ -3463,9 +3471,8 @@ struct StagedHook {
         return true;
     }
 
-    bool Install(const std::wstring& target) {
-        if (!MoveFileExW(path.c_str(), target.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    bool Install(RollbackState& state, const std::wstring& target) {
+        if (!state.Replace(target, path)) {
             return false;
         }
         path.clear();
@@ -3687,15 +3694,16 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         SetIniValue(text, "aim", "track_pointer", use_track ? "1" : "0");
         SetIniValue(text, "campaign", "full_company", use_company ? "1" : "0");
         SetIniValue(text, "campaign", "solaris_full_strength", use_solaris ? "1" : "0");
-        SetIniValue(text, "graphics", "backend", "d3d11");
+        ApplyGraphicsDefaults(text);
         // [graphics] hd_textures is written below, once the bundles are known.
         ini.assign(text.begin(), text.end());
         Print(L"MechWarrior 5-style controls: %ls\n", use_mw5 ? L"on" : L"off");
         Print(L"Mouse aim point and Gyro Aim: %ls\n", use_track ? L"on" : L"off");
         Print(L"Full company in campaign missions: %ls\n", use_company ? L"on" : L"off");
         Print(L"Full-strength Solaris opponents: %ls\n", use_solaris ? L"on" : L"off");
-        Print(L"Direct3D 11 renderer and per-pixel lighting: on (Ctrl+F10 in a mission "
-              L"switches the new look)\n");
+        Print(L"Direct3D 11 renderer: on, per-pixel lighting: %ls (Ctrl+F10 in a mission "
+              L"switches the new look)\n",
+              InstalledIniInt(install, L"graphics", L"lighting") == 0 ? L"off" : L"on");
     }
 
     const std::wstring optionsPath = Join(install, kOptionsName);
@@ -3919,11 +3927,6 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     }
 
     RollbackState state;
-    state.optionsBackup = backupOptions;
-    state.dinputBackup = backupDinput;
-    state.ddrawBackup = backupDdraw;
-    state.iniBackup = backupIni;
-
     if (backupOptions && !CopyFileTo(optionsPath, optionsBackup)) {
         PrintError(L"error: could not back up options.ini\n");
         return 1;
@@ -3943,42 +3946,40 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
 
     std::wstring error;
     if (!updating) {
+        if (!state.BeforeEdit(optionsPath)) {
+            PrintError(L"error: could not save options.ini for rollback\n");
+            return 1;
+        }
         if (!PatchOptionsIni(install, error)) {
             PrintError(L"error: %ls\n", error.c_str());
             Rollback(install, state);
             return 1;
         }
-        state.optionsPatched = true;
     }
 
-    if (!inputHook.Install(dinputPath)) {
+    if (!inputHook.Install(state, dinputPath)) {
         PrintError(L"error: could not install dinput.dll\n");
         Rollback(install, state);
         return 1;
     }
-    state.dinputWritten = true;
 
-    if (!drawHook.Install(ddrawPath)) {
+    if (!drawHook.Install(state, ddrawPath)) {
         PrintError(L"error: could not install ddraw.dll\n");
         Rollback(install, state);
         return 1;
     }
-    state.ddrawWritten = true;
 
-    const std::wstring iniTemp = iniPath + L".mw4patch-new";
-    if (!WriteFileAll(iniTemp, ini.data(), ini.size()) ||
-        !MoveFileExW(iniTemp.c_str(), iniPath.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(iniTemp.c_str());
+    PendingFile iniFile;
+    if (!iniFile.Stage(iniPath, std::string(ini.begin(), ini.end())) ||
+        !iniFile.Install(state, iniPath)) {
         PrintError(L"error: could not install mw4hook.ini\n");
         Rollback(install, state);
         return 1;
     }
-    state.iniWritten = true;
 
     // Upscaled movies (issue #52). A file of the same name that the patch did
     // not install is the player's own and is kept.
-    std::map<std::string, std::string> movieRecord;
+    std::map<std::string, std::string> movieRecord, staleMovies;
     bool hdDirCreated = oldRecord.count("hd_dir_created") && oldRecord["hd_dir_created"] == "1";
     if (useMovies && !hdMovies.empty()) {
         const std::wstring hdDir = Join(install, kHdDirName);
@@ -4017,27 +4018,23 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
             }
             const std::wstring temp = path + L".mw4patch-new";
             if (!ExtractMovie(pack, m, temp) ||
-                !MoveFileExW(temp.c_str(), path.c_str(),
-                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                !state.Replace(path, temp)) {
                 DeleteFileW(temp.c_str());
                 PrintError(L"error: could not install %ls\\%hs\n", kHdDirName, m.name.c_str());
                 CloseHandle(pack);
                 Rollback(install, state);
                 return 1;
             }
-            state.moviesWritten.push_back(path);
             movieRecord["movie." + m.name] = m.sha256;
             ++written;
         }
         CloseHandle(pack);
         // Movies an earlier pack installed that this one does not ship.
-        std::map<std::string, std::string> stale;
         for (const auto& pair : oldRecord) {
             if (pair.first.rfind("movie.", 0) == 0 && !movieRecord.count(pair.first)) {
-                stale.insert(pair);
+                staleMovies.insert(pair);
             }
         }
-        RemoveRecordedMovies(install, stale);
         Print(L"Upscaled movies: %d installed, %d already up to date\n", written, kept);
     } else if (useMovies) {
         // No pack could be obtained, or the installed one is current: the
@@ -4048,36 +4045,34 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
             }
         }
     } else if (updating) {
-        RemoveRecordedMovies(install, oldRecord);
-        hdDirCreated = hdDirCreated && DirectoryExists(Join(install, kHdDirName));
+        staleMovies = oldRecord;
     }
 
-    // Upscaled textures (issue #69). Files an older set installed that the
-    // new manifest does not have are removed after the new ones are in
-    // place. The list is written after the install record (so a rollback
-    // never leaves a new list describing rolled-back files); cache cleanup
-    // happens on success regardless of which run fetched the objects.
-    std::vector<TexFile> texListEntries;
+    // Delay all deletions until the new install record and both texture
+    // lists are in place. Rollback restores any files replaced in the meantime.
+    std::set<std::wstring> keepTextures;
     std::wstring texCachePath;
+    PendingFile list, sidecar, recordFile;
     if (texAction == kTexInstall) {
-        std::vector<std::wstring> texFiles;
-        bool texFetched = false;
-        texCachePath = TextureCachePath();
-        if (!InstallTextureFiles(install, exe_dir, texCachePath, TexManifest()->textures, texPlan,
-                                 !no_download, UrlBase(manifest_url), &texFiles,
-                                 &state.texturesWritten, &state.textureBackups, &texFetched)) {
+        const auto& texturesToInstall = TexManifest()->textures;
+        if (!StageTextureList(install, texturesToInstall.digest, texturesToInstall.files,
+                              list, sidecar)) {
+            PrintError(L"error: could not stage texture lists\n");
             Rollback(install, state);
             return 1;
         }
-        (void)texFetched;  // the cache is cleaned on success regardless
-        const std::set<std::wstring> keep(texFiles.begin(), texFiles.end());
-        RemoveListedTextures(install, &keep);
-        texListEntries = TexManifest()->textures.files;
-    } else if (texAction == kTexRemove) {
-        RemoveListedTextures(install);
+        texCachePath = TextureCachePath();
+        if (!InstallTextureFiles(install, exe_dir, texCachePath, texturesToInstall, texPlan,
+                                 !no_download, UrlBase(manifest_url), &keepTextures,
+                                 &state.textures)) {
+            Rollback(install, state);
+            return 1;
+        }
     }
 
-    if (!CreateWindowedShortcut(install, kShortcutName, error)) {
+    if (!state.BeforeEdit(Join(install, kShortcutName))) {
+        PrintError(L"warning: could not save the windowed shortcut, leaving it unchanged\n");
+    } else if (!CreateWindowedShortcut(install, kShortcutName, error)) {
         PrintError(L"warning: %ls\n", error.c_str());
     } else {
         state.shortcutWritten = true;
@@ -4101,6 +4096,10 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         } else {
             state.existingShortcutBackup = true;
         }
+    }
+    if (updateExistingShortcut && !state.BeforeEdit(existingShortcut)) {
+        PrintError(L"warning: could not save the existing shortcut, leaving it unchanged\n");
+        updateExistingShortcut = false;
     }
     if (updateExistingShortcut) {
         if (CreateWindowedShortcut(install, kExistingShortcutName, error)) {
@@ -4187,26 +4186,27 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         record["backup.existing_shortcut"] =
             WideToUtf8(kExistingShortcutBackup);
     }
-    if (!WriteKeyValueFile(recordPath, record)) {
-        PrintError(L"error: could not write the install record\n");
+    const std::wstring listPath = Join(install, kTexListName);
+    const std::wstring hashPath = Join(install, kTexHashesName);
+    const bool hadList = FileExists(listPath);
+    const bool hadHashes = FileExists(hashPath);
+    if (!recordFile.Stage(recordPath, RecordText(record)) ||
+        (texAction == kTexInstall &&
+         (!sidecar.Install(state, hashPath) || !list.Install(state, listPath))) ||
+        !recordFile.Install(state, recordPath)) {
+        PrintError(L"error: could not commit the install record or texture lists\n");
         Rollback(install, state);
         return 1;
     }
-    state.recordWritten = true;
 
+    if (!staleMovies.empty()) RemoveRecordedMovies(install, staleMovies);
     if (texAction == kTexInstall) {
-        if (!WriteTextureList(install, TexManifest()->textures.digest, texListEntries)) {
-            PrintError(L"error: could not write %ls\n", kTexListName);
-            Rollback(install, state);
-            return 1;
-        }
-        for (const auto& pair : state.textureBackups) {
-            DeleteFileW(pair.second.c_str());  // old textures replaced successfully
-        }
-        if (!texCachePath.empty()) {
-            RemoveTexCache(texCachePath);
-        }
+        if (hadList) RemoveListedTextures(install, &keepTextures, hadHashes);
+        if (!texCachePath.empty()) RemoveTexCache(texCachePath);
+    } else if (texAction == kTexRemove) {
+        RemoveListedTextures(install);
     }
+    state.Commit();
 
     // An update keeps the player's display choices but repairs values the
     // game cannot use (the "hardware not compatible" dialog). Done last, so a

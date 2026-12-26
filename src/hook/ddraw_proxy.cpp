@@ -27,7 +27,7 @@
 
 #include <ddraw.h>
 #include <d3d.h>
-#include <tlhelp32.h>
+#include "code_write.h"
 
 #include <cmath>
 #include <cstdarg>
@@ -161,11 +161,9 @@ void PatchD3DimLimit() {
     int patched = 0;
     for (size_t i = 0; i + sizeof(wanted) <= size; ++i) {
         if (memcmp(base + i, wanted, sizeof(wanted)) == 0) {
-            DWORD old = 0;
             void* immediate = const_cast<unsigned char*>(base + i + 1);
-            if (VirtualProtect(immediate, 4, PAGE_EXECUTE_READWRITE, &old)) {
-                *static_cast<DWORD*>(immediate) = 0xFFFFFFFFu;
-                VirtualProtect(immediate, 4, old, &old);
+            const DWORD limit = 0xFFFFFFFFu;
+            if (mw4code::Write(immediate, &limit, sizeof(limit), wanted + 1)) {
                 ++patched;
                 Log("d3dim: 2048 check removed at %p\n", immediate);
             }
@@ -1999,17 +1997,10 @@ void* HotPatch(void* target, void* hook) {
             return nullptr;
         }
     }
-    DWORD old = 0;
-    if (!VirtualProtect(p - 5, 7, PAGE_EXECUTE_READWRITE, &old)) {
-        return nullptr;
-    }
-    p[-5] = 0xE9;
-    *reinterpret_cast<LONG*>(p - 4) =
-        static_cast<LONG>(static_cast<unsigned char*>(hook) - p);
-    *reinterpret_cast<volatile WORD*>(p) = 0xF9EB;  // jmp short -7
-    VirtualProtect(p - 5, 7, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), p - 5, 7);
-    return p + 2;
+    unsigned char patch[] = {0xE9, 0, 0, 0, 0, 0xEB, 0xF9};
+    const LONG offset = static_cast<LONG>(static_cast<unsigned char*>(hook) - p);
+    memcpy(patch + 1, &offset, sizeof(offset));
+    return mw4code::Write(p - 5, patch, sizeof(patch)) ? p + 2 : nullptr;
 }
 
 // The Direct3D 7 runtime gives every device its own copy of the vtable and
@@ -2544,88 +2535,6 @@ bool SharpText() { return g_sharp_text; }
 bool SmoothIcons() { return g_smooth_icons; }
 
 bool SafeWriteCode(void* address, const void* data, size_t size) {
-    if (!address || !data || size == 0) {
-        return false;
-    }
-    const DWORD self = GetCurrentProcessId();
-    const DWORD self_tid = GetCurrentThreadId();
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(address);
-    const uintptr_t hi = lo + size;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        HANDLE threads[512] = {};
-        int count = 0;
-        bool conflict = false;
-        bool failed = false;
-        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snapshot == INVALID_HANDLE_VALUE) {
-            break;
-        }
-        THREADENTRY32 entry{};
-        entry.dwSize = sizeof(entry);
-        if (Thread32First(snapshot, &entry)) {
-            do {
-                if (entry.th32OwnerProcessID != self || entry.th32ThreadID == self_tid) {
-                    continue;
-                }
-                HANDLE thread = OpenThread(
-                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
-                    entry.th32ThreadID);
-                if (!thread) {
-                    continue;
-                }
-                if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
-                    CloseHandle(thread);
-                    continue;
-                }
-                CONTEXT context{};
-                context.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(thread, &context) && context.Eip >= lo && context.Eip < hi) {
-                    ResumeThread(thread);
-                    CloseHandle(thread);
-                    conflict = true;
-                    break;
-                }
-                if (count >= 512) {
-                    ResumeThread(thread);
-                    CloseHandle(thread);
-                    failed = true;
-                    break;
-                }
-                threads[count++] = thread;
-            } while (Thread32Next(snapshot, &entry));
-        }
-        CloseHandle(snapshot);
-        if (conflict || failed) {
-            for (int i = 0; i < count; ++i) {
-                ResumeThread(threads[i]);
-                CloseHandle(threads[i]);
-            }
-            if (conflict && attempt < 19) {
-                Sleep(1);
-                continue;
-            }
-            break;
-        }
-        DWORD old = 0;
-        bool ok = VirtualProtect(address, size, PAGE_READWRITE, &old) != FALSE;
-        if (ok) {
-            memcpy(address, data, size);
-            VirtualProtect(address, size, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), address, size);
-        }
-        for (int i = 0; i < count; ++i) {
-            ResumeThread(threads[i]);
-            CloseHandle(threads[i]);
-        }
-        return ok;
-    }
-    DWORD old = 0;
-    if (!VirtualProtect(address, size, PAGE_EXECUTE_READWRITE, &old)) {
-        return false;
-    }
-    memcpy(address, data, size);
-    VirtualProtect(address, size, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), address, size);
-    return true;
+    return mw4code::Write(address, data, size);
 }
 }  // namespace mw4ddraw

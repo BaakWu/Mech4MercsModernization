@@ -18,6 +18,7 @@
 // untouched and the tab looks exactly as before.
 #include "hook.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -27,6 +28,7 @@ namespace {
 
 using MemberFetch_t = void(__fastcall*)(unsigned char* entry, void* edx, void* archive);
 MemberFetch_t g_member_fetch = nullptr;
+volatile LONG g_fetch_active = 0;
 
 constexpr char kTargetName[] = "mercsshellscripts\\OM_Video.script";
 constexpr char kControlsTarget[] = "mercsshellscripts\\OM_Controls.script";
@@ -1286,6 +1288,18 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
         SharpenHudImage(entry, archive);
         const char* name = reinterpret_cast<char*>(entry + kEntryName);
         const size_t len = entry[kEntryNameLen];
+        // Shell.script starts these top-level screens on leaving MechBay.
+        // Includes, dialogs and other helper scripts can still belong to it.
+        const auto screen = [name, len](const char* path) {
+            return len == strlen(path) && _strnicmp(name, path, len) == 0;
+        };
+        if (screen(kMarketTarget) || screen(kCommandTarget) || screen(kMainMenuTarget) ||
+            screen("mercsshellscripts\\InstantAction.script") ||
+            screen("mercsshellscripts\\Multiplayer.script") ||
+            screen("mercsshellscripts\\preMission.script") ||
+            screen("mercsshellscripts\\SolarisPre.script")) {
+            FlushDeferredMechLabClear();
+        }
         ReportTerrainMap(name, len);
         if (len == sizeof(kIaTarget) - 1 && _stricmp(name, kIaTarget) == 0) {
             ExtendInstantAction(entry, archive);
@@ -1326,8 +1340,40 @@ void __fastcall Hook_MemberFetch(unsigned char* entry, void* edx, void* archive)
             Log("script: Solaris %s: %s\n", name,
                 SkipSolarisBlasts(data, size) ? "skipped 4 opening blasts" : "unchanged");
         } else if (lab) {
+            if (GetConfig().debug_script_diag) {
+                DWORD hash = 2166136261u;
+                for (DWORD i = 0; i < size; ++i) {
+                    hash = (hash ^ static_cast<unsigned char>(data[i])) * 16777619u;
+                }
+                Log("scriptdiag: MechBay_main fetch data=%p size=%lu fnv=%08lX\n", data, size, hash);
+                LogScriptState("MechBay_main fetch before");
+            }
+            const bool adjusted = FitMechLabText(data, size);
             Log("script: MechBay_main.script: %s\n",
-                FitMechLabText(data, size) ? "adjusted text bounds" : "text bounds unchanged");
+                adjusted ? "adjusted text bounds" : "text bounds unchanged");
+            if (GetConfig().debug_script_diag) {
+                DWORD hash = 2166136261u;
+                for (DWORD i = 0; i < size; ++i) {
+                    hash = (hash ^ static_cast<unsigned char>(data[i])) * 16777619u;
+                }
+                static const char kCb[] = "callback($$ML_CallbackHandler$$";
+                size_t at = static_cast<size_t>(-1);
+                for (size_t i = 0; i + sizeof(kCb) - 1 <= size; ++i) {
+                    if (memcmp(data + i, kCb, sizeof(kCb) - 1) == 0) {
+                        at = i;
+                        break;
+                    }
+                }
+                char snippet[140] = {};
+                if (at != static_cast<size_t>(-1)) {
+                    const size_t n = (std::min)(sizeof(snippet) - 1, static_cast<size_t>(size) - at);
+                    memcpy(snippet, data + at, n);
+                    snippet[n] = '\0';
+                }
+                Log("scriptdiag: MechBay_main post data=%p size=%lu fnv=%08lX cb_at=%zu line649=%s\n",
+                    data, size, hash, at, snippet);
+                LogScriptState("MechBay_main fetch after");
+            }
         } else if (video) {
             InjectWindowedCheckbox(data, size);
         } else if (controls) {
@@ -1360,6 +1406,10 @@ bool SoloMissionPlayMap(int row) {
     return row >= 0 && static_cast<size_t>(row) < _countof(g_ia_solo) && g_ia_solo[row];
 }
 
+bool ShellScriptHookActive() {
+    return InterlockedCompareExchange(&g_fetch_active, 0, 0) != 0;
+}
+
 bool InstallShellScriptHook() {
     if (g_installed) {
         return true;
@@ -1381,6 +1431,9 @@ bool InstallShellScriptHook() {
     }
     InstallDetour(fetch, 7, reinterpret_cast<void*>(&Hook_MemberFetch),
                   reinterpret_cast<void**>(&g_member_fetch));
+    if (g_member_fetch) {
+        InterlockedExchange(&g_fetch_active, 1);
+    }
     Log("script: archive member hook %s\n", g_member_fetch ? "ok" : "failed");
     return true;
 }

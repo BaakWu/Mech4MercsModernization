@@ -109,6 +109,14 @@ work runs on the worker thread or lazily; issue #204.)
 
 ## How it works
 
+### Runtime code writes
+
+Both proxies use `code_write.h` for inline edits. The hook worker, HUD
+worker and renderer share a mutex named for this process. Only its owner
+can suspend other threads. If the thread check fails or an instruction
+pointer stays in the edit range, the writer gives up after bounded retries
+and leaves the site unchanged.
+
 ### GameOS display entry point
 
 Every display change in GameOS goes through `gos_SetScreenMode` (12 stdcall
@@ -1475,6 +1483,35 @@ keeps the game's copy (`0x0081B9EC/F0`) in sync, and writes `screenwidth` /
 3.1c's `ShellSetOptionValue(MWO_SCREENRESOLUTION)` falls through into the
 `MWO_USEEXTENDEDVISIBILITY` case and overwrites that option with the
 resolution index. The hook preserves Use Extended Visibility across the call.
+
+### Leaving the MechLab
+
+A queued GUI message can still need `$$ML_CallbackHandler$$` after
+`ShellClearMechLabScreen` (command 3) unregisters it. The failure was
+reported at `MechBay_main.script` line 649. With the shell callback and
+archive hooks active, the requesting thread now runs cleanup when it loads
+a destination screen (Free Market, Command Center, Main Menu, Instant
+Action, Multiplayer, pre-mission or Solaris pre-mission), or before
+another MechLab initialization (2 or 12). Helper scripts cannot trigger
+cleanup. Without the archive hook or a unique cleanup signature, the
+original callback runs immediately.
+
+The target is `MW4Mercs.exe` 51.03.01.0030, SHA-256
+`72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41`.
+The three signatures below each matched once in the saved diagnostic
+memory image. Addresses identify the observed sites only.
+
+| Function | Observed VA | Original bytes / pattern | Behavior |
+|---|---|---|---|
+| MechLab cleanup | `0x00508370` | `8B 0D ?? ?? ?? ?? 85 C9 0F 84 9C 00 00 00 A1 ?? ?? ?? ?? 8B 15 ?? ?? ?? ?? 53 56 8B 00 33 C2 8B 50 14 8B F2` | Called through the matched address, bytes unchanged |
+| Script unregister A | `0x006C31A0` | `55 8B EC 81 EC 00 01 00 00 53 56 57 83 C9 FF BF ?? ?? ?? ?? 33 C0 F2 AE F7 D1 2B F9 8D 95 00 FF FF FF 8B C1 8B F7` | Diagnostic jump, trampoline replays 9 bytes |
+| Script unregister B | `0x006C3000` | `81 EC 00 01 00 00 83 C9 FF 33 C0 8D 54 24 00 53 55 56 57 BF ?? ?? ?? ?? F2 AE F7 D1 2B F9 8B C1 8B F7 C1 E9 02 8B FA` | Diagnostic jump, trampoline replays 6 bytes |
+
+`[debug] script_diag=1` enables the unregister detours and logs parser
+state, registrations and callback locations. It defaults off. The earlier
+diagnostic log showed 20 Free Market and five Command Center transitions
+with one cleanup each. The narrower screen filter still needs in-game
+verification.
 
 ### MechLab text bounds (`[mechlab] text_bounds=1`, #189)
 

@@ -37,6 +37,7 @@
 #include "hook.h"
 
 #include <cstring>
+#include <intrin.h>
 
 namespace mw4hook {
 namespace {
@@ -100,8 +101,172 @@ int __stdcall Hook_ErrorHandler(int flags, const char* text) {
     }
     line[len] = '\0';
     Log("gameos: error #%ld (flags 0x%X): %s\n", n, static_cast<unsigned>(flags), line);
+    if (GetConfig().debug_script_diag && (flags & 0x200)) {
+        LogScriptState("error");
+    }
     return g_error_handler(flags, text);
 }
+
+// Diagnostic ([debug] script_diag=1): at a GameOS script error (and at each
+// MechBay_main.script load), log the gosScript parser state (source pointer,
+// line number, current file) and the registered $$ variable entries that
+// match the callback handlers the scripts use. 3.1c has no ASLR: image base
+// 0x400000, and the globals below are the ones read by gosScript's parser
+// (see the 3.1c disassembly around 0x6CC780 and 0x6CE32E).
+namespace {
+template <typename T>
+T ReadVa(uintptr_t va, T fallback) {
+    T value = fallback;
+    __try {
+        value = *reinterpret_cast<const T*>(va);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        value = fallback;
+    }
+    return value;
+}
+
+// Copy bytes from |ptr| into |out| as printable text with escapes.
+void SafeText(const void* ptr, size_t max, char* out, size_t out_size, bool stop_nul) {
+    if (!out || out_size < 2) {
+        return;
+    }
+    out[0] = '\0';
+    if (!ptr) {
+        return;
+    }
+    __try {
+        const unsigned char* p = static_cast<const unsigned char*>(ptr);
+        size_t n = 0;
+        for (size_t i = 0; i < max && n + 5 < out_size; ++i) {
+            const unsigned char c = p[i];
+            if (stop_nul && c == 0) {
+                break;
+            }
+            if (c == '\r') {
+                out[n++] = '\\';
+                out[n++] = 'r';
+            } else if (c == '\n') {
+                out[n++] = '\\';
+                out[n++] = 'n';
+            } else if (c == '\t') {
+                out[n++] = '\\';
+                out[n++] = 't';
+            } else if (c >= 0x20 && c < 0x7f) {
+                out[n++] = static_cast<char>(c);
+            } else {
+                static const char hex[] = "0123456789abcdef";
+                out[n++] = '\\';
+                out[n++] = 'x';
+                out[n++] = hex[c >> 4];
+                out[n++] = hex[c & 15];
+            }
+        }
+        out[n] = '\0';
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = '\0';
+    }
+}
+
+bool ContainsNoCase(const char* text, const char* needle) {
+    if (!text || !needle) {
+        return false;
+    }
+    const size_t n = strlen(needle);
+    for (const char* p = text; *p; ++p) {
+        if (_strnicmp(p, needle, n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+}  // namespace
+
+void LogScriptLocation(const char* where) {
+    const uintptr_t base = 0x00400000;
+    const char* ptr = ReadVa<const char*>(base + 0x0E11BB0, nullptr);
+    const char* file = ReadVa<const char*>(base + 0x0E11BB4, nullptr);
+    const unsigned line = ReadVa<unsigned>(base + 0x0E11BBC, 0);
+    const void* script = ReadVa<const void*>(base + 0x0E11BC0, nullptr);
+    const void* list = ReadVa<const void*>(base + 0x0E11C44, nullptr);
+    char fileName[160] = {};
+    SafeText(file, 120, fileName, sizeof(fileName), true);
+    char at[140] = {};
+    SafeText(ptr, 100, at, sizeof(at), true);
+    Log("scriptdiag[%s]: file=%p(%s) line=%u script=%p list=%p ptr=%p at=%s\n",
+        where, static_cast<const void*>(file), fileName, line, script, list,
+        static_cast<const void*>(ptr), at);
+}
+
+void LogScriptState(const char* where) {
+    const uintptr_t base = 0x00400000;
+    const char* ptr = ReadVa<const char*>(base + 0x0E11BB0, nullptr);
+    const char* file = ReadVa<const char*>(base + 0x0E11BB4, nullptr);
+    const void* maybe_line = ReadVa<const void*>(base + 0x0E11BB8, nullptr);
+    const unsigned line = ReadVa<unsigned>(base + 0x0E11BBC, 0);
+    const void* script = ReadVa<const void*>(base + 0x0E11BC0, nullptr);
+    const void* script2 = ReadVa<const void*>(base + 0x0E11BC4, nullptr);
+    const void* var = ReadVa<const void*>(base + 0x0E11BA8, nullptr);
+    const void* list = ReadVa<const void*>(base + 0x0E11C44, nullptr);
+
+    char fileName[160] = {};
+    SafeText(file, 120, fileName, sizeof(fileName), true);
+    char around[260] = {};
+    SafeText(ptr ? ptr - 24 : nullptr, 140, around, sizeof(around), false);
+    char at[140] = {};
+    SafeText(ptr, 100, at, sizeof(at), true);
+    Log("scriptdiag[%s]: ptr=%p file=%p(%s) bb8=%p line=%u script=%p,%p var=%p list=%p\n",
+        where, static_cast<const void*>(ptr), static_cast<const void*>(file), fileName,
+        maybe_line, line, script, script2, var, list);
+    Log("scriptdiag[%s]: at=%s\n", where, at);
+    Log("scriptdiag[%s]: around=%s\n", where, around);
+
+    if (!list) {
+        Log("scriptdiag[%s]: no $$ variable list\n", where);
+        return;
+    }
+    const bool dump_all = where && strcmp(where, "error") == 0;
+    size_t entries = 0;
+    size_t matches = 0;
+    const unsigned char* e = static_cast<const unsigned char*>(list);
+    for (size_t i = 0; i < 8192 && e; ++i) {
+        ++entries;
+        const void* next = nullptr;
+        unsigned char len = 0;
+        unsigned char type = 0;
+        unsigned short word = 0;
+        const void* mod = nullptr;
+        const void* value = nullptr;
+        __try {
+            next = *reinterpret_cast<const void* const*>(e);
+            len = e[4];
+            type = e[5];
+            word = *reinterpret_cast<const unsigned short*>(e + 6);
+            mod = *reinterpret_cast<const void* const*>(e + 8);
+            value = *reinterpret_cast<const void* const*>(e + 0xc);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("scriptdiag[%s]: list read failed at entry %zu ptr=%p\n", where, i,
+                static_cast<const void*>(e));
+            break;
+        }
+        char name[72] = {};
+        SafeText(e + 0x10, 48, name, sizeof(name), true);
+        if (dump_all || ContainsNoCase(name, "callbackhandler") || i < 4) {
+            Log("scriptdiag[%s]: $$[%zu] ptr=%p next=%p len=%u type=0x%02X word=0x%04X mod=%p val=%p name=%s\n",
+                where, i, static_cast<const void*>(e), next, len, type, word, mod, value, name);
+        }
+        if (ContainsNoCase(name, "ml_callbackhandler")) {
+            ++matches;
+        }
+        if (!next) {
+            break;
+        }
+        e = static_cast<const unsigned char*>(next);
+    }
+    Log("scriptdiag[%s]: $$ list entries=%zu ml_callbackhandler=%zu\n", where, entries, matches);
+}
+
+namespace {
 
 bool PatchNullCurrentHeap() {
     unsigned char* site = FindUnique(
@@ -114,6 +279,32 @@ bool PatchNullCurrentHeap() {
     unsigned char code[11] = {0xA1, 0, 0, 0, 0, 0x89, 0x45, 0x0C, 0x90, 0x90, 0x90};
     memcpy(code + 1, site + 10, 4);  // address of the current-heap global
     return WriteCode(site + 8, code, sizeof(code));
+}
+
+using Unregister_t = void(__stdcall*)(const char*, int);
+Unregister_t g_unregister_a = nullptr;
+Unregister_t g_unregister_b = nullptr;
+
+void __stdcall Hook_UnregisterA(const char* name, int mod) {
+    if (GetConfig().debug_script_diag) {
+        Log("scriptdiag: unregisterA name=%s mod=%d ret=%p\n", name ? name : "?", mod,
+            _ReturnAddress());
+        LogScriptLocation("unregisterA");
+    }
+    if (g_unregister_a) {
+        g_unregister_a(name, mod);
+    }
+}
+
+void __stdcall Hook_UnregisterB(const char* name, int mod) {
+    if (GetConfig().debug_script_diag) {
+        Log("scriptdiag: unregisterB name=%s mod=%d ret=%p\n", name ? name : "?", mod,
+            _ReturnAddress());
+        LogScriptLocation("unregisterB");
+    }
+    if (g_unregister_b) {
+        g_unregister_b(name, mod);
+    }
 }
 
 bool g_installed = false;
@@ -140,6 +331,20 @@ bool InstallGameOsHooks() {
         Log("gameos: null current heap -> default heap %s\n", ok ? "ok" : "not patched");
     } else {
         Log("gameos: heap fallback off ([gameos] heap_fallback=0)\n");
+    }
+    if (GetConfig().debug_script_diag) {
+        auto* unreg_a = FindUnique("script_unregister_a",
+            "55 8B EC 81 EC 00 01 00 00 53 56 57 83 C9 FF BF ?? ?? ?? ?? "
+            "33 C0 F2 AE F7 D1 2B F9 8D 95 00 FF FF FF 8B C1 8B F7");
+        auto* unreg_b = FindUnique("script_unregister_b",
+            "81 EC 00 01 00 00 83 C9 FF 33 C0 8D 54 24 00 53 55 56 57 "
+            "BF ?? ?? ?? ?? F2 AE F7 D1 2B F9 8B C1 8B F7 C1 E9 02 8B FA");
+        const bool ok_a = unreg_a && InstallDetour(unreg_a, 9,
+            reinterpret_cast<void*>(&Hook_UnregisterA), reinterpret_cast<void**>(&g_unregister_a));
+        const bool ok_b = unreg_b && InstallDetour(unreg_b, 6,
+            reinterpret_cast<void*>(&Hook_UnregisterB), reinterpret_cast<void**>(&g_unregister_b));
+        Log("scriptdiag: unregister hooks %s / %s\n", ok_a ? "ok" : "failed",
+            ok_b ? "ok" : "failed");
     }
     return true;
 }

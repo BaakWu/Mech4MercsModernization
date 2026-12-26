@@ -1,4 +1,4 @@
-// The 3.1c shell recycles 256-square A4R4G4B4 sheets. A cursor, menu
+// The 3.1c shell recycles A4R4G4B4 and RGB565 sheets. A cursor, menu
 // chrome and several lists can share one. Identify individual cells on
 // upload and bind a separate 4x view only while drawing a matching quad.
 #include "d3d11_backend.h"
@@ -22,7 +22,21 @@ constexpr uint64_t kMaxMenuIconBytes = 96ull << 20;
 constexpr size_t kMaxMenuIconViews = 512;
 std::wstring path;
 std::vector<Entry> entries;
-std::unordered_multimap<UINT, UINT> tags;
+// The deployment screen packs opaque frames from CM_Lancemates into
+// RGB565 sheets. Resolve them by the corresponding complete MIC2 hash,
+// independent of the installed pack's entry order. Both share a GPU view.
+struct DeploymentAlias {
+    UINT tag;
+    uint64_t frame_hash, pack_hash;
+};
+constexpr DeploymentAlias kDeployment[] = {
+#include "deployment_signatures.inc"
+};
+struct Candidate {
+    UINT index;
+    uint64_t frame_hash;  // zero for a normal MIC2 candidate
+};
+std::unordered_multimap<UINT, Candidate> tags;
 std::bitset<65536> possible;
 std::vector<ComPtr<ID3D11ShaderResourceView>> views;
 std::vector<unsigned char> failed;
@@ -146,8 +160,18 @@ void LoadMenuIcons(const wchar_t* file) {
     total_view_bytes = 0;
     loaded_views = 0;
     use_tick = 0;
+    tags.clear();
+    possible.reset();
     for (UINT i = 0; i < entries.size(); ++i) {
-        tags.emplace(entries[i].tag, i);
+        const Entry& e = entries[i];
+        if (e.w == 48 && e.h == 48) {
+            for (const auto& alias : kDeployment) {
+                if (e.hashes[47] != alias.pack_hash) continue;
+                tags.emplace(alias.tag, Candidate{i, alias.frame_hash});
+                possible.set(Bucket(alias.tag));
+            }
+        }
+        tags.emplace(e.tag, Candidate{i, 0});
         possible.set(Bucket(entries[i].tag));
     }
     mw4ddraw::Log("menu: %zu thumbnail signatures loaded\n", entries.size());
@@ -155,12 +179,18 @@ void LoadMenuIcons(const wchar_t* file) {
 
 bool MenuIconsLoaded() { return !entries.empty(); }
 
-void FindMenuIcons(mw4d3d11::GpuTexture* t, const void* pixels, UINT pitch) {
-    if (entries.empty() || pitch < 1024 || pitch % 4) return;
+void FindMenuIcons(mw4d3d11::GpuTexture* t, const void* pixels, UINT pitch, UINT width, UINT height,
+                   LONG offset_x, LONG offset_y) {
+    // Scan only shell sheets, including uploads of a subrectangle.
+    if (entries.empty() || width < 48 || height < 28 || pitch % 4 || pitch < width * 4 ||
+        static_cast<uint64_t>(width) * height > 512ull * 512ull) {
+        return;
+    }
     const UINT stride = pitch / 4;
-    for (UINT y = 0; y <= 256 - 28; ++y) {
-        const DWORD* p = static_cast<const DWORD*>(pixels) + y * stride;
-        for (UINT x = 0; x <= 256 - 48; ++x, ++p) {
+    for (UINT y = 0; y <= height - 28; ++y) {
+        const DWORD* row = static_cast<const DWORD*>(pixels) + y * stride;
+        for (UINT x = 0; x <= width - 48; ++x) {
+            const DWORD* p = row + x;
             UINT tag = p[6*stride + 26];
             tag = tag * 16777619u ^ p[5*stride + 2];
             tag = tag * 16777619u ^ p[9*stride + 30];
@@ -168,16 +198,25 @@ void FindMenuIcons(mw4d3d11::GpuTexture* t, const void* pixels, UINT pitch) {
             if (!possible[Bucket(tag)]) continue;
             auto range = tags.equal_range(tag);
             for (auto it = range.first; it != range.second; ++it) {
-                const Entry& e = entries[it->second];
-                if (x + e.w > 256 || y + e.h > 256) continue;
-                unsigned long long hash = 14695981039346656037ull;
+                const Candidate& candidate = it->second;
+                const Entry& e = entries[candidate.index];
+                if (x + e.w > width || y + e.h > height) continue;
+                uint64_t hash = 14695981039346656037ull;
                 for (UINT j = 0; j < e.h; ++j)
                     for (UINT i = 0; i < e.w; ++i)
                         hash = (hash ^ p[j*stride + i]) * 1099511628211ull;
                 UINT rows = e.h;
-                while (rows >= 10 && e.hashes[rows-1] != hash) --rows;
-                if (rows < 10 || !hash) continue;
-                t->menu_cells.push_back({{LONG(x), LONG(y), LONG(x+e.w), LONG(y+e.h)}, it->second, rows});
+                if (candidate.frame_hash) {
+                    if (hash != candidate.frame_hash) continue;
+                } else {
+                    // The full uploaded cell already includes the zero rows
+                    // used to hash clipped MIC2 items. Reject ambiguous cuts.
+                    while (rows >= 10 && e.hashes[rows - 1] != hash) --rows;
+                    if (rows < 10 || !hash) continue;
+                }
+                t->menu_cells.push_back({{offset_x + static_cast<LONG>(x), offset_y + static_cast<LONG>(y),
+                                          offset_x + static_cast<LONG>(x + e.w), offset_y + static_cast<LONG>(y + e.h)},
+                                         candidate.index, rows});
                 break;
             }
         }

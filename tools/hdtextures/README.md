@@ -45,6 +45,30 @@ clipped list items. Keep all artwork, selections and packs local.
 set. The existing installer verifies it and tracks it for uninstall.
 Ctrl+F10 switches all three lists with the rest of Remastered.
 
+Campaign deployment uses an RGB565 conversion of the 22-frame lancemate
+strip. Regenerate the hook's lookup table from the verified 3.1c archive
+with the command below. It records only tags and hashes. The pack format
+and approved images stay unchanged.
+
+```text
+python tools\hdtextures\deployment_signatures.py "<game dir>\RESOURCE\props.mw4" src\hook\deployment_signatures.inc
+```
+
+To include Spectre and Castle, pass a second reviewed selection folder.
+It contains `Spectre-port.png`, `Castle-port.png` and `selection.json`
+with the same source and preview hashes as the v4 selection and the original
+six-digit IDs (002729 and 533161). Both images use a 152×192 portrait and
+a 40×192 ID strip. The extra six signatures share two images in the MIC2
+pack. The existing v4-only command still builds the original file.
+
+```text
+python tools\hdtextures\menu_pack.py "<game dir>\RESOURCE\props.mw4" artifacts\menu189-icons\remastered-preview-v4 "<pack>\menu-icons.bin" --command-portraits artifacts\menu189-icons\command-portraits-v3\selection
+```
+
+The approved third revision (2026-12-25) produces 274 distinct images
+with 278 signatures. Its menu-icons.bin SHA-256 is
+`a25770afd63fbcf561709d1dae3be495f9abbea336f4e0c24797d4195fc2e0ec`.
+
 ### Texture pack build
 
 ```text
