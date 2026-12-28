@@ -1284,11 +1284,15 @@ missions that allow lancemates allow the full company of **7** (8 'Mechs with
 the player): the pre-mission screen opens the **Secondary Lance** column and
 those lancemates drop at the mission's `SecondaryLanceStart` drop zone. Every
 campaign mission already has that drop zone; MekTek's own campaign uses it
-for its two-lance missions. Solo missions stay solo. Tharkad - Checkmate
-keeps the campaign's three lancemate slots, for four 'Mechs with the player.
-So does Hesperus 2 - Escort (owner decision 2026-12-22): its briefing makes
-it a one-lance mission, so the campaign keeps its three slots; Mission Play
-still allows the full company there.
+for its two-lance missions. Solo missions stay solo. The following limits
+include the player. Full company affects only the campaign.
+
+| Mission | Mission ID | Campaign off | Campaign on | Instant Action Mission Play |
+|---|---:|---:|---:|---:|
+| Tharkad - Checkmate | 31352 | 4 | 4 | 8 |
+| Hesperus 2 - Escort | 31334 | 4 | 4 | 8 |
+| New Avalon - Spaceport | 20612 | 4 | 4 | 8 |
+| New Avalon - Hacker Run | 20613 | 4 | 8 | 8 |
 
 Each campaign mission has a record built from the campaign definition's
 `NumLancemates` key (compiled at 3.1c `0x0059AEB6`); the count is at
@@ -1304,11 +1308,24 @@ Each campaign mission has a record built from the campaign definition's
 All of them get the record from one lookup, `CampaignMissionById`
 (`0x0059A960`: walk the campaign's mission list for `record+0x38 == id`). The
 hook detours its first 7 bytes (`mov ecx,[ecx+10h]; mov edx,[esp+4]`),
-lets it run, and raises a count of 1-6 to 7, except for Checkmate (id 31352)
-and Hesperus 2 - Escort (id 31334). The lookup leaves both counts alone in
-both modes. All four
-campaign definitions specify three, while Mission Play supplies seven in
-its own record. Saves and the archive on disk are unchanged.
+lets it run, and raises a count of 1-6 to 7 for eligible missions only
+with Full company enabled. Hacker Run follows that setting (owner decision
+2026-12-27). The lookup hook stays installed with either setting so the
+campaign can restore one lance after a player turns Full company off.
+All four faction definitions in stock 3.1c `props.mw4` specify three
+lancemates for those IDs. Skipping expansion alone still left the secondary
+lance available on an existing Spaceport campaign (2026-12-27).
+
+The existing shell callback marks the duration of command 30 on its
+thread. During that call the lookup reduces counts of 4-7 to 3 in memory
+for Checkmate, Escort and Spaceport, and for Hacker Run when Full company
+is off. The callback also
+applies the mission limits above to cached slot counts returned to
+`CampaignScreen.script` in argument 7. The script copies that value to
+`selectedMissionPilotCount`, which `preMission.script` uses to build the
+roster. Title-only calls share a dummy variable across outputs and skip
+the output adjustment. Mission Play sets seven in its own records and
+doesn't use the campaign region request. No save or archive is edited.
 
 The game's own rules still apply: the Secondary Lance needs a lance commander
 (a pilot who can lead; launch error 3307 otherwise), and the lancemates come
@@ -1451,6 +1468,23 @@ loads its flag; a rename moves it. The Camouflage list (issue #19) had left
 99 bytes of room in that script, so its rewrite now also drops the spaces
 next to `=` and `,` and inside `( )` outside strings (`Compact(..., tight)`),
 which leaves 268 bytes after the checkbox.
+
+**Pilot identity across updates (2026-12-26).** Setup updates keep
+`mw4hook-pilots.ini`. A pilot could still appear to lose Vanilla after a
+restart. On 3.1c the create, select and rename callbacks (18, 19 and 21)
+pass the address of a string pointer for each name. The hook sometimes
+read the address bytes themselves as a short name. In one session the
+second selection used `C8 87 EF 34` as the key and loaded Standard even
+though the correct pilot still had `vanilla=1`. The hook now follows the
+pointer and copies the names before calling the shell. This also keeps
+camouflage and control settings tied to the same pilot.
+
+An isolated x86 check reproduced the lookup with address `0x34EF87C8`,
+then verified Vanilla → Standard → Vanilla across two pilots with a
+roster refresh. Only the patch's `dinput.dll` and its install record
+changed in the existing 3.3.3 install. All 93 pilot files and the pilot
+settings file stayed byte-identical. The core manifest matched 32/32
+before and after. The game was not launched.
 
 Not covered (owner, 2026-11-27): campaign salvage never contains MekTek's
 items, so the market is the only list filtered; 'Mechs and weapons a pilot
@@ -1770,7 +1804,7 @@ rotation_seconds=10 ; seconds per preview turn, 0 restores the stock spin
 class_filter=1 ; MechLab Class droplist (All/Light/Medium/Heavy/Assault)
 default_camo=None ; a new pilot's camouflage (code char, or None; empty = Pink)
 [campaign]
-full_company=0 ; 7 lancemates except solo missions and Checkmate (opt-in)
+full_company=0 ; Enable for 7 lancemates on eligible missions, including Hacker Run.
 vanilla=1      ; Roster > New: Vanilla Campaign box (original 'Mechs/weapons in the Free Market)
 [instant_action]
 all_missions=1 ; add the four missing Mission Play maps (all maps allow 7 lancemates)

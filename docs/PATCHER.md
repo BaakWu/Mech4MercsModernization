@@ -42,8 +42,9 @@ One window:
     unless this checkbox is changed.
   - *Full company in campaign missions* (optional, experimental; writes
     `[campaign] full_company=1`): campaign missions that allow lancemates
-    allow seven, except Checkmate and Hesperus 2 - Escort, which keep three
-    (issue #21; the Escort briefing makes it a one-lance mission). Instant
+    allow seven, except Checkmate, Hesperus 2 - Escort and New Avalon -
+    Spaceport, which keep three (issue #21). New Avalon - Hacker Run
+    allows three lancemates when unticked and seven when ticked. Instant
     Action Mission Play allows seven lancemates on all 55 scenarios with
     either checkbox setting. Wave and Basic Training are unchanged.
   - *Full-strength Solaris opponents* (optional, off by default, issue #39)

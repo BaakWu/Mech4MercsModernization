@@ -43,7 +43,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"3.3.3";
+constexpr const wchar_t* kToolVersion = L"3.3.4";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -5065,8 +5065,8 @@ void Finished(int result, int action) {
                 L"for an existing pilot press DEFAULT in Options > Controls, then OK";
     }
     if (SendMessageW(g_company, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-        text += L"\n\x2022 Full company allows 7 lancemates except on solo missions, Checkmate "
-                L"and Hesperus 2 - Escort (3). The Secondary Lance needs a lance commander.";
+        text += L"\n\x2022 Full company allows 7 lancemates except on solo missions, Checkmate, "
+                L"Hesperus 2 - Escort and Spaceport (3). A second lance needs a commander.";
     }
     if (SendMessageW(g_solaris, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 Solaris Light and Medium matches skip the opening fuel tank blasts.";
@@ -5135,8 +5135,7 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                       WS_TABSTOP | BS_AUTOCHECKBOX, 30, 336, 550, 20, kIdCompany);
     SendMessageW(g_company, BM_SETCHECK, initial_company ? BST_CHECKED : BST_UNCHECKED, 0);
     Child(L"STATIC",
-          L"Field 8 'Mechs except in Checkmate and Hesperus 2 - Escort (4) and solo missions. "
-          L"Mission Play always allows 8.",
+          L"Field up to 8 'Mechs. Checkmate, Hesperus 2 - Escort and Spaceport keep 4. Solo stays solo.",
           0, 50, 357, 530, 18, 0);
     g_solaris = Child(L"BUTTON", L"Full-strength Solaris opponents (optional)",
                       WS_TABSTOP | BS_AUTOCHECKBOX, 30, 381, 550, 20, kIdSolaris);

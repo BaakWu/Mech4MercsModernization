@@ -7,8 +7,8 @@
 // tonnage (slots 0-3 = first lance, 4-7 = second lance, walked up to
 // NumLancemates) and the launch. The records are found with one lookup,
 // CampaignMissionById (3.1c 0x0059A960: walk the campaign's mission list for
-// record+0x38 == id). Checkmate and Hesperus 2 - Escort keep their original
-// three lancemates (the Escort briefing makes it a one-lance mission).
+// record+0x38 == id). Three missions keep one lance. Hacker Run follows
+// the player's Full Company setting, including on previously expanded saves.
 // Instant Action has a separate definition with seven already set by
 // shellscript.cpp, even when campaign expansion is off.
 #include "hook.h"
@@ -20,6 +20,14 @@ namespace mw4hook {
 namespace {
 
 constexpr int kRecordLancemates = 0x40;
+constexpr int kSingleLance = 3;
+thread_local bool g_reading_campaign_region = false;
+
+int CampaignSlotOverride(int id) {
+    if (id == kAvalonHackerRun) return GetConfig().full_company ? kFullCompany : kSingleLance;
+    if (id == kCheckmate || id == kHesperusEscort || id == kAvalonSpaceport) return kSingleLance;
+    return 0;  // use the normal campaign rules
+}
 
 using MissionById_t = unsigned char*(__thiscall*)(void* campaign, int id);
 MissionById_t g_mission_by_id = nullptr;  // trampoline
@@ -27,25 +35,21 @@ bool g_installed = false;
 
 unsigned char* __fastcall Hook_MissionById(void* campaign, void* /*edx*/, int id) {
     unsigned char* record = g_mission_by_id(campaign, id);
+    // With expansion off, only correct previously expanded campaign records.
+    if (!GetConfig().full_company && !g_reading_campaign_region) return record;
     if (record && !IsBadWritePtr(record + kRecordLancemates, sizeof(int))) {
         int& lancemates = *reinterpret_cast<int*>(record + kRecordLancemates);
-        // Checkmate's campaign record has three slots. Its separate
-        // Instant Action record already has seven. Preserve both.
-        // Hesperus 2 - Escort (owner decision 2026-12-22): the briefing makes
-        // it a one-lance mission, so the campaign keeps its three slots too;
-        // Instant Action still allows the full company.
-        if (id == kCheckmate || id == kHesperusEscort) {
-            if (GetConfig().debug_automation) {
-                static int last_kept[2] = {-1, -1};
-                int& last = last_kept[id == kCheckmate ? 0 : 1];
-                if (lancemates != last) {
-                    Log("campaign: mission %d keeps %d lancemates\n", id, lancemates);
-                    last = lancemates;
-                }
+        if (CampaignSlotOverride(id) == kSingleLance) {
+            // A loaded campaign can already have seven. Correct the record
+            // before the shell reads it, so tonnage and launch agree too.
+            // Mission Play uses the same IDs but never queries campaign regions.
+            if (g_reading_campaign_region && lancemates > kSingleLance && lancemates <= kFullCompany) {
+                Log("campaign: mission %d lancemates %d -> %d (campaign)\n", id, lancemates, kSingleLance);
+                lancemates = kSingleLance;
             }
             return record;
         }
-        if (lancemates >= 1 && lancemates < kFullCompany) {
+        if (GetConfig().full_company && lancemates >= 1 && lancemates < kFullCompany) {
             static int logged = 0;
             if (logged < 40) {
                 ++logged;
@@ -144,6 +148,28 @@ float* __fastcall Hook_NextPosition(void* zone, void* /*edx*/, float* out) {
 
 }  // namespace
 
+int CampaignMissionRegion(int(__stdcall* callback)(DWORD, DWORD, int*), DWORD a1, DWORD a2, int* args) {
+    const bool previous = g_reading_campaign_region;
+    g_reading_campaign_region = true;
+    const int result = callback(a1, a2, args);
+    g_reading_campaign_region = previous;
+
+    // CampaignScreen.script copies output 7 into selectedMissionPilotCount.
+    // Apply the same exceptions to cached responses that skipped the lookup.
+    const auto* mission = reinterpret_cast<const int*>(args[1]);
+    const int id = CampaignSlotOverride(args[1]) ? args[1] :
+                   (!IsBadReadPtr(mission, sizeof(int)) ? *mission : 0);
+    const int slots = CampaignSlotOverride(id);
+    auto* count = reinterpret_cast<int*>(args[7]);
+    // preMission.script also requests just the title with aliased dummy outputs.
+    if (slots && args[6] != args[7] &&
+        !IsBadWritePtr(count, sizeof(int)) && *count >= kSingleLance && *count <= kFullCompany) {
+        Log("campaign: mission %d region slots %d -> %d\n", id, *count, slots);
+        *count = slots;
+    }
+    return result;
+}
+
 void SetLanceDrop(bool enabled, bool solo_map) {
     g_adjust_drop = enabled;
     g_solo_map = solo_map;
@@ -170,19 +196,18 @@ bool InstallCampaignHooks() {
     // mov ecx,[ecx+10h]; mov edx,[esp+4]; test ecx,ecx; jz; mov eax,[ecx];
     // mov ecx,[ecx+4]; test eax,eax; jz; cmp [eax+38h],edx; jz; jmp; xor eax,eax;
     // ret 4
-    if (GetConfig().full_company) {
-        unsigned char* target = FindUnique(
-            "campaign_mission_by_id",
-            "8B 49 10 8B 54 24 04 85 C9 74 10 8B 01 8B 49 04 85 C0 74 09 39 50 38 74 04 EB EC "
-            "33 C0 C2 04 00");
-        if (!target) {
-            return false;  // not unpacked yet (or not this build); retry
-        }
-        // The first two instructions (7 bytes) are position independent.
-        InstallDetour(target, 7, reinterpret_cast<void*>(&Hook_MissionById),
-                      reinterpret_cast<void**>(&g_mission_by_id));
-        Log("campaign: full company (7 lancemates) hook %s\n", g_mission_by_id ? "ok" : "FAILED");
+    unsigned char* target = FindUnique(
+        "campaign_mission_by_id",
+        "8B 49 10 8B 54 24 04 85 C9 74 10 8B 01 8B 49 04 85 C0 74 09 39 50 38 74 04 EB EC "
+        "33 C0 C2 04 00");
+    if (!target) {
+        return false;  // not unpacked yet (or not this build); retry
     }
+    // The first two instructions (7 bytes) are position independent.
+    InstallDetour(target, 7, reinterpret_cast<void*>(&Hook_MissionById),
+                  reinterpret_cast<void**>(&g_mission_by_id));
+    Log("campaign: mission slots hook %s (full_company=%d)\n",
+        g_mission_by_id ? "ok" : "FAILED", GetConfig().full_company);
 
     g_installed = true;
     g_spawn_return = site + 9 + 5;

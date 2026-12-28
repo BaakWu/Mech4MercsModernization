@@ -39,7 +39,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <string>
 
 namespace mw4hook {
 namespace {
@@ -431,9 +430,10 @@ void ApplyDisplay() {
 }
 
 
-// A script string argument: a pointer to the characters, or to a pointer to
-// them. Returns nullptr if neither reads as a short printable string.
-const char* ScriptString(int arg, bool indirectFirst = false) {
+// Pilot callbacks (18, 19, 21) and the lance 'Mech name (56) pass a
+// pointer to a string pointer. Its address bytes can themselves look like
+// a printable name. Never try the direct interpretation for these slots.
+const char* ScriptString(int arg, bool indirectOnly = false) {
     auto printable = [](const char* s) {
         if (!s || IsBadReadPtr(s, 1)) {
             return false;
@@ -452,16 +452,16 @@ const char* ScriptString(int arg, bool indirectFirst = false) {
         return false;
     };
     const char* direct = reinterpret_cast<const char*>(arg);
-    if (!indirectFirst && printable(direct)) {
+    if (!indirectOnly && printable(direct)) {
         return direct;
     }
-    if (arg > 0x10000 && !IsBadReadPtr(direct, 4)) {
+    if (reinterpret_cast<UINT_PTR>(direct) >= 0x10000 && !IsBadReadPtr(direct, sizeof(char*))) {
         const char* indirect = *reinterpret_cast<const char* const*>(direct);
         if (printable(indirect)) {
             return indirect;
         }
     }
-    return indirectFirst && printable(direct) ? direct : nullptr;
+    return nullptr;
 }
 
 int CallOriginal(DWORD a1, DWORD a2, int cmd, int option, int* value) {
@@ -513,10 +513,8 @@ void TraceShellCall(int cmd, const int* args, int count, int result) {
             break;
         }
         const int v = args[i];
-        // ShellIASetLancemateMech passes a pointer to the name pointer.
-        // Its four address bytes can themselves look like a short string
-        // (IA-1, remastered-20261218). Decode the name first in this trace.
-        const char* text = ScriptString(v, cmd == 56 && i == 3);
+        const bool pilot = (cmd == kShellCreateNewPilot || cmd == kShellSelectPilot) && i == 1;
+        const char* text = ScriptString(v, pilot || (cmd == 56 && i == 3));
         if (text) {
             used += sprintf_s(line + used, sizeof(line) - used, " '%.48s'", text);
         } else if (v > 0x10000 && !IsBadReadPtr(reinterpret_cast<void*>(v), 4)) {
@@ -615,6 +613,9 @@ int __stdcall Hook_ShellCallback(DWORD a1, DWORD a2, int* args) {
 
 int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
     const int cmd = args ? args[0] : -1;
+    if (cmd == 30) {  // ShellCampaignGetMissionRegionData
+        return CampaignMissionRegion(g_shell_callback, a1, a2, args);
+    }
     if (cmd == 3 && g_clear_mechlab && ShellScriptHookActive()) {
         InterlockedExchange(&g_pending_mechlab_thread, static_cast<LONG>(GetCurrentThreadId()));
         if (GetConfig().debug_script_diag) {
@@ -810,6 +811,18 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
             return result;
         }
     }
+    // Copy the script-owned names before the shell can refresh the roster.
+    char pilot[64] = {}, renamed[64] = {};
+    if (cmd == kShellCreateNewPilot || cmd == kShellSelectPilot || cmd == kShellRenamePilot) {
+        if (const char* name = ScriptString(args[1], true)) {
+            strcpy_s(pilot, name);
+        }
+        if (cmd == kShellRenamePilot) {
+            if (const char* name = ScriptString(args[2], true)) {
+                strcpy_s(renamed, name);
+            }
+        }
+    }
     int result = g_shell_callback(a1, a2, args);
     if (cmd == 100) {
         // ShellControlSetDefault (Controls screen DEFAULT): MW4's layout has
@@ -830,28 +843,22 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
         // (START / the roster list) it gets a real layout below, and its
         // camouflage when its first 'Mech is created (camo.cpp). Applying the
         // layout here, while the pilot is being created, hangs the game.
-        const char* name = ScriptString(args[1]);
-        if (name) {
-            QueueNewPilot(name);
-            Log("controls: new pilot '%s' created\n", name);
+        if (pilot[0]) {
+            QueueNewPilot(pilot);
+            Log("controls: new pilot '%s' created\n", pilot);
         }
     }
     if (cmd == kShellRenamePilot && result >= 0) {
         // Roster > Update: the pilot may have a new name, and the
         // Camouflage list sets its default for 'Mechs it gets from now on.
-        const char* old_name = ScriptString(args[1]);
-        const char* new_name = ScriptString(args[2]);
-        if (old_name && new_name) {
-            std::string from = old_name;  // the script's buffers, read before use
-            std::string to = new_name;
-            RenamePilotRecords(from.c_str(), to.c_str());
-            QueueUpdatedPilotCamo(to.c_str());
+        if (pilot[0] && renamed[0]) {
+            RenamePilotRecords(pilot, renamed);
+            QueueUpdatedPilotCamo(renamed);
         }
     }
     if (cmd == kShellSelectPilot) {
-        const char* name = ScriptString(args[1]);
-        SetCurrentPilot(name ? name : "");
-        if (name && TakeNewPilotControls(name)) {
+        SetCurrentPilot(pilot);
+        if (pilot[0] && TakeNewPilotControls(pilot)) {
             // As DEFAULT + OK in Options > Controls: MW4's layout, or with
             // [controls] mw5=1 the MW5 layout with the mouse on the torso;
             // then save the pilot's options.
@@ -860,7 +867,7 @@ int __stdcall ShellCallbackBody(DWORD a1, DWORD a2, int* args) {
             ApplyMw5Layout(g_shell_callback, a1, a2, false);
             int save[1] = {kShellSaveOptions};
             Hook_ShellCallback(a1, a2, save);
-            Log("controls: new pilot '%s': %s layout applied and saved\n", name,
+            Log("controls: new pilot '%s': %s layout applied and saved\n", pilot,
                 GetConfig().controls_mw5 ? "MW5" : "MW4");
         }
     }

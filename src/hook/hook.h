@@ -100,7 +100,7 @@ struct Config {
     bool aim_gyro = false;           // [aim] gyro: initial Gyro Aim setting (Options > Game)
     bool aim_gyro_carry = true;      // [aim] gyro_carry: legs' turn carries the torso to the aim (#57)
     bool aim_auto_center = false;    // [aim] auto_center: keep auto-centering in aim mode (#31)
-    bool full_company = false;  // [campaign] full_company: expand non-solo missions except Checkmate
+    bool full_company = false;  // [campaign] full_company: expand eligible missions to two lances
     bool solaris_full_strength = false;  // Skip the scripted opening blasts in Light and Medium.
     bool vanilla_campaign = true;  // [campaign] vanilla: Join Regiment's Vanilla Campaign box (#48)
     bool ia_all_missions = true;   // [instant_action] all_missions: the 4 campaign missions IA leaves out (#88)
@@ -183,8 +183,11 @@ constexpr int kCheckmate = 31352;
 // Hesperus 2 - Escort (hesp01_escort): the briefing makes it a one-lance
 // mission, so the full-company option leaves its three slots alone too.
 constexpr int kHesperusEscort = 31334;
+constexpr int kAvalonSpaceport = 20612;
+constexpr int kAvalonHackerRun = 20613;
 
 bool InstallCampaignHooks();
+int CampaignMissionRegion(int(__stdcall* callback)(DWORD, DWORD, int*), DWORD a1, DWORD a2, int* args);
 bool SoloMissionPlayMap(int row);
 void SetLanceDrop(bool enabled, bool solo_map = false);
 

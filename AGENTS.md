@@ -77,10 +77,12 @@ or asks for the game folder, verifies 3.1c, and installs:
   who want them; unticked keeps MW4's controls.
 - optionally the full company in campaign missions (`[campaign]
   full_company`, issue #21, experimental) allows seven lancemates except
-  on solo missions, Checkmate and Hesperus 2 - Escort (three each; the Escort
-  briefing makes it a one-lance mission). Instant Action Mission Play allows
-  seven on all 55 scenarios regardless of this option. Wave and Basic Training
-  keep their original limits.
+  on solo missions and three missions that keep three lancemates each
+  (Checkmate, Hesperus 2 - Escort and New Avalon - Spaceport).
+  New Avalon - Hacker Run follows Full company (three lancemates off,
+  seven on, owner decision 2026-12-27). Instant Action
+  Mission Play allows seven on all 55 scenarios regardless of this option.
+  Wave and Basic Training keep their original limits.
 - optionally (ticked by default) the upscaled movies (issue #52): installed
   from the movies pack (`...Movies-<pack>.mw4mov`) next to the Setup exe or
   downloaded from the release host (`docs/PATCHER.md`, "HD packs").

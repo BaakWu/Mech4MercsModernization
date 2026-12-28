@@ -101,11 +101,13 @@ Leave it unticked to keep MW4's controls. Details in `docs/HOOK.md`.
 
 ### Optional: full company in campaign missions (experimental)
 
-With **Full company** enabled, you can field up to eight 'Mechs in campaign
-missions that allow lancemates. **Checkmate** keeps its four-'Mech limit
-(you and three lancemates), and solo missions stay solo. The Secondary Lance
-needs a lance commander, and you supply the pilots and 'Mechs. Mission
-difficulty is unchanged.
+Enable **Full company** to field up to eight 'Mechs in campaign missions
+that allow lancemates. For **New Avalon - Hacker Run**, this raises the
+limit from four to eight. **Checkmate**, **Hesperus 2 - Escort** and
+**New Avalon - Spaceport** keep their four-'Mech limit (you and three
+lancemates). Solo missions stay solo.
+The Secondary Lance needs a lance commander, and you supply the pilots
+and 'Mechs. Mission difficulty is unchanged.
 
 ### Full-strength Solaris opponents
 
