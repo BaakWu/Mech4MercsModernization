@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -43,7 +44,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"3.3.4";
+constexpr const wchar_t* kToolVersion = L"3.3.5";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -1748,26 +1749,34 @@ uint64_t HttpStreamToFile(HttpGet* get, HANDLE file, uint64_t total, uint64_t re
 // `fetched_now` says the file was not already complete. The .part file is
 // kept when the download fails, so a retry continues where it stopped.
 // `report_progress` prints this file's percentage as it arrives (off for the
-// texture objects, which report their progress as a whole).
+// texture objects, which report their progress as a whole). For texture
+// objects the manifest describes the decompressed file, so the caller
+// verifies that file before we publish the object to the cache.
 bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& name,
                    uint64_t expected_size, const std::string& expected_sha256,
                    std::wstring* error, bool* fetched_now = nullptr,
-                   bool report_progress = true, uint64_t max_bytes = 0) {
+                   bool report_progress = true, uint64_t max_bytes = 0,
+                   const std::function<bool(const std::wstring&)>& verify_object = {}) {
     if (fetched_now) {
         *fetched_now = false;
     }
+    auto Verified = [&](const std::wstring& path) {
+        if (verify_object) return verify_object(path);
+        std::string sha;
+        return !expected_sha256.empty() && Sha256File(path, sha) && sha == expected_sha256;
+    };
     const std::wstring final_path = Join(dir, name);
     if (FileExists(final_path)) {
-        std::string sha;
-        if (!expected_sha256.empty() && Sha256File(final_path, sha) &&
-            sha == expected_sha256) {
+        if (Verified(final_path)) {
             return true;  // complete from an earlier run
         }
         DeleteFileW(final_path.c_str());  // not what the host serves: take it again
     }
     const std::wstring part = final_path + L".mw4patch-part";
     std::wstring fail;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    bool restarted = false;
+    int attempts_left = 3;
+    while (attempts_left-- > 0) {
         HANDLE file = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
                                    FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
@@ -1775,7 +1784,11 @@ bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& 
             return false;
         }
         LARGE_INTEGER have{};
-        GetFileSizeEx(file, &have);
+        if (!GetFileSizeEx(file, &have)) {
+            CloseHandle(file);
+            *error = L"could not check " + part;
+            return false;
+        }
         HttpGet get;
         if (!HttpBegin(url, have.QuadPart, &get)) {
             CloseHandle(file);
@@ -1785,14 +1798,24 @@ bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& 
         uint64_t resume_from = 0;
         if (get.status == 206) {
             resume_from = have.QuadPart;
+            // OPEN_ALWAYS leaves the file position at zero. A 206 response
+            // contains only the bytes after `have`, so append at the old
+            // end instead of overwriting the beginning of the partial file.
+            if (!SetFilePointerEx(file, have, nullptr, FILE_BEGIN)) {
+                CloseHandle(file);
+                fail = name + L": could not resume the partial download";
+                continue;
+            }
         } else if (get.status == 200) {
             LARGE_INTEGER zero{};
-            SetFilePointerEx(file, zero, nullptr, FILE_BEGIN);
-            SetEndOfFile(file);
+            if (!SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
+                CloseHandle(file);
+                *error = L"could not restart " + part;
+                return false;
+            }
         } else if (get.status == 416) {
             CloseHandle(file);
-            std::string sha;
-            if (!expected_sha256.empty() && Sha256File(part, sha) && sha == expected_sha256) {
+            if (Verified(part)) {
                 if (!MoveFileExW(part.c_str(), final_path.c_str(),
                                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                     *error = L"could not finish " + final_path;
@@ -1813,7 +1836,7 @@ bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& 
             continue;
         }
         const uint64_t total = resume_from + get.length;
-        if (expected_size && total != expected_size) {
+        if (expected_size && get.length && total != expected_size) {
             CloseHandle(file);
             if (resume_from) {
                 DeleteFileW(part.c_str());  // stale: start the next attempt clean
@@ -1822,32 +1845,42 @@ bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& 
             continue;
         }
         const uint64_t written = HttpStreamToFile(&get, file, expected_size ? expected_size : total,
-                                                 resume_from, max_bytes, name, report_progress);
+                                                 resume_from, expected_size ? expected_size : max_bytes,
+                                                 name, report_progress);
+        LARGE_INTEGER actual{};
+        const bool have_actual_size = GetFileSizeEx(file, &actual);
         CloseHandle(file);
         if (get.too_large) {
             DeleteFileW(part.c_str());
             *error = get.error;
             return false;
         }
-        if (!get.error.empty()) {
-            fail = get.error;
-            continue;  // the .part file keeps what arrived; the retry resumes
-        }
-        if (expected_size && resume_from + written != expected_size) {
-            fail = name + L" came up short from the host";
+        const uint64_t actual_size = actual.QuadPart < 0 ? 0 : static_cast<uint64_t>(actual.QuadPart);
+        if (!have_actual_size || actual_size != resume_from + written ||
+            (get.length && written > get.length) || (expected_size && actual_size > expected_size)) {
+            // Never resume from bytes whose length does not match the response.
+            DeleteFileW(part.c_str());
+            fail = name + L" came up short or had the wrong size from the host";
             continue;
         }
-        if (!expected_sha256.empty()) {
-            std::string sha;
-            if (!Sha256File(part, sha)) {
-                fail = L"could not check " + part;
+        // WinHTTP can signal EOF without an error on a short response.
+        // Content-Length covers just this response, including on a 206.
+        if (!get.error.empty() || (get.length && written < get.length) ||
+            (expected_size && actual_size < expected_size)) {
+            fail = get.error.empty() ? name + L" came up short from the host" : get.error;
+            continue;  // keep the received prefix for the next Range request
+        }
+        if (!Verified(part)) {
+            DeleteFileW(part.c_str());
+            fail = name + L" downloaded from the host does not match the manifest";
+            // Older installers could overwrite the prefix during a resume.
+            // A fresh transfer can repair that, but do not repeat a bad full GET.
+            if (resume_from && !restarted) {
+                restarted = true;
+                attempts_left = (std::max)(1, attempts_left);
                 continue;
             }
-            if (sha != expected_sha256) {
-                DeleteFileW(part.c_str());
-                *error = name + L" downloaded from the host does not match the manifest";
-                return false;  // its content is wrong: retrying would repeat it
-            }
+            break;
         }
         if (!MoveFileExW(part.c_str(), final_path.c_str(),
                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -2407,7 +2440,7 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
     std::wstring error;
     // Identical files share an object: one worker fetches it, the others
     // wait for it instead of racing on the same cache path.
-    enum class FetchState { kBusy, kDone, kFailed };
+    enum class FetchState { kBusy, kDone };
     std::map<std::string, FetchState> fetch_state;
     std::condition_variable fetch_cv;
     try {
@@ -2428,89 +2461,60 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
         fetch_cv.notify_all();
     };
 
-    // The path of the object with this sha (mirror or cache), fetching it
-    // from the host when downloads are allowed; empty when it cannot be
-    // obtained (the error is recorded once).
-    auto GetObject = [&](const std::string& sha) -> std::wstring {
-        const std::wstring name = Utf8ToWide(sha);
+    auto LoadObject = [&](const TexFile& f, void* decompressor, std::vector<BYTE>* content) {
+        const std::wstring name = Utf8ToWide(f.sha256);
+        auto VerifyObject = [&](const std::wstring& path) {
+            BYTE digest[32] = {};
+            return ReadTexObject(path, decompressor, content) && content->size() == f.size &&
+                   Sha256Digest(content->data(), content->size(), digest) &&
+                   HexEncode(digest, 32) == f.sha256;
+        };
+        auto ReadLocal = [&](const std::wstring& path) {
+            if (VerifyObject(path)) return true;
+            AbortFetch((L"could not verify the texture object for " + Utf8ToWide(f.path)).c_str());
+            return false;
+        };
         const std::wstring mirrored = Join(mirror, name);
-        if (FileExists(mirrored)) {
-            return mirrored;
-        }
+        if (FileExists(mirrored)) return ReadLocal(mirrored);
         const std::wstring cached = Join(cache, name);
-        if (FileExists(cached)) {
-            return cached;
+        if (!allow_download || cache.empty()) {
+            if (!cache.empty() && FileExists(cached)) return ReadLocal(cached);
+            AbortFetch((L"no local texture object for " + Utf8ToWide(f.path) +
+                        (allow_download ? L" and no cache available" : L" and downloads are off")).c_str());
+            return false;
         }
-        if (!allow_download) {
-            if (!failed.exchange(true)) {
-                error = L"the texture object for " + name +
-                        L" is not next to the installer, and downloads are off";
-            }
-            return std::wstring();
-        }
+
+        // Claim the SHA before inspecting even an existing cache entry.
+        // Only the owner may discard a bad object or publish its replacement.
+        // Map iterators remain stable as workers insert other SHAs.
         {
             std::unique_lock<std::mutex> guard(lock);
-            for (;;) {
-                const auto it = fetch_state.find(sha);
-                if (it == fetch_state.end()) {
-                    fetch_state[sha] = FetchState::kBusy;
-                    break;
-                }
-                if (it->second == FetchState::kDone) {
-                    return cached;
-                }
-                if (it->second == FetchState::kFailed) {
-                    return std::wstring();  // the fetching worker recorded why
-                }
-                // Wake on this object's own state, not only on failure: a
-                // waiter that slept through the owner's success would
-                // never see it (this hung a live 3.0.3 install on the
-                // shared objects at the end of the file list).
+            const auto entry = fetch_state.emplace(f.sha256, FetchState::kBusy);
+            if (!entry.second) {
                 fetch_cv.wait(guard, [&] {
-                    if (failed.load()) {
-                        return true;
-                    }
-                    const auto now = fetch_state.find(sha);
-                    return now != fetch_state.end() && now->second != FetchState::kBusy;
+                    return failed.load() || entry.first->second != FetchState::kBusy;
                 });
-                if (failed.load()) {
-                    return std::wstring();
-                }
+                if (failed.load()) return false;
+                guard.unlock();
+                return ReadLocal(cached);
             }
         }
-        // No expected size or hash here: the object is checked by the file
-        // it becomes.
+
         Url url;
-        if (!ParseUrl(base + L"textures/" + name, &url)) {
-            if (!failed.exchange(true)) {
-                error = L"the manifest's texture object URL is not valid";
-            }
-            {
-                std::lock_guard<std::mutex> guard(lock);
-                fetch_state[sha] = FetchState::kFailed;
-            }
-            fetch_cv.notify_all();
-            return std::wstring();
-        }
         std::wstring why;
-        if (!HttpFetchFile(url, cache, name, 0, std::string(), &why, nullptr, false,
-                           kMaxTexObjectBytes)) {
-            if (!failed.exchange(true)) {
-                error = why;
-            }
+        if (!ParseUrl(base + L"textures/" + name, &url)) {
+            why = L"the manifest's texture object URL is not valid";
+        } else if (HttpFetchFile(url, cache, name, 0, std::string(), &why, nullptr, false,
+                                 kMaxTexObjectBytes, VerifyObject)) {
             {
                 std::lock_guard<std::mutex> guard(lock);
-                fetch_state[sha] = FetchState::kFailed;
+                fetch_state.at(f.sha256) = FetchState::kDone;
             }
             fetch_cv.notify_all();
-            return std::wstring();
+            return true;  // VerifyObject already filled this worker's buffer
         }
-        {
-            std::lock_guard<std::mutex> guard(lock);
-            fetch_state[sha] = FetchState::kDone;
-        }
-        fetch_cv.notify_all();
-        return cached;
+        AbortFetch((Utf8ToWide(f.path) + L": " + why).c_str());
+        return false;
     };
     const unsigned workers_wanted =
         plan.fetch.empty() ? 1u : (std::min)(16u, std::thread::hardware_concurrency());
@@ -2518,9 +2522,7 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
     auto worker = [&]() {
         void* decompressor = nullptr;
         if (!cab.CreateDecompressor(kLzms, nullptr, &decompressor)) {
-            if (!failed.exchange(true)) {
-                error = L"could not start Windows' LZMS decompressor";
-            }
+            AbortFetch(L"could not start Windows' LZMS decompressor");
             return;
         }
         std::vector<BYTE> content;
@@ -2531,35 +2533,14 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
                     break;
                 }
                 const TexFile& f = tex.files[plan.fetch[i]];
-                const std::wstring object = GetObject(f.sha256);
-                if (object.empty()) {
-                    break;  // the error is recorded
-                }
-                if (!ReadTexObject(object, decompressor, &content)) {
-                    if (!failed.exchange(true)) {
-                        error = L"could not read the texture object for " + Utf8ToWide(f.path) +
-                                L" (run the installer again)";
-                    }
-                    break;
-                }
-                BYTE digest[32] = {};
-                if (!Sha256Digest(content.data(), content.size(), digest) ||
-                    HexEncode(digest, 32) != f.sha256) {
-                    if (!failed.exchange(true)) {
-                        error = L"checksum mismatch for " + Utf8ToWide(f.path) +
-                                L" (run the installer again)";
-                    }
-                    break;
-                }
+                if (!LoadObject(f, decompressor, &content)) break;
                 const std::wstring target = Join(install, TexRelative(f.path));
                 const std::wstring temp = target + L".mw4patch-new";
                 if (!EnsureParentDirs(install, target) ||
                     !WriteFileQuick(temp, content.data(), content.size()) ||
                     !(*changes)[i].Replace(target, temp)) {
                     DeleteFileW(temp.c_str());
-                    if (!failed.exchange(true)) {
-                        error = L"could not write or back up " + target;
-                    }
+                    AbortFetch((L"could not write or back up " + target).c_str());
                     break;
                 }
                 ++done_files;
@@ -4746,7 +4727,10 @@ enum : int {
     kIdPlay,
     kIdTextures,  // 113 (was the Direct3D 11 checkbox, always on since 3.0.0)
     kIdSolaris,
+    kIdGameDownload,
 };
+constexpr wchar_t kGameDownloadUrl[] =
+    L"https://www.moddb.com/games/mechwarrior-4-mercenaries/downloads/mw4-mercs-mektek";
 constexpr UINT kMsgLog = WM_APP + 1;   // lParam: heap string (free())
 constexpr UINT kMsgDone = WM_APP + 2;  // wParam: result, lParam: 1 install, 2 uninstall
 constexpr UINT_PTR kCheckTimer = 1;
@@ -5096,10 +5080,10 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
     std::wstring title =
         std::wstring(L"MechWarrior 4 Mercenaries Modernization Patch (") + kToolVersion + L")";
     Child(L"STATIC", title.c_str(), 0, 16, 14, 580, 26, 0, g_title_font);
-    Child(L"STATIC",
-          L"For MechWarrior 4: Mercenaries 3.1c (MekTek). Only the game's old imagehlp.dll "
-          L"is set aside; uninstall puts everything back.",
-          0, 16, 44, 580, 20, 0);
+    Child(WC_LINK,
+          L"This patch requires MekTek 3.1c (build 51.03.01.0030).   "
+          L"<a>Download the game from ModDB</a>",
+          WS_TABSTOP, 16, 44, 580, 20, kIdGameDownload);
 
     Child(L"STATIC", L"Game folder (contains MW4Mercs.exe):", 0, 16, 76, 400, 18, 0);
     g_folder = Child(L"EDIT", initial_dir.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 16,
@@ -5188,6 +5172,18 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
+        case WM_NOTIFY: {
+            const auto* header = reinterpret_cast<const NMHDR*>(lparam);
+            if (header->idFrom == kIdGameDownload &&
+                (header->code == NM_CLICK || header->code == NM_RETURN)) {
+                if (reinterpret_cast<INT_PTR>(ShellExecuteW(
+                        hwnd, L"open", kGameDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                    MessageBoxW(hwnd, kGameDownloadUrl, L"Could not open ModDB", MB_OK | MB_ICONWARNING);
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_COMMAND:
             switch (LOWORD(wparam)) {
                 case kIdBrowse:
@@ -5256,7 +5252,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SetProcessDPIAware();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_LINK_CLASS};
     InitCommonControlsEx(&controls);
 
     // --dir "<folder>", --mw5, --full-company, the HD component choices,

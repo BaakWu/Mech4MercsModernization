@@ -263,10 +263,20 @@ installer:
   name, and the cache folder after every successful install. The sidecar
   file `mw4patch-textures.sha256` records each file's expected SHA-256, so
   modified texture files are kept on update/uninstall instead of being
-  deleted (old path-only lists keep the previous behavior). An interrupted
-  run resumes:
-  installed files are skipped by hash, and a stale or complete `.part`
-  that gets HTTP 416 is verified or restarted.
+  deleted (old path-only lists keep the previous behavior).
+
+Both downloads keep interrupted transfers in `.mw4patch-part` files.
+Setup checks the bytes received against the response's `Content-Length`
+when present, even when WinHTTP reports a clean end of stream. A short
+response keeps its prefix for another Range request. HTTP 206 appends at
+the saved offset, 200 replaces the partial file, and 416 verifies the
+existing file or restarts. If a resumed file fails verification, Setup
+tries once from byte zero to recover from a damaged prefix.
+
+The movie pack is checked as downloaded. Texture hashes and sizes describe
+the unpacked files. One worker per SHA checks any cached object, replaces
+it if damaged, and verifies the unpacked bytes before making a new object
+available to other workers. An offline mirror is read-only.
 
 While files are taken, the log shows the overall progress —
 `textures: N of M file(s) (A of B MB)` — once as files start landing and
@@ -277,8 +287,14 @@ file, still prints its percentage as it downloads.
 
 `--no-download` (both builds; the regression test uses it) stops all
 fetching, and `--manifest-url <url>` overrides where the manifest comes
-from (a test helper). HD content that cannot be obtained is a warning,
-never a failed install.
+from (a test helper). An unavailable movie pack produces a warning. If a
+required object still fails verification during a texture install, Setup
+rolls back the install and keeps the verified cache for the next run.
+
+Run `python tools/tests/test_patcher_downloads.py` on Windows with the
+Visual Studio 2022 x86 build tools to exercise WinHTTP and the texture
+workers against a local HTTP server. The test uses synthetic data in
+temporary folders and needs no game install or release files.
 
 ## Publishing to GitHub
 
@@ -480,6 +496,17 @@ exactly those four. A live install then hung near the end of the file list
 "something failed" only, so it never woke when the owner finished the
 object successfully. The wait now wakes on that object's own state, and a
 40-file test with every object shared by two files installs all 40.
+
+On 2026-12-29, the local 3.3.5 download fix was tested on a fresh
+3.1c extraction with an empty cache and no HD files beside the CLI.
+The live host supplied all 12,291 texture files and the 21-movie pack.
+All installed textures matched the live manifest, including
+`mw4patch-hd-textures/bedbf9c05e4c3de0.dds`. The downloaded pack matched
+the manifest and all 21 movie hashes matched the install record. After
+uninstall, all 1,716 original files matched the full game manifest.
+The loopback tests also covered a response cut at byte 350,000, a
+damaged prefix, ignored ranges, HTTP 416, a corrupt full response and
+32 destinations sharing a cached object.
 
 ## Current limitations
 
