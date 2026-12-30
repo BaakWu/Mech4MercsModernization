@@ -24,7 +24,14 @@ or exercise game startup.
 
 ## GUI installer
 
-One window:
+Setup opens within the primary monitor's work area, leaving room for the
+taskbar. You can resize or maximize the window. If the form is taller than
+the window, use the vertical scrollbar, mouse wheel, or **Page Down** to
+reach **Install**. **Page Up** moves back toward the game folder. **Tab**
+and **Shift+Tab** bring the selected control into view. The installation
+log has its own scrollbar and expands when you enlarge the window.
+
+The window contains the following controls.
 
 - **Game folder**, auto-detected (same search as below) or chosen with
   **Browse**; a path to `MW4Mercs.exe` itself is accepted. The status line
@@ -71,6 +78,13 @@ One window:
     update whose installed set is current downloads nothing; without any
     manifest to check against the component is kept as installed or
     skipped with a warning.
+  - *Remastered pilot portraits* (checked by default, requires *Upscaled
+    textures*) controls all 22 lancemates plus Castle and Spectre. To
+    restore the original portraits, clear the box and click **Update**.
+    Setup saves `[graphics] pilot_portraits=0` in `mw4hook.ini`. The shared
+    thumbnail pack stays installed, so weapon and 'Mech art is unchanged.
+    Check the box and update again to bring the portraits back. Setup
+    remembers this preference while upscaled textures are disabled.
   - Since 3.0.0 the **Direct3D 11 renderer** and its per-pixel lighting are
     part of the required component, with no checkbox (owner decision
     2026-12-11): every install writes `[graphics] backend=d3d11` and the
@@ -87,7 +101,8 @@ box. If the folder is not writable (Program Files), the installer offers to
 restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
 `--full-company`, `--solaris-full-strength` / `--no-solaris-full-strength`,
 `--hd-movies` / `--no-hd-movies`, `--hd-textures` /
-`--no-hd-textures`, and, when set, `--no-download` and `--manifest-url`).
+`--no-hd-textures`, `--pilot-portraits` / `--no-pilot-portraits`, and, when
+set, `--no-download` and `--manifest-url`).
 
 **Update** re-runs install over an existing install:
 
@@ -97,9 +112,9 @@ restart itself elevated (`runas`, passing `--dir "<folder>"`, `--mw5`,
   (Throttle Decay, Gyro Aim, aim settings, `joystick_none`, `effects_shown`,
   tuning and other options); only the settings the installer manages
   (`controls.mw5`, `aim.track_pointer`, `campaign.*`, `graphics.backend`,
-  `graphics.hd_textures`) are applied from the chosen components. The aim
-  point is only realigned with `[controls] mw5` when the MW5 checkbox itself
-  changes. If an older INI lacks lighting or anti-aliasing, Setup fills
+  `graphics.hd_textures`, `graphics.pilot_portraits`) are applied from the
+  chosen components. The aim point follows `[controls] mw5` only when the
+  MW5 checkbox changes. If an older INI lacks lighting or anti-aliasing, Setup fills
   in `lighting=1` and `antialias=4`. Explicit values, including zero, survive.
 - The player's display settings in `options.ini` are kept. Only a first
   install writes the 1024x768 / 32-bit / Windowed keys; before 1.4 every
@@ -358,6 +373,7 @@ mw4patch.exe install   [install-dir] [--yes] [--mw5 | --no-mw5]
                        [--solaris-full-strength | --no-solaris-full-strength]
                        [--hd-movies | --no-hd-movies]
                        [--hd-textures | --no-hd-textures]
+                       [--pilot-portraits | --no-pilot-portraits]
                        [--no-download] [--manifest-url <url>]
 mw4patch.exe uninstall [install-dir] [--yes]
 mw4patch.exe verify    [install-dir]
@@ -366,6 +382,10 @@ mw4patch.exe texfiles  <list> <out-dir>          (stage texture objects + fragme
 mw4patch.exe bundle     <list> <out-dir> [<pack version>]   (texture bundles, deprecated)
 mw4patch.exe moviespack <folder> <out-dir> [<pack version>]  (movies pack)
 ```
+
+Use `--no-pilot-portraits` to keep the original portraits with HD textures
+and `--pilot-portraits` to enable the replacements. Omitting both keeps
+the previous setting, defaulting to on for fresh and older installs.
 
 If `install-dir` is omitted, the current directory is used. Without `--mw5` /
 `--no-mw5`, install keeps the installed MW5 setting (off on a first install);
@@ -507,6 +527,17 @@ uninstall, all 1,716 original files matched the full game manifest.
 The loopback tests also covered a response cut at byte 350,000, a
 damaged prefix, ignored ranges, HTTP 416, a corrupt full response and
 32 destinations sharing a cached object.
+
+On 2026-12-29, release 3.4.0 passed the full regression test on a
+fresh 3.1c extraction: 28 PASS, 0 FAIL, 1 SKIP (CTRL-1, no controller
+plugged in). The installer logged `Remastered pilot portraits: on` on
+install and update and the ddraw log read
+`menu: 278 thumbnail signatures loaded, pilot portraits on`; the
+update kept the player's `decay`, `gyro` and `native_res` values.
+Uninstall restored `imagehlp.dll` and matched the full manifest at
+1716/1716. CAMO-1 missed the new-pilot log line within 10 s in the
+first session and passed in the replayed session, with `LAB-3` and
+`VAN-1` following it (the test's menu automation, not the game).
 
 ## Current limitations
 

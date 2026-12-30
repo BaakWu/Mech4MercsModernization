@@ -185,6 +185,7 @@ struct Loaded {
 };
 
 bool g_init = false;
+bool g_pilot_portraits = true;
 float g_terrain_bias = 0.0f;  // [graphics] hd_terrain_lod_bias
 unsigned g_antialias = 0;     // [graphics] antialias (issue #71)
 // Upload time (the hitches of issue #69 on Tharkad): total and worst, and
@@ -629,7 +630,8 @@ void Init() {
         }
     }
     if (GetPrivateProfileIntW(L"graphics", L"hd_textures", 0, ini.c_str()) != 0) {
-        LoadMenuIcons((g_dir + L"menu-icons.bin").c_str());
+        g_pilot_portraits = GetPrivateProfileIntW(L"graphics", L"pilot_portraits", 1, ini.c_str()) != 0;
+        LoadMenuIcons((g_dir + L"menu-icons.bin").c_str(), g_pilot_portraits);
         LoadIndex();
         if (g_pack) {
             LoadCamo();
@@ -932,6 +934,10 @@ FireSheet IdentifyFireSheet(uint64_t key) {
 template <class Make>
 bool Attach(GpuTexture* t, uint64_t key, bool alpha, Make make, const wchar_t* what, bool cutout = false,
             bool portrait = false) {
+    // The mission HUD uses @pilot.tga outside the menu icon pack.
+    if (portrait && !g_pilot_portraits) {
+        return false;
+    }
     t->hd_portrait = portrait;
     auto it = g_loaded.find(key);
     if (it == g_loaded.end()) {

@@ -44,7 +44,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"3.3.5";
+constexpr const wchar_t* kToolVersion = L"3.4.0";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -1122,6 +1122,11 @@ int InstalledFullCompany(const std::wstring& install) {
 
 int InstalledSolaris(const std::wstring& install) {
     return InstalledIniInt(install, L"campaign", L"solaris_full_strength");
+}
+
+bool PilotPortraitsEnabled(const std::wstring& install) {
+    // Older installs always used the portraits supplied with HD textures.
+    return InstalledIniInt(install, L"graphics", L"pilot_portraits") != 0;
 }
 
 // The upscaled textures (issue #69): 1 / 0 from the install record, -1 when
@@ -3462,7 +3467,8 @@ struct StagedHook {
 };
 
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
-                   int solaris = -1, int movies = -1, int textures = -1, bool no_download = false,
+                   int solaris = -1, int movies = -1, int textures = -1, int portraits = -1,
+                   bool no_download = false,
                    const std::wstring& manifest_url = kManifestUrl) {
     Print(L"mw4patch %ls - install\n", kToolVersion);
     Print(L"Install: %ls\n\n", install.c_str());
@@ -3859,6 +3865,9 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     {
         std::string text(ini.begin(), ini.end());
         SetIniValue(text, "graphics", "hd_textures", texturesOn ? "1" : "0");
+        const bool usePortraits = portraits >= 0 ? portraits != 0 : PilotPortraitsEnabled(install);
+        SetIniValue(text, "graphics", "pilot_portraits", usePortraits ? "1" : "0");
+        Print(L"Remastered pilot portraits: %ls\n", texturesOn && usePortraits ? L"on" : L"off");
         ini.assign(text.begin(), text.end());
     }
     if (!Sha256Bytes(ini.data(), ini.size(), iniHash)) {
@@ -4550,6 +4559,7 @@ void PrintUsage() {
           L"                         [--solaris-full-strength | --no-solaris-full-strength]\n"
           L"                         [--hd-movies | --no-hd-movies]\n"
           L"                         [--hd-textures | --no-hd-textures]\n"
+          L"                         [--pilot-portraits | --no-pilot-portraits]\n"
           L"                         [--no-download] [--manifest-url <url>]\n");
     Print(L"  mw4patch.exe uninstall [install-dir] [--yes]\n");
     Print(L"  mw4patch.exe verify    [install-dir]\n");
@@ -4728,6 +4738,7 @@ enum : int {
     kIdTextures,  // 113 (was the Direct3D 11 checkbox, always on since 3.0.0)
     kIdSolaris,
     kIdGameDownload,
+    kIdPortraits,
 };
 constexpr wchar_t kGameDownloadUrl[] =
     L"https://www.moddb.com/games/mechwarrior-4-mercenaries/downloads/mw4-mercs-mektek";
@@ -4743,6 +4754,7 @@ HWND g_company = nullptr;
 HWND g_solaris = nullptr;
 HWND g_movies = nullptr;
 HWND g_textures = nullptr;
+HWND g_portraits = nullptr;
 HWND g_play = nullptr;
 // What the textures component can draw on next to the installer: the
 // manifest copy (the release stages one there) or the textures\ mirror.
@@ -4776,6 +4788,81 @@ bool g_installed = false;
 
 int S(int v) { return MulDiv(v, g_dpi, 96); }
 
+constexpr int kFormWidth = 612;
+constexpr int kFormHeight = 796;
+int g_min_width = 0;
+
+struct ControlLayout {
+    HWND hwnd;
+    int id, x, y, width, height;
+};
+std::vector<ControlLayout> g_controls;
+
+void LayoutForm(HWND hwnd, int scroll_delta = 0) {
+    if (g_controls.empty()) {
+        return;
+    }
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS};
+    info.nMax = S(kFormHeight) - 1;
+    info.nPage = client.bottom;
+    info.nPos = GetScrollPos(hwnd, SB_VERT) + scroll_delta;
+    // Windows clamps the position and hides the bar when the whole form fits.
+    const int pos = SetScrollInfo(hwnd, SB_VERT, &info, TRUE);
+    GetClientRect(hwnd, &client);  // The bar can change the available width.
+    const int dx = client.right - S(kFormWidth);
+    const int dy = (std::max<int>)(0, client.bottom - S(kFormHeight));
+    HDWP batch = BeginDeferWindowPos(static_cast<int>(g_controls.size()));
+    for (const auto& c : g_controls) {
+        const bool right = c.id == kIdInstall || c.id == kIdUninstall || c.id == kIdClose;
+        const bool bottom = right || c.id == kIdPlay;
+        const int x = c.x + (right || c.id == kIdBrowse ? dx : 0);
+        const int y = c.y + (bottom ? dy : 0) - pos;
+        const int width = c.width + (bottom || c.id == kIdBrowse ? 0 : dx);
+        const int height = c.height + (c.id == kIdLog ? dy : 0);
+        batch = DeferWindowPos(batch, c.hwnd, nullptr, x, y, width, height,
+                               SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!batch) {
+            return;
+        }
+    }
+    EndDeferWindowPos(batch);
+}
+
+void ScrollForm(HWND hwnd, int action) {
+    SCROLLINFO info{sizeof(info), SIF_ALL};
+    if (!GetScrollInfo(hwnd, SB_VERT, &info) || info.nPage == 0) {
+        return;
+    }
+    const int page = static_cast<int>(info.nPage);
+    switch (action) {
+        case SB_TOP: LayoutForm(hwnd, -info.nPos); break;
+        case SB_BOTTOM: LayoutForm(hwnd, info.nMax - info.nPos); break;
+        case SB_LINEUP: LayoutForm(hwnd, -S(20)); break;
+        case SB_LINEDOWN: LayoutForm(hwnd, S(20)); break;
+        case SB_PAGEUP: LayoutForm(hwnd, -page); break;
+        case SB_PAGEDOWN: LayoutForm(hwnd, page); break;
+        case SB_THUMBPOSITION:
+        case SB_THUMBTRACK: LayoutForm(hwnd, info.nTrackPos - info.nPos); break;
+    }
+}
+
+void ShowFocusedControl() {
+    HWND focus = GetFocus();
+    if (!IsChild(g_wnd, focus)) {
+        return;
+    }
+    RECT control{}, client{};
+    GetWindowRect(focus, &control);
+    MapWindowPoints(nullptr, g_wnd, reinterpret_cast<POINT*>(&control), 2);
+    GetClientRect(g_wnd, &client);
+    if (control.top < 0 || control.bottom > client.bottom) {
+        LayoutForm(g_wnd, control.top < 0 ? control.top - S(16)
+                                           : control.bottom - client.bottom + S(16));
+    }
+}
+
 void Sink(const wchar_t* text) {
     std::wstring t;
     for (const wchar_t* p = text; *p; ++p) {
@@ -4805,6 +4892,10 @@ std::wstring FolderText() {
         path = slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
     }
     return path.empty() ? path : NormalizePath(path);
+}
+
+void UpdatePortraitAvailability() {
+    EnableWindow(g_portraits, !g_busy && SendMessageW(g_textures, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
 
 void UpdateState() {
@@ -4850,6 +4941,10 @@ void UpdateState() {
         SendMessageW(g_textures, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(g_movies, BM_SETCHECK, BST_CHECKED, 0);
     }
+    if (new_folder) {
+        SendMessageW(g_portraits, BM_SETCHECK,
+                     !g_installed || PilotPortraitsEnabled(dir) ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
     g_choices_dir = dir;
     SetWindowTextW(g_install, g_installed ? L"Update" : L"Install");
     EnableWindow(g_install, g_supported && !g_busy);
@@ -4861,6 +4956,7 @@ void UpdateState() {
     EnableWindow(g_solaris, !g_busy);
     EnableWindow(g_movies, !g_busy);
     EnableWindow(g_textures, !g_busy);
+    UpdatePortraitAvailability();
     EnableWindow(g_play, g_installed && !g_busy);
 }
 
@@ -4961,6 +5057,8 @@ bool RestartAsAdmin(const std::wstring& dir) {
                                                                        : L" --no-hd-movies";
     params += SendMessageW(g_textures, BM_GETCHECK, 0, 0) == BST_CHECKED ? L" --hd-textures"
                                                                           : L" --no-hd-textures";
+    params += SendMessageW(g_portraits, BM_GETCHECK, 0, 0) == BST_CHECKED
+                  ? L" --pilot-portraits" : L" --no-pilot-portraits";
     if (g_no_download) {
         params += L" --no-download";
     }
@@ -5000,16 +5098,17 @@ void Run(int action) {
     const bool solaris = SendMessageW(g_solaris, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool movies = SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool textures = SendMessageW(g_textures, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool portraits = SendMessageW(g_portraits, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_busy = true;
     UpdateState();
     SetWindowTextW(g_log, L"");
     const bool no_download = g_no_download;
     const std::wstring manifest_url = g_manifest_url.empty() ? kManifestUrl : g_manifest_url;
-    std::thread([dir, mw5, company, solaris, movies, textures, no_download, manifest_url, action]() {
+    std::thread([dir, mw5, company, solaris, movies, textures, portraits, no_download, manifest_url, action]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         const int result =
             action == 1
-                ? CommandInstall(dir, true, mw5, company, solaris, movies, textures,
+                ? CommandInstall(dir, true, mw5, company, solaris, movies, textures, portraits,
                                  no_download, manifest_url)
                 : CommandUninstall(dir, true);
         CoUninitialize();
@@ -5068,6 +5167,7 @@ HWND Child(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, i
     HWND hwnd = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w),
                                 S(h), g_wnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                 GetModuleHandleW(nullptr), nullptr);
+    g_controls.push_back({hwnd, id, S(x), S(y), S(w), S(h)});
     SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : g_font), TRUE);
     return hwnd;
 }
@@ -5092,7 +5192,7 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                      kIdBrowse);
     g_status = Child(L"STATIC", L"", 0, 16, 126, 580, 20, kIdStatus);
 
-    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 412, 0);
+    Child(L"BUTTON", L"Components", BS_GROUPBOX, 16, 154, 580, 458, 0);
     HWND windowed = Child(L"BUTTON", L"Windowed mode and display fixes (required)",
                           BS_AUTOCHECKBOX, 30, 176, 550, 20, kIdWindowed);
     SendMessageW(windowed, BM_SETCHECK, BST_CHECKED, 0);
@@ -5148,30 +5248,63 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
                         L"own art. Ctrl+F10 in a mission switches back to the original look.";
     } else {
         textures_label = L"Upscaled textures (about 8.5 GB; downloaded when missing)";
-        textures_text = L"Sharper 'Mech, terrain and building textures, upscaled from the game's "
-                        L"own art. They are not next to this installer, so each file is "
-                        L"downloaded from the release host; a first install needs about 8.5 GB "
-                        L"of traffic, an update only what changed. Ctrl+F10 in a mission "
-                        L"switches back to the original look.";
+        textures_text = L"Sharper 'Mech, terrain and building textures. Updates download only "
+                        L"missing or changed files. Ctrl+F10 in a mission restores the original look.";
     }
     g_textures = Child(L"BUTTON", textures_label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, 30, 492,
                        550, 20, kIdTextures);
     SendMessageW(g_textures, BM_SETCHECK, initial_textures ? BST_CHECKED : BST_UNCHECKED, 0);
     Child(L"STATIC", textures_text.c_str(), 0, 50, 513, 530, 48, 0);
+    g_portraits = Child(L"BUTTON", L"Remastered pilot portraits (requires upscaled textures)",
+                        WS_TABSTOP | BS_AUTOCHECKBOX, 30, 562, 550, 20, kIdPortraits);
+    Child(L"STATIC", L"Uncheck to use the original portraits for all 22 lancemates, Castle and Spectre.",
+          0, 50, 583, 530, 20, 0);
 
     g_log = Child(L"EDIT", L"",
-                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 578,
+                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 624,
                   580, 114, kIdLog, g_mono);
-    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 704, 96, 30, kIdPlay);
-    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 704, 96, 30,
+    g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 750, 96, 30, kIdPlay);
+    g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 750, 96, 30,
                       kIdInstall);
     g_uninstall =
-        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 704, 96, 30, kIdUninstall);
-    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 704, 96, 30, kIdClose);
+        Child(L"BUTTON", L"Uninstall", WS_TABSTOP | BS_PUSHBUTTON, 394, 750, 96, 30, kIdUninstall);
+    Child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 500, 750, 96, 30, kIdClose);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
+        case WM_GETMINMAXINFO: {
+            auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+            limits->ptMinTrackSize = {g_min_width, S(200)};
+            return 0;
+        }
+        case WM_SIZE:
+            if (wparam != SIZE_MINIMIZED) {
+                LayoutForm(hwnd);
+            }
+            return 0;
+        case WM_VSCROLL:
+            if (!lparam) {
+                ScrollForm(hwnd, LOWORD(wparam));
+                return 0;
+            }
+            break;
+        case WM_MOUSEWHEEL: {
+            static int remainder = 0;
+            remainder += GET_WHEEL_DELTA_WPARAM(wparam);
+            const int ticks = remainder / WHEEL_DELTA;
+            remainder %= WHEEL_DELTA;
+            if (ticks) {
+                UINT lines = 3;
+                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                const int step = lines == WHEEL_PAGESCROLL ? client.bottom
+                                  : (std::min<int>)(client.bottom, S(20) * lines);
+                LayoutForm(hwnd, -ticks * step);
+            }
+            return 0;
+        }
         case WM_NOTIFY: {
             const auto* header = reinterpret_cast<const NMHDR*>(lparam);
             if (header->idFrom == kIdGameDownload &&
@@ -5186,6 +5319,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         case WM_COMMAND:
             switch (LOWORD(wparam)) {
+                case kIdTextures:
+                    if (HIWORD(wparam) == BN_CLICKED) {
+                        UpdatePortraitAvailability();
+                    }
+                    return 0;
                 case kIdBrowse:
                     Browse();
                     return 0;
@@ -5264,6 +5402,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     int solaris = -1;
     int movies = -1;
     int textures = -1;
+    int portraits = -1;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; argv && i < argc; ++i) {
@@ -5285,6 +5424,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             textures = 1;
         } else if (_wcsicmp(argv[i], L"--no-hd-textures") == 0) {
             textures = 0;
+        } else if (_wcsicmp(argv[i], L"--pilot-portraits") == 0) {
+            portraits = 1;
+        } else if (_wcsicmp(argv[i], L"--no-pilot-portraits") == 0) {
+            portraits = 0;
         } else if (_wcsicmp(argv[i], L"--no-download") == 0) {
             gui::g_no_download = true;
         } else if (_wcsicmp(argv[i], L"--manifest-url") == 0 && i + 1 < argc) {
@@ -5344,19 +5487,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"MW4ModernizationPatchSetup";
     RegisterClassExW(&wc);
 
-    RECT rect = {0, 0, gui::S(612), gui::S(750)};
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT work = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    RECT rect = {0, 0, gui::S(gui::kFormWidth), gui::S(gui::kFormHeight)};
+    const DWORD style = WS_OVERLAPPEDWINDOW;
     AdjustWindowRect(&rect, style, FALSE);
-    const int width = rect.right - rect.left;
-    const int height = rect.bottom - rect.top;
+    const int height = (std::min)(rect.bottom - rect.top, work.bottom - work.top);
+    // Keep the original controls wide enough even when the scrollbar appears.
+    const int width = rect.right - rect.left + GetSystemMetrics(SM_CXVSCROLL);
+    gui::g_min_width = width;
     gui::g_wnd = CreateWindowExW(0, wc.lpszClassName, L"MechWarrior 4 Mercenaries Modernization Patch",
-                                 style, (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
-                                 (GetSystemMetrics(SM_CYSCREEN) - height) / 2, width, height,
+                                 style, work.left + (work.right - work.left - width) / 2,
+                                 work.top + (work.bottom - work.top - height) / 2, width, height,
                                  nullptr, nullptr, instance, nullptr);
     g_output_sink = gui::Sink;
     gui::CreateControls(dir, mw5, company, movies != 0, textures != 0);
+    gui::LayoutForm(gui::g_wnd);
     gui::UpdateState();
     // Explicit choices on an administrator restart override the installed setting.
+    SendMessageW(gui::g_textures, BM_SETCHECK, textures ? BST_CHECKED : BST_UNCHECKED, 0);
+    const bool show_portraits = portraits >= 0 ? portraits != 0
+                                              : !gui::g_installed || PilotPortraitsEnabled(dir);
+    SendMessageW(gui::g_portraits, BM_SETCHECK, show_portraits ? BST_CHECKED : BST_UNCHECKED, 0);
+    gui::UpdatePortraitAvailability();
     if (solaris >= 0) {
         SendMessageW(gui::g_solaris, BM_SETCHECK, solaris ? BST_CHECKED : BST_UNCHECKED, 0);
     }
@@ -5365,9 +5518,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.hwnd != gui::g_log &&
+            (msg.wParam == VK_PRIOR || msg.wParam == VK_NEXT)) {
+            gui::ScrollForm(gui::g_wnd, msg.wParam == VK_PRIOR ? SB_PAGEUP : SB_PAGEDOWN);
+            continue;
+        }
         if (!IsDialogMessageW(gui::g_wnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        } else if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
+            gui::ShowFocusedControl();
         }
     }
     CoUninitialize();
@@ -5424,6 +5584,7 @@ int wmain(int argc, wchar_t** argv) {
     int solaris = -1;
     int movies = -1;
     int textures = -1;
+    int portraits = -1;
     bool no_download = false;
     std::wstring manifest_url = kManifestUrl;
 
@@ -5451,6 +5612,10 @@ int wmain(int argc, wchar_t** argv) {
             textures = 1;
         } else if (arg == L"--no-hd-textures") {
             textures = 0;
+        } else if (arg == L"--pilot-portraits") {
+            portraits = 1;
+        } else if (arg == L"--no-pilot-portraits") {
+            portraits = 0;
         } else if (arg == L"--no-download") {
             no_download = true;
         } else if (arg == L"--manifest-url" && i + 1 < argc) {
@@ -5478,7 +5643,7 @@ int wmain(int argc, wchar_t** argv) {
     install = NormalizePath(install);
 
     if (command == L"install") {
-        int result = CommandInstall(install, assumeYes, mw5, company, solaris, movies, textures,
+        int result = CommandInstall(install, assumeYes, mw5, company, solaris, movies, textures, portraits,
                                      no_download, manifest_url);
         CoUninitialize();
         return result;

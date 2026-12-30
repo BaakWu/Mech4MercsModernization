@@ -251,7 +251,7 @@ void FromBgra(const DDPIXELFORMAT& format, const BYTE* src, int src_pitch, int w
 // hdtex_pack.cpp: upscaled textures (issue #69).
 namespace mw4hdtex {
 // menu_icons.cpp: matches are independent of the current Ctrl+F10 state.
-void LoadMenuIcons(const wchar_t* path);
+void LoadMenuIcons(const wchar_t* path, bool pilot_portraits);
 bool MenuIconsLoaded();
 void FindMenuIcons(mw4d3d11::GpuTexture* t, const void* pixels, UINT pitch, UINT width, UINT height,
                    LONG offset_x = 0, LONG offset_y = 0);

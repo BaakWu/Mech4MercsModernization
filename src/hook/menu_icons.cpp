@@ -32,6 +32,23 @@ struct DeploymentAlias {
 constexpr DeploymentAlias kDeployment[] = {
 #include "deployment_signatures.inc"
 };
+// 'Mechs also use 48x48 cells. Match the full original image, never the
+// dimensions alone or the entry's position in the installed MIC2 pack.
+bool PilotPortrait(const Entry& e) {
+    if (e.w != 48 || e.h != 48) return false;
+    for (const auto& alias : kDeployment) {
+        if (e.hashes[47] == alias.pack_hash) return true;
+    }
+    // Spectre and Castle each have one A4R4G4B4 and two RGB565 signatures.
+    constexpr uint64_t command[] = {
+        0x26bb260a71f1779cull, 0xa2efc70dc8620f90ull, 0x3b75966b740a52ffull,
+        0x5ef2ed3b90773aeaull, 0x5a53e1ddad681c6full, 0x50e582707f701bdcull,
+    };
+    for (uint64_t hash : command) {
+        if (e.hashes[47] == hash) return true;
+    }
+    return false;
+}
 struct Candidate {
     UINT index;
     uint64_t frame_hash;  // zero for a normal MIC2 candidate
@@ -133,7 +150,7 @@ ID3D11ShaderResourceView* LoadView(ID3D11Device* device, UINT index) {
 }
 }  // namespace
 
-void LoadMenuIcons(const wchar_t* file) {
+void LoadMenuIcons(const wchar_t* file, bool pilot_portraits) {
     FILE* f = nullptr;
     if (_wfopen_s(&f, file, L"rb")) return;
     UINT header[2]{};
@@ -164,6 +181,8 @@ void LoadMenuIcons(const wchar_t* file) {
     possible.reset();
     for (UINT i = 0; i < entries.size(); ++i) {
         const Entry& e = entries[i];
+        // Skip both list matches (including clipped rows) and deployment aliases.
+        if (!pilot_portraits && PilotPortrait(e)) continue;
         if (e.w == 48 && e.h == 48) {
             for (const auto& alias : kDeployment) {
                 if (e.hashes[47] != alias.pack_hash) continue;
@@ -174,7 +193,8 @@ void LoadMenuIcons(const wchar_t* file) {
         tags.emplace(e.tag, Candidate{i, 0});
         possible.set(Bucket(entries[i].tag));
     }
-    mw4ddraw::Log("menu: %zu thumbnail signatures loaded\n", entries.size());
+    mw4ddraw::Log("menu: %zu thumbnail signatures loaded, pilot portraits %s\n",
+                  entries.size(), pilot_portraits ? "on" : "off");
 }
 
 bool MenuIconsLoaded() { return !entries.empty(); }
