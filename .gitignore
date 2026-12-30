@@ -63,3 +63,18 @@ __pycache__/
 
 # Pilot saves copied out of a test install: game data, never committed
 /Pilots/
+
+# ---------------------------------------------------------------------------
+# Credentials and local tool configuration: never commit
+# ---------------------------------------------------------------------------
+# Publishing (tools/Publish-Mw4Release.ps1) reads its R2 keys from a local
+# rclone config; keep any such file outside this repo (the usual place is
+# %APPDATA%\rclone\rclone.conf).
+rclone.conf
+*.rclone.conf
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*credentials*.json
