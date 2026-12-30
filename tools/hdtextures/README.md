@@ -65,9 +65,13 @@ pack. The existing v4-only command still builds the original file.
 python tools\hdtextures\menu_pack.py "<game dir>\RESOURCE\props.mw4" artifacts\menu189-icons\remastered-preview-v4 "<pack>\menu-icons.bin" --command-portraits artifacts\menu189-icons\command-portraits-v3\selection
 ```
 
-The approved third revision (2026-12-25) produces 274 distinct images
-with 278 signatures. Its menu-icons.bin SHA-256 is
-`a25770afd63fbcf561709d1dae3be495f9abbea336f4e0c24797d4195fc2e0ec`.
+The approved 2026-12-26 revision (with the corrected Spectre and Castle
+command portraits) produces 274 distinct images with 278 signatures. Its
+menu-icons.bin SHA-256 is
+`3ba2f452ad1937863c52986489845392b83b04f3648462cb5d164f20c202ca13`.
+This supersedes the earlier 2026-12-25 build
+(`a25770afd63fbcf561709d1dae3be495f9abbea336f4e0c24797d4195fc2e0ec`),
+whose Spectre and Castle portraits were wrong.
 
 ### Texture pack build
 
