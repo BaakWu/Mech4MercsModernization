@@ -380,6 +380,16 @@ are unchanged; only the picture comes from the HD file. How:
   under the lock so a whole-frame copy never blocks the render thread;
   allocation failures keep the original movie. Closed players release their
   GPU layer textures on the render thread.
+- **Wine and Proton (3.4.1-beta.2 candidate).** The beta 1 Wine report
+  showed a write fault in MSVPROC at +0x96C64 while opening the three
+  main-menu movie loops. On Wine the reader requests NV12 at the encoded
+  size without enabling advanced video processing. The worker converts
+  the frame to BGRX at the displayed size, validating plane lengths and
+  supporting packed and padded rows. If the reader refuses NV12 or a frame
+  is invalid the original movie stays visible. The log entry
+  `hd movie: native NV12` identifies this path. Windows continues to
+  request scaled RGB32. No new game patch sites were added. The separate
+  read fault at 0x3C in two other runs remains unexplained.
 - **Present.** A movie is shown only in the frames GameOS drew it. One drawn
   over the whole picture (intros, campaign) replaces the scale; with
   Direct3D 11 it is drawn as a direct GPU overlay (no render-target readback

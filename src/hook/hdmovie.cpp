@@ -184,15 +184,81 @@ bool HdPathFor(const wchar_t* movie, wchar_t* out) {
     return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Opens the reader for |file| at |w| x |h| RGB32 (resized by Media
-// Foundation's video processor).
-IMFSourceReader* OpenReader(const wchar_t* file, int w, int h) {
+// Avoid the advanced RGB32 conversion path implicated in Wine msvproc
+// crashes during menu playback. Ask only for decoder-native NV12. The
+// original GameOS picture remains visible if this format is unavailable.
+struct Nv12Layout {
+    UINT32 width = 0, height = 0, stride = 0;
+
+    bool Read(IMFSourceReader* reader) {
+        IMFMediaType* type = nullptr;
+        const auto stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+        if (FAILED(reader->GetCurrentMediaType(stream, &type)))
+            return false;
+        GUID subtype{};
+        const bool ok = SUCCEEDED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) &&
+                        subtype == MFVideoFormat_NV12 &&
+                        SUCCEEDED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height));
+        if (FAILED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) stride = width;
+        type->Release();
+        return ok && width && height && !((width | height) & 1) && width <= 8192 &&
+               height <= 8192 && stride >= width && stride <= 16384 &&
+               static_cast<uint64_t>(stride) * height * 3 / 2 <= kMaxFrameBytes;
+    }
+
+    // The release MP4s use limited-range 4:2:0. Resize luma bilinearly,
+    // taking chroma from the nearest 2x2 cell. Output is top-down BGRX at
+    // exactly the dimensions expected by both existing compositors.
+    bool Convert(const BYTE* src, size_t length, BYTE* dst, int w, int h) const {
+        if (!src || !dst || !width || !height || w < 1 || h < 1 || w > 8192 || h > 8192)
+            return false;
+        const size_t rows = height + height / 2;
+        const size_t pitch = length == width * rows ? width : stride;
+        if (length != pitch * rows) return false;
+        const BYTE* uv = src + pitch * height;
+        auto limit = [](int c) -> BYTE {
+            return static_cast<BYTE>(c < 0 ? 0 : c > 255 ? 255 : c);
+        };
+        // Pixel centres in 8-bit fixed point, clamped at both edges.
+        auto coord = [](int i, int from, int to) {
+            int p = static_cast<int>((2LL * i + 1) * from * 128 / to) - 128;
+            const int last = (from - 1) * 256;
+            return p < 0 ? 0 : p > last ? last : p;
+        };
+        int xmap[8192];
+        for (int x = 0; x < w; ++x) xmap[x] = coord(x, width, w);
+        for (int y = 0; y < h; ++y) {
+            const int sy = coord(y, height, h);
+            const BYTE* top = src + (sy >> 8) * pitch;
+            const BYTE* bottom = (sy >> 8) + 1 < static_cast<int>(height) ? top + pitch : top;
+            const BYTE* chroma = uv + ((sy + 128) >> 9) * pitch;
+            const int fy = sy & 255;
+            for (int x = 0; x < w; ++x) {
+                const int sx = xmap[x], fx = sx & 255, left = sx >> 8;
+                const int right = left + (fx != 0);
+                const int a = top[left] * (256 - fx) + top[right] * fx;
+                const int b = bottom[left] * (256 - fx) + bottom[right] * fx;
+                const int luma = (a * (256 - fy) + b * fy + 32768) >> 16;
+                const int pair = ((sx + 128) >> 9) * 2;
+                const int u = chroma[pair] - 128, v = chroma[pair + 1] - 128;
+                const int c = (luma - 16) * 298 + 128;
+                *dst++ = limit((c + 516 * u) >> 8);
+                *dst++ = limit((c - 100 * u - 208 * v) >> 8);
+                *dst++ = limit((c + 409 * v) >> 8);
+                *dst++ = 255;
+            }
+        }
+        return true;
+    }
+};
+
+IMFSourceReader* OpenReader(const wchar_t* file, int w, int h, Nv12Layout* nv12) {
     IMFAttributes* attrs = nullptr;
     IMFSourceReader* reader = nullptr;
     if (FAILED(MFCreateAttributes(&attrs, 2))) {
         return nullptr;
     }
-    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+    if (!nv12) attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
     HRESULT hr = MFCreateSourceReaderFromURL(file, attrs, &reader);
     attrs->Release();
     if (FAILED(hr)) {
@@ -201,6 +267,24 @@ IMFSourceReader* OpenReader(const wchar_t* file, int w, int h) {
     }
     reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
     reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
+    if (nv12) {
+        IMFMediaType* type = nullptr;
+        hr = MFCreateMediaType(&type);
+        if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        if (SUCCEEDED(hr))
+            hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                                             nullptr, type);
+        if (type) type->Release();
+        if (FAILED(hr) || !nv12->Read(reader)) {
+            DdrawLog("hd movie: native NV12 unavailable (0x%08lX), using original\n", hr);
+            reader->Release();
+            return nullptr;
+        }
+        DdrawLog("hd movie: native NV12 %ux%u -> %dx%d (no advanced video processing)\n",
+                 nv12->width, nv12->height, w, h);
+        return reader;
+    }
     // The video processor keeps the picture's shape: asked for a box of
     // another shape it shrinks the picture and fills the rest with black
     // bars (MP3Loop: 1280x1984 into the 383x496 box the game stretches its
@@ -231,7 +315,10 @@ IMFSourceReader* OpenReader(const wchar_t* file, int w, int h) {
         native->Release();
     }
     IMFMediaType* type = nullptr;
-    MFCreateMediaType(&type);
+    if (FAILED(MFCreateMediaType(&type))) {
+        reader->Release();
+        return nullptr;
+    }
     type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     MFSetAttributeSize(type, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
@@ -262,6 +349,9 @@ DWORD WINAPI DecodeThread(LPVOID param) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     unsigned generation = ~0u;
     IMFSourceReader* reader = nullptr;
+    const bool wine =
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+    Nv12Layout layout;
     bool at_end = false;
     int w = 0, h = 0;
     int decoded = 0;
@@ -323,7 +413,7 @@ DWORD WINAPI DecodeThread(LPVOID param) {
             const LONGLONG start = Clock(p);
             scratch.reset();  // old buffers belong to the previous generation
             LeaveCriticalSection(&g_lock);
-            reader = OpenReader(file, w, h);
+            reader = OpenReader(file, w, h, wine ? &layout : nullptr);
             if (reader && start > 0) {
                 Seek(reader, start);
             }
@@ -400,8 +490,11 @@ DWORD WINAPI DecodeThread(LPVOID param) {
                                         0, nullptr, &flags, &time, &sample);
         QueryPerformanceCounter(&t1);
         bool stored = false;
+        bool bad_format = wine && (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR) ||
+                                  ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) &&
+                                   !layout.Read(reader)));
         const bool end_of_stream = FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM) || !sample;
-        if (SUCCEEDED(hr) && !(flags & MF_SOURCE_READERF_ENDOFSTREAM) && sample) {
+        if (!bad_format && !end_of_stream) {
             decode_ms += 1000.0 * (t1.QuadPart - t0.QuadPart) / freq.QuadPart;
             ++decoded;
             IMFMediaBuffer* buffer = nullptr;
@@ -415,19 +508,30 @@ DWORD WINAPI DecodeThread(LPVOID param) {
                     if (!scratch || scratch->bytes != frame_bytes || scratch.use_count() > 1) {
                         scratch = MakeFrameBuffer(frame_bytes);
                     }
-                    if (scratch && scratch->bytes == frame_bytes && length >= frame_bytes) {
-                        memcpy(scratch->data.get(), data, frame_bytes);
-                        stored = true;
+                    if (scratch && scratch->bytes == frame_bytes) {
+                        if (wine) {
+                            stored = layout.Convert(data, length, scratch->data.get(), w, h);
+                        } else if (length >= frame_bytes) {
+                            memcpy(scratch->data.get(), data, frame_bytes);
+                            stored = true;
+                        }
                     }
                     buffer->Unlock();
                 }
                 buffer->Release();
             }
         }
+        if (wine && !stored && !(flags & (MF_SOURCE_READERF_ENDOFSTREAM |
+                                         MF_SOURCE_READERF_STREAMTICK))) bad_format = true;
         if (sample) {
             sample->Release();
         }
         EnterCriticalSection(&g_lock);
+        if (bad_format && generation == p.generation) {
+            DdrawLog("hd movie: NV12 sample failed (0x%08lX), using original\n", hr);
+            p.failed = true;
+            break;
+        }
         if (end_of_stream) {
             at_end = true;  // keep the last frames until a seek (a loop)
         }
