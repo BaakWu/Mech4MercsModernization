@@ -22,6 +22,31 @@ failure in the log (exit code 4 in the CLI). This catches application control
 blocks such as Windows error 4551. The check does not resolve imported DLLs
 or exercise game startup.
 
+## Wine and Steam Deck beta (3.4.1-beta.1, #212)
+
+Run Setup through the **same Wine or Proton prefix as the game**. A prefix
+is the Windows environment that Wine creates for an application. A separate
+Steam shortcut for the installer can use a different prefix. Select the
+folder containing MW4Mercs.exe and the desired HD components as usual.
+
+Under Wine the installer uses the per-user LocalAppData texture cache,
+with a temporary directory fallback. Native elevated Windows installations
+still require an administrator-only cache. The log shows the cache location.
+Wine uses a built-in LZMS decoder even when cabinet.dll exports incomplete
+compression functions. Native Windows keeps its own decoder when available.
+Both paths verify the expanded size and SHA-256 against the same manifest.
+
+Setup adds missing dinput and ddraw values under the current user's
+`Software\Wine\AppDefaults\MW4Mercs.exe\DllOverrides` key in that prefix.
+It preserves existing overrides. Uninstall removes only unchanged values
+that Setup added. **Play** launches MW4Mercs.exe with `-window` in Wine.
+
+The portable decoder uses the LZMS subset of [wimlib](../src/patcher/wimlib/README.md).
+**Decoder licenses** displays the notices and rebuild instructions in the log.
+The Windows test forced this decoder for the 12,291 texture entries in the
+staged release, with all sizes and hashes matching. Wine, Proton and game
+launch on Steam Deck still need field testing.
+
 ## GUI installer
 
 Setup opens within the primary monitor's work area, leaving room for the
@@ -30,6 +55,15 @@ the window, use the vertical scrollbar, mouse wheel, or **Page Down** to
 reach **Install**. **Page Up** moves back toward the game folder. **Tab**
 and **Shift+Tab** bring the selected control into view. The installation
 log has its own scrollbar and expands when you enlarge the window.
+
+During a texture download, **Cancel textures** stops new work and lets
+pending network calls finish or time out. Setup restores any textures
+already changed by this run and finishes the other components. A new
+installation starts without HD textures. An update retains the previous
+texture set. The cache keeps downloaded files and partial transfers for
+the next attempt. To resume, select **Upscaled textures** and click
+**Update** in the same environment. A genuine verification failure still
+triggers rollback.
 
 The window contains the following controls.
 
@@ -270,7 +304,7 @@ installer:
   `textures\` mirror next to the Setup exe, the per-user texture cache
   (`%LOCALAPPDATA%\MW4MercsModernizationPatch\texcache`, or an
   administrator-only `%ProgramData%\MW4MercsModernizationPatch\texcache`
-  when elevated) left by a run that did not finish, or `textures/<sha>` on
+  when elevated on native Windows) left by a run that did not finish, or `textures/<sha>` on
   the host — fetched by up to 16 workers, each file checked against the
   manifest's SHA-256 before it is written. Single objects are capped at
   256 MB and download-allocation failures roll back cleanly,

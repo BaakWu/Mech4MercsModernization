@@ -44,7 +44,7 @@
 
 namespace {
 
-constexpr const wchar_t* kToolVersion = L"3.4.0";
+constexpr const wchar_t* kToolVersion = L"3.4.1-beta.1";
 constexpr const char* kExpectedExeSha256 =
     "72bbb1ba3e5e5e7dc7607ca403f3d9aca301d0b16814a6b577bda7ec5c922b41";
 constexpr const wchar_t* kGameExe = L"MW4Mercs.exe";
@@ -221,6 +221,10 @@ bool SafeFileComponent(const std::string& name) {
         }
     }
     return name.back() != ' ' && name.back() != '.';
+}
+
+bool RunningUnderWine() {
+    return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
 }
 
 bool IsProcessElevated() {
@@ -1055,18 +1059,11 @@ bool RestoreImagehlp(const std::wstring& install) {
     return MoveFileExW(aside.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 
-void Rollback(const std::wstring& install, const RollbackState& state) {
-    Print(L"Rolling back...\n");
+bool UndoTextures(const std::wstring& install, const std::vector<FileChange>& textures) {
     bool ok = true;
-    for (auto it = state.files.rbegin(); it != state.files.rend(); ++it) {
-        if (!it->Undo()) ok = false;
-    }
-    if (state.hdDirCreated) {
-        RemoveDirectoryW(Join(install, kHdDirName).c_str());  // only when empty
-    }
-    if (!state.textures.empty()) {
+    if (!textures.empty()) {
         std::vector<std::wstring> dirs;
-        for (const FileChange& change : state.textures) {
+        for (const FileChange& change : textures) {
             if (!change.Undo()) ok = false;
             const size_t slash = change.target.find_last_of(L'\\');
             if (slash != std::wstring::npos) {
@@ -1084,6 +1081,19 @@ void Rollback(const std::wstring& install, const RollbackState& state) {
             RemoveDirectoryW(Join(install, top).c_str());
         }
     }
+    return ok;
+}
+
+void Rollback(const std::wstring& install, const RollbackState& state) {
+    Print(L"Rolling back...\n");
+    bool ok = true;
+    for (auto it = state.files.rbegin(); it != state.files.rend(); ++it) {
+        if (!it->Undo()) ok = false;
+    }
+    if (state.hdDirCreated) {
+        RemoveDirectoryW(Join(install, kHdDirName).c_str());  // only when empty
+    }
+    if (!UndoTextures(install, state.textures)) ok = false;
     if (state.imagehlpSetAside && !RestoreImagehlp(install)) {
         PrintError(L"error: could not restore %ls from %ls\n", kImagehlpName, kImagehlpAside);
         ok = false;
@@ -1604,6 +1614,21 @@ std::wstring UrlBase(const std::wstring& url) {
     return slash == std::wstring::npos ? url : url.substr(0, slash + 1);
 }
 
+// Only one install can run in the UI. The last worker and the Cancel
+// button race for the same state, so an accepted cancel always takes effect.
+enum class TexturePhase { Idle, Active, Cancelling };
+std::atomic<TexturePhase> g_texturePhase{TexturePhase::Idle};
+void (*g_textureNotify)(bool active) = nullptr;
+
+bool CancelTextures() {
+    auto active = TexturePhase::Active;
+    return g_texturePhase.compare_exchange_strong(active, TexturePhase::Cancelling);
+}
+
+bool CancellingTextures() {
+    return g_texturePhase.load() == TexturePhase::Cancelling;
+}
+
 // One GET, with a Range header when `from` is not 0. `status` is 206 when
 // the server resumes at `from` and 200 when it sends the whole file again.
 struct HttpGet {
@@ -1635,12 +1660,18 @@ bool HttpBegin(const Url& url, uint64_t from, HttpGet* out) {
     // systems simply reject.
     const DWORD proxy_modes[] = {WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 4};
     for (DWORD mode : proxy_modes) {
+        if (CancellingTextures()) return false;
         out->session = WinHttpOpen(L"mw4patch", mode, WINHTTP_NO_PROXY_NAME,
                                    WINHTTP_NO_PROXY_BYPASS, 0);
         if (!out->session) {
             continue;
         }
-        WinHttpSetTimeouts(out->session, 10000, 10000, 30000, 60000);
+        // Synchronous handles must be closed by their owner. Bound stalls
+        // between cancel checks without imposing a whole-download deadline.
+        if (g_texturePhase.load() != TexturePhase::Idle)
+            WinHttpSetTimeouts(out->session, 5000, 5000, 8000, 8000);
+        else
+            WinHttpSetTimeouts(out->session, 10000, 10000, 30000, 60000);
         out->connect = WinHttpConnect(out->session, url.host.c_str(), url.port, 0);
         if (out->connect) {
             out->request = WinHttpOpenRequest(out->connect, L"GET", url.path.c_str(), nullptr,
@@ -1655,7 +1686,7 @@ bool HttpBegin(const Url& url, uint64_t from, HttpGet* out) {
             }
             if (WinHttpSendRequest(out->request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(out->request, nullptr)) {
+                !CancellingTextures() && WinHttpReceiveResponse(out->request, nullptr)) {
                 DWORD status = 0;
                 DWORD size = sizeof(status);
                 if (!WinHttpQueryHeaders(out->request,
@@ -1708,6 +1739,7 @@ uint64_t HttpStreamToFile(HttpGet* get, HANDLE file, uint64_t total, uint64_t re
     DWORD shown = 100;  // the last percentage printed
     for (;;) {
         DWORD available = 0;
+        if (CancellingTextures()) return done;
         if (!WinHttpQueryDataAvailable(get->request, &available)) {
             get->error = L"the download of " + name + L" was interrupted";
             break;
@@ -1716,6 +1748,7 @@ uint64_t HttpStreamToFile(HttpGet* get, HANDLE file, uint64_t total, uint64_t re
             break;  // complete
         }
         while (available) {
+            if (CancellingTextures()) return done;
             const DWORD want = available < buffer.size() ? available
                                                          : static_cast<DWORD>(buffer.size());
             DWORD read = 0;
@@ -1781,7 +1814,7 @@ bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& 
     std::wstring fail;
     bool restarted = false;
     int attempts_left = 3;
-    while (attempts_left-- > 0) {
+    while (attempts_left-- > 0 && !CancellingTextures()) {
         HANDLE file = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
                                    FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
@@ -1855,6 +1888,7 @@ bool HttpFetchFile(const Url& url, const std::wstring& dir, const std::wstring& 
         LARGE_INTEGER actual{};
         const bool have_actual_size = GetFileSizeEx(file, &actual);
         CloseHandle(file);
+        if (CancellingTextures()) return false;  // preserve the partial file
         if (get.too_large) {
             DeleteFileW(part.c_str());
             *error = get.error;
@@ -2004,7 +2038,9 @@ bool LockDirectoryToAdmins(const std::wstring& dir) {
 // folder: non-elevated installs use LocalAppData; elevated installs use an
 // administrator-only ProgramData directory.
 std::wstring TextureCachePath() {
-    if (IsProcessElevated()) {
+    // Wine prefixes can advertise elevation without Windows ACL semantics.
+    // Never relax the administrator-only cache on native Windows.
+    if (!RunningUnderWine() && IsProcessElevated()) {
         wchar_t base[MAX_PATH] = {};
         if (!GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH) || !base[0]) {
             if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA | CSIDL_FLAG_CREATE, nullptr, 0,
@@ -2022,19 +2058,23 @@ std::wstring TextureCachePath() {
         }
         return cache;
     }
-    wchar_t local[MAX_PATH] = {};
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, nullptr, 0,
-                                local)) || !local[0]) {
-        if (!GetTempPathW(MAX_PATH, local)) {
+    auto userCache = [](const wchar_t* base) {
+        const auto app = Join(std::wstring(base), L"MW4MercsModernizationPatch");
+        const auto cache = Join(app, L"texcache");
+        if (!EnsurePlainDirectory(app) || !EnsurePlainDirectory(cache)) {
+            PrintError(L"Texture cache unavailable at %ls (error %lu)\n", cache.c_str(), GetLastError());
             return std::wstring();
         }
+        return cache;
+    };
+    wchar_t local[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE,
+                                   nullptr, 0, local)) && local[0]) {
+        auto cache = userCache(local);
+        if (!cache.empty()) return cache;
     }
-    const std::wstring app = Join(std::wstring(local), L"MW4MercsModernizationPatch");
-    if (!EnsurePlainDirectory(app)) {
-        return std::wstring();
-    }
-    const std::wstring cache = Join(app, L"texcache");
-    return EnsurePlainDirectory(cache) ? cache : std::wstring();
+    const DWORD len = GetTempPathW(MAX_PATH, local);
+    return len && len < MAX_PATH ? userCache(local) : std::wstring();
 }
 
 // ---------------------------------------------------------------------------
@@ -2314,9 +2354,61 @@ TexPlan PlanTextureFiles(const std::wstring& install, const Manifest::Textures& 
     return plan;
 }
 
-// The file an object holds (decompressed). `decompressor` is the calling
-// thread's; every object is hash-checked when it is installed.
-bool ReadTexObject(const std::wstring& path, void* decompressor, std::vector<BYTE>* content) {
+extern "C" int mw4_lzms_block(void**, const void*, size_t, void*, size_t);
+extern "C" void mw4_lzms_free(void*);
+
+// Cabinet's buffer format wraps a sequence of raw LZMS blocks. Wine can
+// export CreateDecompressor and report success without returning a handle.
+class TextureDecoder {
+    void* native = nullptr;
+    void* portable = nullptr;
+
+public:
+    explicit TextureDecoder(bool useNative) {
+        if (useNative && Cabinet().ok) {
+            void* handle = nullptr;
+            if (Cabinet().CreateDecompressor(kLzms, nullptr, &handle)) native = handle;
+        }
+    }
+    TextureDecoder(const TextureDecoder&) = delete;
+    TextureDecoder& operator=(const TextureDecoder&) = delete;
+    ~TextureDecoder() {
+        if (native) Cabinet().CloseDecompressor(native);
+        mw4_lzms_free(portable);
+    }
+
+    bool Decode(const BYTE* src, size_t bytes, BYTE* dst, size_t size) {
+        if (native) {
+            SIZE_T got = 0;
+            return Cabinet().Decompress(native, src, bytes, dst, size, &got) && got == size;
+        }
+        if (bytes < 24 || GetLe<uint32_t>(src) != 0xc0e5510a ||
+            GetLe<uint16_t>(src + 4) != 24 || src[7] != kLzms ||
+            GetLe<uint64_t>(src + 8) != size) return false;
+        const uint64_t block = GetLe<uint64_t>(src + 16);
+        if (!block || block > kMaxTexInstalledBytes) return false;
+        size_t pos = 24;
+        while (size) {
+            if (bytes - pos < 4) return false;
+            const size_t encoded = GetLe<uint32_t>(src + pos);
+            pos += 4;
+            const size_t decoded = (std::min)(size, static_cast<size_t>(block));
+            if (!encoded || encoded > bytes - pos || encoded > decoded) return false;
+            if (encoded == decoded) {
+                memcpy(dst, src + pos, decoded);
+            } else if (mw4_lzms_block(&portable, src + pos, encoded, dst, decoded) != 0) {
+                return false;
+            }
+            pos += encoded;
+            dst += decoded;
+            size -= decoded;
+        }
+        return pos == bytes;
+    }
+};
+
+bool ReadTexObject(const std::wstring& path, TextureDecoder& decoder, std::vector<BYTE>* content,
+                   uint64_t expected) {
     WIN32_FILE_ATTRIBUTE_DATA attrs{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrs)) {
         return false;
@@ -2332,6 +2424,7 @@ bool ReadTexObject(const std::wstring& path, void* decompressor, std::vector<BYT
     }
     const uint32_t kind = GetLe<uint32_t>(data.data() + 8);
     const uint64_t size = GetLe<uint64_t>(data.data() + 12);
+    if (size != expected) return false;
     const BYTE* payload = data.data() + kTexObjHeaderSize;
     const size_t payload_size = data.size() - kTexObjHeaderSize;
     if (kind == 0) {
@@ -2344,15 +2437,8 @@ bool ReadTexObject(const std::wstring& path, void* decompressor, std::vector<BYT
     if (kind != 1 || size == 0 || size > kMaxTexInstalledBytes) {
         return false;
     }
-    const CabinetApi& cab = Cabinet();
-    if (!cab.ok || !decompressor) {
-        return false;
-    }
     content->resize(static_cast<size_t>(size));
-    SIZE_T got = 0;
-    return cab.Decompress(decompressor, payload, payload_size, content->data(), content->size(),
-                           &got) &&
-           got == content->size();
+    return decoder.Decode(payload, payload_size, content->data(), content->size());
 }
 
 // After a successful install the fetched objects are not needed any more:
@@ -2380,7 +2466,9 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
                          const std::wstring& cache,
                          const Manifest::Textures& tex, const TexPlan& plan,
                          bool allow_download, const std::wstring& base,
-                         std::set<std::wstring>* keep, std::vector<FileChange>* changes) {
+                         std::set<std::wstring>* keep, std::vector<FileChange>* changes,
+                         bool* cancelled = nullptr) {
+    if (cancelled) *cancelled = false;
     const bool will_download = allow_download && !plan.fetch.empty() &&
                                plan.mirror < plan.fetch.size();
     if (will_download && cache.empty()) {
@@ -2397,6 +2485,7 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
         return false;
     }
     if (will_download) {
+        Print(L"Texture cache: %ls\n", cache.c_str());
         // The compressed cache objects are at most as large as the files they
         // become; checking the installed byte total is a safe upper bound.
         const uint64_t cache_need =
@@ -2426,11 +2515,8 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
             return false;
         }
     }
-    const CabinetApi& cab = Cabinet();
-    if (!cab.ok) {
-        PrintError(L"error: the textures need Windows 8 or later (cabinet.dll compression)\n");
-        return false;
-    }
+    const bool useNative = !RunningUnderWine() && Cabinet().ok;
+    if (!useNative) Print(L"Textures: using the built-in LZMS decoder (wimlib)\n");
     const std::wstring mirror = Join(exe_dir, kTexMirrorDir);
     if (will_download && !EnsurePlainDirectory(cache)) {
         PrintError(L"error: could not prepare the texture download cache\n");
@@ -2466,11 +2552,11 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
         fetch_cv.notify_all();
     };
 
-    auto LoadObject = [&](const TexFile& f, void* decompressor, std::vector<BYTE>* content) {
+    auto LoadObject = [&](const TexFile& f, TextureDecoder& decoder, std::vector<BYTE>* content) {
         const std::wstring name = Utf8ToWide(f.sha256);
         auto VerifyObject = [&](const std::wstring& path) {
             BYTE digest[32] = {};
-            return ReadTexObject(path, decompressor, content) && content->size() == f.size &&
+            return ReadTexObject(path, decoder, content, f.size) && content->size() == f.size &&
                    Sha256Digest(content->data(), content->size(), digest) &&
                    HexEncode(digest, 32) == f.sha256;
         };
@@ -2525,20 +2611,16 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
         plan.fetch.empty() ? 1u : (std::min)(16u, std::thread::hardware_concurrency());
     const unsigned count = (std::max)(1u, workers_wanted);
     auto worker = [&]() {
-        void* decompressor = nullptr;
-        if (!cab.CreateDecompressor(kLzms, nullptr, &decompressor)) {
-            AbortFetch(L"could not start Windows' LZMS decompressor");
-            return;
-        }
+        TextureDecoder decoder(useNative);
         std::vector<BYTE> content;
         try {
             for (;;) {
                 const size_t i = next++;
-                if (i >= plan.fetch.size() || failed.load()) {
+                if (i >= plan.fetch.size() || failed.load() || CancellingTextures()) {
                     break;
                 }
                 const TexFile& f = tex.files[plan.fetch[i]];
-                if (!LoadObject(f, decompressor, &content)) break;
+                if (!LoadObject(f, decoder, &content) || CancellingTextures()) break;
                 const std::wstring target = Join(install, TexRelative(f.path));
                 const std::wstring temp = target + L".mw4patch-new";
                 if (!EnsureParentDirs(install, target) ||
@@ -2556,8 +2638,12 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
         } catch (...) {
             AbortFetch(L"unexpected error while installing the upscaled textures");
         }
-        cab.CloseDecompressor(decompressor);
     };
+    const bool canCancel = cancelled && will_download;
+    if (canCancel) {
+        g_texturePhase.store(TexturePhase::Active);
+        if (g_textureNotify) g_textureNotify(true);
+    }
     std::vector<std::thread> workers;
     try {
         workers.reserve(count);
@@ -2576,7 +2662,11 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
     const uint32_t step = (std::max)(1u, total / 100);
     uint32_t shown = 0;
     while (done_files.load() < total && !failed.load()) {
-        Sleep(250);
+        Sleep(100);
+        if (CancellingTextures()) {
+            AbortFetch(L"cancelled");
+            break;
+        }
         const uint32_t done = done_files.load();
         if (done > shown && (shown == 0 || done >= shown + step)) {
             shown = done;
@@ -2586,6 +2676,11 @@ bool InstallTextureFiles(const std::wstring& install, const std::wstring& exe_di
     }
     for (std::thread& t : workers) {
         t.join();
+    }
+    if (canCancel) {
+        *cancelled = g_texturePhase.exchange(TexturePhase::Idle) == TexturePhase::Cancelling;
+        if (g_textureNotify) g_textureNotify(false);
+        if (*cancelled) return false;
     }
     if (failed.load()) {
         PrintError(L"error: %ls\n", error.c_str());
@@ -3466,6 +3561,65 @@ struct StagedHook {
     }
 };
 
+// A Wine prefix can contain other games. Only fill missing per-application
+// values, and only remove an unchanged value this install actually created.
+constexpr wchar_t kWineOverrides[] =
+    L"Software\\Wine\\AppDefaults\\MW4Mercs.exe\\DllOverrides";
+constexpr wchar_t kWineOrder[] = L"native,builtin";
+
+bool OwnWineOrder(HKEY key, const wchar_t* dll) {
+    wchar_t order[32] = {};
+    DWORD type = 0, bytes = sizeof(order);
+    return RegQueryValueExW(key, dll, nullptr, &type, reinterpret_cast<BYTE*>(order), &bytes)
+               == ERROR_SUCCESS &&
+           type == REG_SZ && bytes == sizeof(kWineOrder) &&
+           !memcmp(order, kWineOrder, sizeof(kWineOrder));
+}
+
+using Settings = std::map<std::string, std::string>;
+
+void RemoveWineOverrides(const Settings& owned) {
+    if (!RunningUnderWine() || owned.empty()) return;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kWineOverrides, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
+                      &key) != ERROR_SUCCESS) return;
+    for (const wchar_t* dll : {L"dinput", L"ddraw"}) {
+        auto item = owned.find("wine." + WideToUtf8(dll));
+        if (item != owned.end() && item->second == "1" && OwnWineOrder(key, dll) &&
+            RegDeleteValueW(key, dll) != ERROR_SUCCESS)
+            PrintError(L"warning: could not remove the Wine override for %ls\n", dll);
+    }
+    RegCloseKey(key);
+}
+
+void ConfigureWineOverrides(const Settings& previous, Settings& record, Settings& added) {
+    if (!RunningUnderWine()) return;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kWineOverrides, 0, nullptr, 0,
+                        KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        PrintError(L"warning: could not configure Wine DLL loading for MW4Mercs.exe\n");
+        return;
+    }
+    for (const wchar_t* dll : {L"dinput", L"ddraw"}) {
+        const std::string name = "wine." + WideToUtf8(dll);
+        const auto old = previous.find(name);
+        if (RegQueryValueExW(key, dll, nullptr, nullptr, nullptr, nullptr) == ERROR_FILE_NOT_FOUND) {
+            if (RegSetValueExW(key, dll, 0, REG_SZ, reinterpret_cast<const BYTE*>(kWineOrder),
+                               sizeof(kWineOrder)) == ERROR_SUCCESS) {
+                record[name] = added[name] = "1";
+                Print(L"Wine: configured %ls for MW4Mercs.exe\n", dll);
+            } else {
+                PrintError(L"warning: could not configure %ls for MW4Mercs.exe\n", dll);
+            }
+        } else if (old != previous.end() && old->second == "1" && OwnWineOrder(key, dll)) {
+            record[name] = "1";
+        } else {
+            Print(L"Wine: leaving existing %ls override unchanged\n", dll);
+        }
+    }
+    RegCloseKey(key);
+}
+
 int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, int company = -1,
                    int solaris = -1, int movies = -1, int textures = -1, int portraits = -1,
                    bool no_download = false,
@@ -3860,20 +4014,6 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
         }
     }
 
-    // With the bundles known, the textures line of mw4hook.ini is final.
-    const bool texturesOn = texAction == kTexInstall || texAction == kTexKeep;
-    {
-        std::string text(ini.begin(), ini.end());
-        SetIniValue(text, "graphics", "hd_textures", texturesOn ? "1" : "0");
-        const bool usePortraits = portraits >= 0 ? portraits != 0 : PilotPortraitsEnabled(install);
-        SetIniValue(text, "graphics", "pilot_portraits", usePortraits ? "1" : "0");
-        Print(L"Remastered pilot portraits: %ls\n", texturesOn && usePortraits ? L"on" : L"off");
-        ini.assign(text.begin(), text.end());
-    }
-    if (!Sha256Bytes(ini.data(), ini.size(), iniHash)) {
-        PrintError(L"error: could not hash the embedded payload\n");
-        return 1;
-    }
     if (texAction == kTexInstall) {
         Print(L"Upscaled textures: on (%u file(s), Ctrl+F10 in game)\n",
               TexManifest()->textures.count);
@@ -3955,14 +4095,6 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
 
     if (!drawHook.Install(state, ddrawPath)) {
         PrintError(L"error: could not install ddraw.dll\n");
-        Rollback(install, state);
-        return 1;
-    }
-
-    PendingFile iniFile;
-    if (!iniFile.Stage(iniPath, std::string(ini.begin(), ini.end())) ||
-        !iniFile.Install(state, iniPath)) {
-        PrintError(L"error: could not install mw4hook.ini\n");
         Rollback(install, state);
         return 1;
     }
@@ -4052,12 +4184,49 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
             return 1;
         }
         texCachePath = TextureCachePath();
+        bool cancelled = false;
         if (!InstallTextureFiles(install, exe_dir, texCachePath, texturesToInstall, texPlan,
                                  !no_download, UrlBase(manifest_url), &keepTextures,
-                                 &state.textures)) {
-            Rollback(install, state);
-            return 1;
+                                 &state.textures, &cancelled)) {
+            if (!cancelled) {
+                Rollback(install, state);
+                return 1;
+            }
+            // Leave the old list, hashes and digest intact on updates.
+            Print(L"Texture download cancelled. Restoring previous textures...\n");
+            const bool restored = UndoTextures(install, state.textures);
+            state.textures.clear();  // never undo a restored file twice
+            if (!restored) {
+                PrintError(L"error: texture restoration incomplete. Check the recovery paths above.\n");
+                Rollback(install, state);
+                return 1;
+            }
+            texAction = installedTextures == 1 ? kTexKeep : kTexNone;
+            Print(L"Cached downloads kept for the next update. Continuing installation.\n");
         }
+    }
+
+    // Finalize the config only once we know which textures are installed.
+    const bool texturesOn = texAction == kTexInstall || texAction == kTexKeep;
+    {
+        std::string text(ini.begin(), ini.end());
+        SetIniValue(text, "graphics", "hd_textures", texturesOn ? "1" : "0");
+        const bool usePortraits = portraits >= 0 ? portraits != 0 : PilotPortraitsEnabled(install);
+        SetIniValue(text, "graphics", "pilot_portraits", usePortraits ? "1" : "0");
+        Print(L"Remastered pilot portraits: %ls\n", texturesOn && usePortraits ? L"on" : L"off");
+        ini.assign(text.begin(), text.end());
+    }
+    if (!Sha256Bytes(ini.data(), ini.size(), iniHash)) {
+        PrintError(L"error: could not hash the embedded payload\n");
+        Rollback(install, state);
+        return 1;
+    }
+    PendingFile iniFile;
+    if (!iniFile.Stage(iniPath, std::string(ini.begin(), ini.end())) ||
+        !iniFile.Install(state, iniPath)) {
+        PrintError(L"error: could not install mw4hook.ini\n");
+        Rollback(install, state);
+        return 1;
     }
 
     if (!state.BeforeEdit(Join(install, kShortcutName))) {
@@ -4180,10 +4349,13 @@ int CommandInstall(const std::wstring& install, bool assumeYes, int mw5 = -1, in
     const std::wstring hashPath = Join(install, kTexHashesName);
     const bool hadList = FileExists(listPath);
     const bool hadHashes = FileExists(hashPath);
+    Settings addedOverrides;
+    ConfigureWineOverrides(oldRecord, record, addedOverrides);
     if (!recordFile.Stage(recordPath, RecordText(record)) ||
         (texAction == kTexInstall &&
          (!sidecar.Install(state, hashPath) || !list.Install(state, listPath))) ||
         !recordFile.Install(state, recordPath)) {
+        RemoveWineOverrides(addedOverrides);
         PrintError(L"error: could not commit the install record or texture lists\n");
         Rollback(install, state);
         return 1;
@@ -4442,6 +4614,7 @@ int CommandUninstall(const std::wstring& install, bool assumeYes) {
         }
     }
 
+    RemoveWineOverrides(record);
     DeleteFileW(recordPath.c_str());
     Print(L"\nUninstall complete.\n");
     return 0;
@@ -4739,9 +4912,12 @@ enum : int {
     kIdSolaris,
     kIdGameDownload,
     kIdPortraits,
+    kIdCancelTextures,
+    kIdLicenses,
 };
 constexpr wchar_t kGameDownloadUrl[] =
     L"https://www.moddb.com/games/mechwarrior-4-mercenaries/downloads/mw4-mercs-mektek";
+constexpr UINT kMsgTexturePhase = WM_APP + 3;
 constexpr UINT kMsgLog = WM_APP + 1;   // lParam: heap string (free())
 constexpr UINT kMsgDone = WM_APP + 2;  // wParam: result, lParam: 1 install, 2 uninstall
 constexpr UINT_PTR kCheckTimer = 1;
@@ -4775,6 +4951,8 @@ std::wstring g_manifest_url;
 // not installed there, never the previous folder's.
 std::wstring g_choices_dir;
 HWND g_log = nullptr;
+HWND g_cancelTextures = nullptr;
+bool g_cancelAccepted = false;
 HWND g_install = nullptr;
 HWND g_uninstall = nullptr;
 HWND g_browse = nullptr;
@@ -4816,7 +4994,7 @@ void LayoutForm(HWND hwnd, int scroll_delta = 0) {
     HDWP batch = BeginDeferWindowPos(static_cast<int>(g_controls.size()));
     for (const auto& c : g_controls) {
         const bool right = c.id == kIdInstall || c.id == kIdUninstall || c.id == kIdClose;
-        const bool bottom = right || c.id == kIdPlay;
+        const bool bottom = right || c.id == kIdPlay || c.id == kIdCancelTextures;
         const int x = c.x + (right || c.id == kIdBrowse ? dx : 0);
         const int y = c.y + (bottom ? dy : 0) - pos;
         const int width = c.width + (bottom || c.id == kIdBrowse ? 0 : dx);
@@ -4949,6 +5127,7 @@ void UpdateState() {
     SetWindowTextW(g_install, g_installed ? L"Update" : L"Install");
     EnableWindow(g_install, g_supported && !g_busy);
     EnableWindow(g_uninstall, g_installed && !g_busy);
+    EnableWindow(GetDlgItem(g_wnd, kIdLicenses), !g_busy);
     EnableWindow(g_browse, !g_busy);
     EnableWindow(g_folder, !g_busy);
     EnableWindow(g_mw5, !g_busy);
@@ -4971,7 +5150,7 @@ void LaunchGame() {
     }
     const std::wstring shortcut = Join(dir, kShortcutName);
     const std::wstring exe = Join(dir, kGameExe);
-    if (IsProcessElevated()) {
+    if (!RunningUnderWine() && IsProcessElevated()) {
         // The game folder needed elevation to install, but the game itself
         // must not inherit the administrator token (see issue #191).
         DWORD error = 0;
@@ -5100,6 +5279,7 @@ void Run(int action) {
     const bool textures = SendMessageW(g_textures, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool portraits = SendMessageW(g_portraits, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_busy = true;
+    g_cancelAccepted = false;
     UpdateState();
     SetWindowTextW(g_log, L"");
     const bool no_download = g_no_download;
@@ -5140,7 +5320,7 @@ void Finished(int result, int action) {
     std::wstring text =
         L"The patch is installed.\n\n"
         L"\x2022 Windowed / borderless: Options > Video > Windowed (Alt+Enter switches)\n"
-        L"\x2022 Direct3D 11 with per-pixel lighting and the upscaled textures: Ctrl+F10 in "
+        L"\x2022 Direct3D 11 with per-pixel lighting: Ctrl+F10 in "
         L"a mission switches the new look off and back on\n"
         L"\x2022 Throttle Decay: Options > Game (off until you turn it on)";
     if (SendMessageW(g_mw5, BM_GETCHECK, 0, 0) == BST_CHECKED) {
@@ -5157,6 +5337,10 @@ void Finished(int result, int action) {
     if (SendMessageW(g_movies, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         text += L"\n\x2022 Upscaled movies: the intros, campaign movies and menu loops play "
                 L"in high resolution";
+    }
+    if (g_cancelAccepted) {
+        text += L"\n\nTexture download cancelled. Previous textures were kept. "
+                L"Select Upscaled textures and click Update to resume.";
     }
     text += L"\n\nPress Play to start the game.";
     MessageBoxW(g_wnd, text.c_str(), L"Installed", MB_OK | MB_ICONINFORMATION);
@@ -5260,10 +5444,14 @@ void CreateControls(const std::wstring& initial_dir, bool initial_mw5, bool init
     Child(L"STATIC", L"Uncheck to use the original portraits for all 22 lancemates, Castle and Spectre.",
           0, 50, 583, 530, 20, 0);
 
+    Child(WC_LINK, L"<a>Decoder licenses</a>", WS_TABSTOP, 467, 74, 128, 20, kIdLicenses);
     g_log = Child(L"EDIT", L"",
                   WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 624,
                   580, 114, kIdLog, g_mono);
     g_play = Child(L"BUTTON", L"Play", WS_TABSTOP | BS_PUSHBUTTON, 16, 750, 96, 30, kIdPlay);
+    g_cancelTextures = Child(L"BUTTON", L"Cancel textures", WS_TABSTOP | BS_PUSHBUTTON,
+                             122, 750, 156, 30, kIdCancelTextures);
+    ShowWindow(g_cancelTextures, SW_HIDE);
     g_install = Child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 750, 96, 30,
                       kIdInstall);
     g_uninstall =
@@ -5307,6 +5495,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         case WM_NOTIFY: {
             const auto* header = reinterpret_cast<const NMHDR*>(lparam);
+            if (header->idFrom == kIdLicenses &&
+                (header->code == NM_CLICK || header->code == NM_RETURN)) {
+                if (g_busy) return 0;
+                std::vector<BYTE> notices;
+                if (LoadResourceBytes(IDR_DECODER_NOTICES, notices)) {
+                    auto text = Utf8ToWide(std::string(notices.begin(), notices.end()));
+                    SetWindowTextW(g_log, text.c_str());
+                    SendMessageW(g_log, EM_SETSEL, 0, 0);
+                    SetFocus(g_log);
+                }
+                return 0;
+            }
             if (header->idFrom == kIdGameDownload &&
                 (header->code == NM_CLICK || header->code == NM_RETURN)) {
                 if (reinterpret_cast<INT_PTR>(ShellExecuteW(
@@ -5317,8 +5517,23 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             }
             break;
         }
+        case kMsgTexturePhase:
+            if (wparam) {
+                SetWindowTextW(g_cancelTextures, L"Cancel textures");
+                EnableWindow(g_cancelTextures, TRUE);
+            }
+            ShowWindow(g_cancelTextures, wparam ? SW_SHOWNA : SW_HIDE);
+            return 0;
         case WM_COMMAND:
             switch (LOWORD(wparam)) {
+                case kIdCancelTextures:
+                    if (HIWORD(wparam) == BN_CLICKED && CancelTextures()) {
+                        g_cancelAccepted = true;
+                        SetWindowTextW(g_cancelTextures, L"Cancelling...");
+                        EnableWindow(g_cancelTextures, FALSE);
+                        Sink(L"Stopping texture downloads. The rest of Setup will continue.\n");
+                    }
+                    return 0;
                 case kIdTextures:
                     if (HIWORD(wparam) == BN_CLICKED) {
                         UpdatePortraitAvailability();
@@ -5470,7 +5685,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
     gui::g_font = CreateFontIndirectW(&metrics.lfMessageFont);
     LOGFONTW title = metrics.lfMessageFont;
-    title.lfHeight = -MulDiv(14, gui::g_dpi, 72);
+    title.lfHeight = -MulDiv(12, gui::g_dpi, 72);
     title.lfWeight = FW_SEMIBOLD;
     gui::g_title_font = CreateFontIndirectW(&title);
     LOGFONTW mono = metrics.lfMessageFont;
@@ -5501,6 +5716,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                  work.top + (work.bottom - work.top - height) / 2, width, height,
                                  nullptr, nullptr, instance, nullptr);
     g_output_sink = gui::Sink;
+    g_textureNotify = [](bool active) {
+        PostMessageW(gui::g_wnd, gui::kMsgTexturePhase, active, 0);
+    };
     gui::CreateControls(dir, mw5, company, movies != 0, textures != 0);
     gui::LayoutForm(gui::g_wnd);
     gui::UpdateState();

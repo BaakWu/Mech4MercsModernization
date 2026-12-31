@@ -59,8 +59,14 @@ function To-RcPath([string]$path) {
 }
 
 $rcPath = Join-Path $OutDir 'patcher\resources.rc'
+$notices = Join-Path $payload 'decoder-notices.txt'
+$licenses = foreach ($name in 'README.md','COPYING.LGPLv3','COPYING.GPLv3','LICENSE.MIT') {
+    Get-Content -Raw -LiteralPath (Join-Path $patcherSrc "wimlib\$name")
+}
+[IO.File]::WriteAllText($notices, (($licenses -join "`n") -replace "`r?`n", "`r`n"))
 $rc = @(
     '#include "resource.h"',
+    ('IDR_DECODER_NOTICES RCDATA "{0}"' -f (To-RcPath $notices)),
     ('IDR_HOOK_DLL RCDATA "{0}"' -f (To-RcPath (Join-Path $payload 'dinput.dll'))),
     ('IDR_DDRAW_DLL RCDATA "{0}"' -f (To-RcPath (Join-Path $payload 'ddraw.dll'))),
     ('IDR_HOOK_INI RCDATA "{0}"' -f (To-RcPath (Join-Path $payload 'mw4hook.ini'))),
@@ -85,6 +91,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $optFlags = if ($Configuration -eq 'Debug') { '/Od /Zi /RTC1' } else { '/O2' }
+$decoder = Join-Path $objDir 'decoder.obj'
+$decoderCommand = "cl /nologo /std:c11 /MT $optFlags /c /I`"$patcherSrc\wimlib`" /Fo`"$decoder`" `"$patcherSrc\wimlib\decoder.c`""
+cmd /c "call `"$vcvars`" x86 >nul && $decoderCommand"
+if ($LASTEXITCODE -ne 0) { throw 'Portable LZMS decoder build failed.' }
+
 $command = @(
     'cl /nologo /MT /W4 /WX- /EHsc /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601'
     $optFlags
@@ -93,6 +104,7 @@ $command = @(
     "/Fd:`"$objDir\mw4patch.pdb`""
     "`"$patcherSrc\main.cpp`""
     "`"$resFile`""
+    "`"$decoder`""
     "/Fe:`"$exe`""
     '/link advapi32.lib ole32.lib uuid.lib shell32.lib user32.lib winhttp.lib /SUBSYSTEM:CONSOLE'
     # Embed a manifest that requests no elevation. Without one, Windows'
@@ -122,6 +134,7 @@ $guiCommand = @(
     "/Fd:`"$guiObj\setup.pdb`""
     "`"$patcherSrc\main.cpp`""
     "`"$resFile`""
+    "`"$decoder`""
     "/Fe:`"$setup`""
     '/link advapi32.lib ole32.lib uuid.lib shell32.lib user32.lib gdi32.lib comctl32.lib winhttp.lib /SUBSYSTEM:WINDOWS'
     "/MANIFEST:EMBED /MANIFESTUAC:`"level='asInvoker' uiAccess='false'`""

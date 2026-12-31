@@ -45,6 +45,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = body[:CUT]  # EOF before Content-Length, no HTTP error
         elif server.mode == "bad":
             body = body[:-1] + b"!"
+        if server.mode == "cancel" and not start:
+            self.wfile.write(body[:CUT])
+            server.release.wait(4)
+            return
         self.wfile.write(body)
 
 
@@ -55,6 +59,7 @@ class Downloads(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.exe = Path(tmp.name) / "probe.exe"
         source = Path(__file__).with_name("patcher_downloads.cpp").resolve()
+        codec = source.parents[2] / "src/patcher/wimlib"
         candidates = (
             Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community"),
             Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"),
@@ -62,7 +67,9 @@ class Downloads(unittest.TestCase):
         scripts = (root / "VC/Auxiliary/Build/vcvarsall.bat" for root in candidates)
         vcvars = next(script for script in scripts if script.is_file())
         subprocess.run(
-            f'call "{vcvars}" x86 >nul && cl /nologo /MT /EHsc /utf-8 /DUNICODE '
+            f'call "{vcvars}" x86 >nul && '
+            f'cl /nologo /MT /O2 /std:c11 /c /I"{codec}" "{codec / "decoder.c"}" && '
+            f'cl /nologo /MT /EHsc /utf-8 /DUNICODE decoder.obj '
             f'/D_UNICODE "{source}" /Fe:probe.exe /link advapi32.lib ole32.lib '
             'uuid.lib shell32.lib user32.lib winhttp.lib',
             cwd=tmp.name, shell=True, check=True)
@@ -102,6 +109,9 @@ class Downloads(unittest.TestCase):
                 path = root / "mw4patch-hd-textures" / f"{i}.dds"
                 self.assertEqual(path.read_bytes(), PAYLOAD)
 
+    def test_portable_decoder(self):
+        subprocess.run([self.exe, "--decoder"], cwd=self.exe.parent, timeout=10, check=True)
+
     def test_resume(self):
         for copies, data in [(0, PAYLOAD), (1, OBJECT)]:
             with self.subTest(copies=copies):
@@ -112,6 +122,43 @@ class Downloads(unittest.TestCase):
                 self.check_fetch(copies, [len(data)], partial=data)
                 self.check_fetch(copies, [len(data), 0], partial=b"x" * len(data))
                 self.check_fetch(copies, [CUT, 0], "bad", partial=data[:CUT])
+
+    def test_cancel_and_resume(self):
+        server = self.server
+        server.path = "/textures/" + SHA
+        server.data = OBJECT
+        server.mode = "cancel"
+        server.starts = []
+        server.release = threading.Event()
+        with tempfile.TemporaryDirectory(dir=self.exe.parent) as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            cache.mkdir()
+            textures = root / "mw4patch-hd-textures"
+            textures.mkdir()
+            previous = textures / "0.dds"
+            previous.write_bytes(b"old texture")
+            args = [self.exe, f"http://127.0.0.1:{server.server_port}/", SHA,
+                    str(len(PAYLOAD)), "32"]
+            try:
+                result = subprocess.run(args + ["cancel"], cwd=root, timeout=12,
+                                        capture_output=True)
+            finally:
+                server.release.set()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(server.starts, [0])
+            self.assertEqual(previous.read_bytes(), b"old texture")
+            self.assertFalse((textures / "1.dds").exists())
+            part = cache / (SHA + ".mw4patch-part")
+            prefix = part.read_bytes()
+            self.assertGreater(len(prefix), 0)
+            self.assertEqual(prefix, OBJECT[:len(prefix)])
+            server.mode = ""
+            subprocess.run(args, cwd=root, timeout=20, check=True)
+            self.assertEqual(server.starts, [0, len(prefix)])
+            self.assertFalse(part.exists())
+            for i in range(32):
+                self.assertEqual((textures / f"{i}.dds").read_bytes(), PAYLOAD)
 
     def test_shared_texture(self):
         self.check_fetch(32, [], cached=OBJECT)
